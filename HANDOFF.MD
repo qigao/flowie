@@ -1329,3 +1329,7 @@ Windows Release 完整 CTest 75 项通过、1 项禁用。适配后的 MQTT 5 TC
   Linux GCC x64 在链接 `flowie-control-data` 时也要解析 `libflowie.so` 的 CHttp
   间接依赖。Linux 的 `flowie_control_core` 私有依赖 `chttp_app`，由其上游包声明
   提供 App 和 Server 的库位置，不依赖 Ninja 恰好已将共享库复制到构建目录。
+- [macOS 客户端测试链接](https://github.com/qigao/flowie/actions/runs/49041110807/job/150847515533)
+  若报告 `libgmssl.a` 的 `SecRandomCopyBytes` 和 `kSecRandomDefault` 未定义，
+  核对 vcpkg-cache 的 `ports/gmssl/GmSSLConfig.cmake`。GmSSL 在 Apple 平台依赖
+  Security.framework，Slate 的 `gmssl` provider 需要把这组链接参数传给使用它的目标。

@@ -180,7 +180,10 @@
           "ENABLE_SM4_CBC_MAC": null
         }
       },
-      "variants": [{"when": {"os": "windows"}, "public": {"libs": ["ws2_32"]}}]
+      "variants": [
+        {"when": {"os": "windows"}, "public": {"libs": ["ws2_32"]}},
+        {"when": {"os": "macos"}, "public": {"linkFlags": ["-framework", "Security"]}}
+      ]
     }
   }
 }
