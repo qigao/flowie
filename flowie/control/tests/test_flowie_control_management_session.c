@@ -1,6 +1,6 @@
-#include "flowie_control_management_session_internal.h"
-#include "flowie_control_store_internal.h"
-#include "flowie_control_test_turbodb.h"
+#include "control_management_session.h"
+#include "control_store.h"
+#include "control_test_turbodb.h"
 
 #include "tinytest.h"
 #include <core/error.h>
@@ -26,14 +26,6 @@ static uint64_t management_session_clock(void *ctx) {
   return 10000u;
 }
 
-static int management_session_policy_version(void *ctx, const char *domain_id,
-                                             uint64_t *version_out) {
-  (void)ctx;
-  if (version_out) *version_out = 0u;
-  if (!domain_id || !version_out || strcmp(domain_id, "root-a") != 0) return SALTS_EINVAL;
-  *version_out = 1u;
-  return SALTS_OK;
-}
 
 static management_session_fixture_t
 management_session_fixture_open(size_t capacity, size_t max_sessions_per_principal) {
@@ -140,7 +132,6 @@ management_session_fixture_open(size_t capacity, size_t max_sessions_per_princip
   check_equal(flowie_control_store_user_role_add(fixture.store, &assignment, &result), SALTS_OK);
 
   auth_config.repository = flowie_control_store_repository(fixture.store);
-  auth_config.policy_version.current = management_session_policy_version;
   auth_config.clock_seconds = management_session_clock;
   check_equal(flowie_control_auth_service_create(&auth_config, &fixture.auth_service), SALTS_OK);
 

@@ -1,13 +1,13 @@
 #ifndef FLOWIE_H
 #define FLOWIE_H
 
-#include "flowie_export.h"
-#include "flowie_execution.h"
-#include "flowie_message.h"
-#include "flowie_mqtt_protocol.h"
-#include "flowie_mqtt_security.h"
-#include "flowie_protocol_repository.h"
-#include "flowie_security.h"
+#include "flowie/export.h"
+#include "flowie/execution.h"
+#include "flowie/message.h"
+#include "mqtt_protocol.h"
+#include "flowie/mqtt_security.h"
+#include "flowie/protocol_repository.h"
+#include "flowie/security.h"
 
 #include <stddef.h>
 

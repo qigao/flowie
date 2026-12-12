@@ -6,7 +6,7 @@
         "files": ["$root/flowie/cluster/tests/test_flowie_cluster_topology.c"]
       },
       "private": {
-        "deps": ["flowie_cluster_topology", "salts_tinytest"]
+        "deps": ["flowie_cluster_topology", "tinytest"]
       },
       "test": {
         "labels": ["flowie", "server/cluster", "topology"]
@@ -21,7 +21,7 @@
         "files": ["$root/flowie/cluster/tests/test_flowie_cluster_publish_event.c"]
       },
       "private": {
-        "deps": ["flowie_cluster_publish_event", "salts_tinytest"]
+        "deps": ["flowie_cluster_publish_event", "tinytest"]
       },
       "test": {
         "labels": ["flowie", "server/cluster", "publish", "event"]
@@ -36,7 +36,7 @@
         "files": ["$root/flowie/cluster/tests/test_flowie_cluster_peer_protocol.c"]
       },
       "private": {
-        "deps": ["flowie_cluster_peer", "salts_tinytest"]
+        "deps": ["flowie_cluster_peer", "tinytest"]
       },
       "test": {
         "labels": ["flowie", "server/cluster", "peer", "flowie/protocol"]
@@ -51,8 +51,8 @@
         "files": ["test_flowie_cluster_publish_stream.c"]
       },
       "private": {
-        "deps": ["flowie_cluster_publish_stream", "salts_tinytest"],
-        "includeDirs": ["$root/flowie/cluster/src", "$root/flowie/core/src", "$root/flowie/core/src/cluster", "$root/flowie/detail"]
+        "deps": ["flowie_cluster_publish_stream", "tinytest"],
+        "includeDirs": ["$root/flowie/cluster/include", "$root/flowie/core/src", "$root/flowie/core/src/cluster", "$root/flowie/detail"]
       },
       "test": {
         "labels": ["flowie", "server/cluster", "turboraft", "cnet", "data-stream", "publish"]
@@ -67,8 +67,8 @@
         "files": ["test_flowie_cluster_publish_ingress.c"]
       },
       "private": {
-        "deps": ["flowie_cluster_publish_stream", "salts_tinytest"],
-        "includeDirs": ["$root/flowie/cluster/src", "$root/flowie/core/src", "$root/flowie/core/src/cluster", "$root/flowie/detail"]
+        "deps": ["flowie_cluster_publish_stream", "tinytest"],
+        "includeDirs": ["$root/flowie/cluster/include", "$root/flowie/core/src", "$root/flowie/core/src/cluster", "$root/flowie/detail"]
       },
       "test": {
         "labels": ["flowie", "server/cluster", "turboraft", "cnet", "data-stream", "publish", "backpressure"]
@@ -83,8 +83,8 @@
         "files": ["test_flowie_cluster_publish_egress.c"]
       },
       "private": {
-        "deps": ["flowie_cluster_publish_stream", "salts_tinytest"],
-        "includeDirs": ["$root/flowie/cluster/src", "$root/flowie/core/src", "$root/flowie/core/src/cluster", "$root/flowie/detail"]
+        "deps": ["flowie_cluster_publish_stream", "tinytest"],
+        "includeDirs": ["$root/flowie/cluster/include", "$root/flowie/core/src", "$root/flowie/core/src/cluster", "$root/flowie/detail"]
       },
       "test": {
         "labels": ["flowie", "server/cluster", "turboraft", "cnet", "data-stream", "publish", "quorum"]
@@ -99,8 +99,8 @@
         "files": ["test_flowie_cluster_publish_router.c"]
       },
       "private": {
-        "deps": ["flowie_cluster_publish_stream", "salts_tinytest"],
-        "includeDirs": ["$root/flowie/cluster/src", "$root/flowie/core/src", "$root/flowie/core/src/cluster", "$root/flowie/detail"]
+        "deps": ["flowie_cluster_publish_stream", "tinytest"],
+        "includeDirs": ["$root/flowie/cluster/include", "$root/flowie/core/src", "$root/flowie/core/src/cluster", "$root/flowie/detail"]
       },
       "test": {
         "labels": ["flowie", "server/cluster", "turboraft", "cnet", "data-stream", "publish", "router"]
@@ -115,8 +115,8 @@
         "files": ["test_flowie_cluster_raft_store.c"]
       },
       "private": {
-        "deps": ["flowie_cluster_runtime", "salts_tinytest"],
-        "includeDirs": ["$root/flowie/cluster/src", "$root/flowie/core/src", "$root/flowie/core/src/cluster", "$root/flowie/detail"]
+        "deps": ["flowie_cluster_runtime", "tinytest"],
+        "includeDirs": ["$root/flowie/cluster/include", "$root/flowie/core/src", "$root/flowie/core/src/cluster", "$root/flowie/detail"]
       },
       "test": {
         "labels": ["flowie", "flowie-release", "server/cluster", "turboraft", "storage", "recovery"]
@@ -131,8 +131,8 @@
         "files": ["test_flowie_cluster_raft_runtime.c"]
       },
       "private": {
-        "deps": ["flowie_cluster_runtime", "salts_tinytest"],
-        "includeDirs": ["$root/flowie/cluster/src", "$root/flowie/core/src", "$root/flowie/core/src/cluster", "$root/flowie/detail"]
+        "deps": ["flowie_cluster_runtime", "tinytest"],
+        "includeDirs": ["$root/flowie/cluster/include", "$root/flowie/core/src", "$root/flowie/core/src/cluster", "$root/flowie/detail"]
       },
       "test": {
         "labels": ["flowie", "server/cluster", "turboraft", "cnet", "runtime"]
@@ -147,8 +147,8 @@
         "files": ["test_flowie_cluster_raft_generation.c"]
       },
       "private": {
-        "deps": ["flowie_cluster_raft_generation", "salts_tinytest"],
-        "includeDirs": ["$root/flowie/cluster/src", "$root/flowie/core/src", "$root/flowie/core/src/cluster", "$root/flowie/detail"]
+        "deps": ["flowie_cluster_raft_generation", "tinytest"],
+        "includeDirs": ["$root/flowie/cluster/include", "$root/flowie/core/src", "$root/flowie/core/src/cluster", "$root/flowie/detail"]
       },
       "test": {
         "labels": ["flowie", "server/cluster", "turboraft", "cnet", "composition", "runtime"]
@@ -163,10 +163,10 @@
         "files": ["test_flowie_cluster_peer_authority.c"]
       },
       "private": {
-        "deps": ["flowie_cluster_runtime", "salts_tinytest"],
-        "includeDirs": ["$root/flowie/cluster/src", "$root/flowie/core/src", "$root/flowie/core/src/cluster", "$root/flowie/detail"],
-        "libs": ["ws2_32"]
+        "deps": ["flowie_cluster_runtime", "tinytest"],
+        "includeDirs": ["$root/flowie/cluster/include", "$root/flowie/core/src", "$root/flowie/core/src/cluster", "$root/flowie/detail"]
       },
+      "variants": [{"when": {"os": "windows"}, "private": {"libs": ["ws2_32"]}}],
       "test": {
         "labels": ["flowie", "flowie-release", "server/cluster", "membership", "security-contract"]
       },
@@ -180,10 +180,10 @@
         "files": ["test_flowie_cluster_owner_directory.c"]
       },
       "private": {
-        "deps": ["flowie_cluster_runtime", "salts_tinytest"],
-        "includeDirs": ["$root/flowie/cluster/src", "$root/flowie/core/src", "$root/flowie/core/src/cluster", "$root/flowie/detail"],
-        "libs": ["ws2_32"]
+        "deps": ["flowie_cluster_runtime", "tinytest"],
+        "includeDirs": ["$root/flowie/cluster/include", "$root/flowie/core/src", "$root/flowie/core/src/cluster", "$root/flowie/detail"]
       },
+      "variants": [{"when": {"os": "windows"}, "private": {"libs": ["ws2_32"]}}],
       "test": {
         "labels": ["flowie", "flowie-release", "server/cluster", "ownership", "security-contract"]
       },
@@ -197,8 +197,8 @@
         "files": ["test_flowie_cluster_owner_projection.c"]
       },
       "private": {
-        "deps": ["flowie_cluster_runtime", "salts_tinytest"],
-        "includeDirs": ["$root/flowie/cluster/src", "$root/flowie/core/src", "$root/flowie/core/src/cluster", "$root/flowie/detail"]
+        "deps": ["flowie_cluster_runtime", "tinytest"],
+        "includeDirs": ["$root/flowie/cluster/include", "$root/flowie/core/src", "$root/flowie/core/src/cluster", "$root/flowie/detail"]
       },
       "test": {
         "labels": ["flowie", "server/cluster", "turboraft", "ownership", "recovery"]
@@ -213,8 +213,8 @@
         "files": ["test_flowie_cluster_state_machine.c"]
       },
       "private": {
-        "deps": ["flowie_cluster_runtime", "salts_tinytest"],
-        "includeDirs": ["$root/flowie/cluster/src", "$root/flowie/core/src", "$root/flowie/core/src/cluster", "$root/flowie/detail"]
+        "deps": ["flowie_cluster_runtime", "tinytest"],
+        "includeDirs": ["$root/flowie/cluster/include", "$root/flowie/core/src", "$root/flowie/core/src/cluster", "$root/flowie/detail"]
       },
       "test": {
         "labels": ["flowie", "flowie-release", "server/cluster", "turboraft", "ownership", "publish", "recovery"]
@@ -239,7 +239,7 @@
       "target": {
         "kind": "executable",
         "private": {
-          "deps": ["flowie_cluster_peer", "salts_tinytest"]
+          "deps": ["flowie_cluster_peer", "tinytest"]
         },
         "test": {
           "labels": ["flowie", "server/cluster", "peer", "flowie/protocol"]

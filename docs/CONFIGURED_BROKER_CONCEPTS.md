@@ -202,6 +202,6 @@ network bytes
 
 ## 6. 配置参考
 
-- [Broker YAML 测试 fixture](../flowie/server/tests/flowie_server_https_secure.yml)展示 profile、endpoint 和 HTTPS provider 结构。
+- [Broker YAML 测试 fixture](../flowie/server/tests/server_https_secure.yml)展示 profile、endpoint 和 HTTPS provider 结构。
 - [服务端使用指南](SERVER_GUIDE.md)给出当前独立 Broker 的预检、启动和存储配置。
 - [协议数据与业务数据边界](ADR_PROTOCOL_BUSINESS_STORAGE.md)记录外部 Graph 宿主的状态所有权与 settlement 约束。

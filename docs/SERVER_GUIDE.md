@@ -2,9 +2,9 @@
 
 `flowie_server` 支持 MQTT 3.1、3.1.1 与 5，监听方式为 TCP、TLS、WS 或 WSS。
 它负责 MQTT 连接、会话、订阅、消息投递和协议持久化。Control 作为独立进程提供管理、
-Auth 和 ACL 服务。容器内的进程组合与配置见 [Compose 部署指南](../deploy/server/README.md)。
+HTTPS 身份认证和发布授权。容器内的进程组合与配置见 [Compose 部署指南](../deploy/server/README.md)。
 
-用作 IoT 网关时，选择 `domain_release` profile。**Domain Configuration** 配置 MQTT、
+服务启动要求 `domain_release` profile。**Domain Configuration** 配置 MQTT、
 HTTPS 认证和下游服务。**Domain Packages** 管理签名 ACL 与 RulesForge 发布。 [IoT 网关部署](../deploy/server/README.md#iot-网关部署)
 
 ## 构建
@@ -12,48 +12,28 @@ HTTPS 认证和下游服务。**Domain Packages** 管理签名 ACL 与 RulesForg
 按[根 README](../README.md#build-and-test)恢复依赖后，在同一 PowerShell 会话中执行：
 
 ```powershell
-cmake --preset native-release-user
-cmake --build --preset native-release-user
+slate build --preset release --build-dir build/windows
 ```
 
-Windows LLVM-MinGW 构建产物为 `build/native-release-user/bin/flowie_server.exe`。
+Windows LLVM-MinGW 构建产物为 `build/windows/bin/flowie_server.exe`。
 完整参数由 `flowie_server --help` 列出。原生进程可由系统服务管理器监管。
-当前 CMake 目标提供 `flowie_server`，仓库中的旧 supervisor 源码保留为历史实现。
+当前 Slate 目标提供 `flowie_server`，仓库中的旧 supervisor 源码保留为历史实现。
 
-## 用 CLI 启动本地监听
+## 配置、校验和启动
 
-```powershell
-& ./build/native-release-user/bin/flowie_server.exe --host 127.0.0.1 --port 1883 --transport tcp
-```
-
-CLI 默认绑定 `0.0.0.0:1883`，WS/WSS 默认路径为 `/mqtt`。
-这个本地例子未配置 Auth 或 ACL，显式绑定 loopback。切换到配置式运行时，由
-`--config` 和 `--profile` 选择 YAML 中的 endpoint、容量参数和安全 provider。
-`--profile` 默认为 `flowie`，YAML 模式下 endpoint 取值来自所选 profile，CLI 的 listener 和容量参数
-不覆盖它。协议存储仍由 CLI 或进程环境单独配置。
-
-## 校验和启动安全配置
-
-先准备生产环境自己的 YAML、证书、secret reference 和协议存储配置。
-测试仓库中的 [HTTPS 配置 fixture](../flowie/server/tests/flowie_server_https_secure.yml)
-展示 profile、endpoint、HTTPS Auth/ACL channel 与 security realm 的结构，其中的服务地址和凭据引用是测试值。
+从 [网关配置示例](../deploy/server/iot-gateway.yml.example) 设置签名发布、HTTPS 身份认证、FIFO 和 RulesForge。
 
 ```powershell
-& ./build/native-release-user/bin/flowie_server.exe --check --require-security --config C:/flowie/flowie.yml --profile flowie
+& ./build/windows/bin/flowie_server.exe --check --config C:/flowie/flowie.yml --profile flowie
 ```
 
-`--require-security` 要求 YAML 同时配置远程 HTTPS Auth 和 ACL。`--check` 执行配置解析、
-provider 和 endpoint 装配，并实际打开所选 TurboDB repository、创建或校验 schema。
-它不绑定 MQTT listener，也不验证远端 Auth/ACL 可达或 TLS 握手成功。成功时输出
-`flowie_server: options are valid`。去掉 `--check` 后启动同一配置。
-
-`flowie_server` 读取 YAML 或 CLI。将 endpoint 接入 TurboFlow Graph 是应用宿主的组合方式，
-其状态归属与 settlement 约束见 [配置式 Broker 概念](CONFIGURED_BROKER_CONCEPTS.md)。
+预检装配组件、加载本地凭据并打开 TurboDB repository。去掉 `--check` 后从同一配置启动。
+MQTT ACL 以激活的签名发布包为准。
 
 ## TCP、TLS、UDP、KCP、WS 与 WSS
 
 TCP/TLS 由 CNet 承载，WS/WSS 由 Chttp App 承载。底层 endpoint runtime 也包含 UDP/KCP，
-standalone CLI 的 MQTT 监听范围为 TCP/TLS/WS/WSS。
+签名 Domain profile 以 TLS 提供 MQTT，SDK 支持其他传输。
 
 TLS/WSS listener 使用 Salts 进程环境中的证书和私钥：
 
@@ -96,7 +76,7 @@ retained 和 principal snapshot。使用 `--protocol-store-driver` 与 `--protoc
 原生默认是 SQLite 和当前目录的 `flowie-protocol.sqlite3`。执行仅使用内存 SQLite 的预检：
 
 ```powershell
-& ./build/native-release-user/bin/flowie_server.exe --check --protocol-store-driver sqlite --protocol-store-options '{"filename":":memory:"}'
+& ./build/windows/bin/flowie_server.exe --check --protocol-store-driver sqlite --protocol-store-options '{"filename":":memory:"}'
 ```
 
 默认驱动模块由构建时选择的 SDK 提供。部署路径变化时，可在 options 中提供指向管理员控制的
@@ -116,6 +96,6 @@ QoS 0，并遵守 MQTT 5 Retain Handling。版本主题由 broker 发布，客�
 
 ## 部署验收
 
-对实际配置运行 `--check --require-security`，再验证 listener、证书和主机名、Auth/ACL 允许与
+对实际配置运行 `--check`，再验证 listener、证书和主机名、Auth/ACL 允许与
 拒绝、QoS 收发及重启后的 session 恢复。可运行的 CI 和产品验收范围见
 [SDK 资格与产品发布要求](RELEASE_GATE.md)。

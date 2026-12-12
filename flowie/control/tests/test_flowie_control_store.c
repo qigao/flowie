@@ -1,8 +1,8 @@
-#include "flowie_control_acl_internal.h"
-#include "flowie_control_credential_internal.h"
-#include "flowie_control_database_internal.h"
-#include "flowie_control_store_internal.h"
-#include "flowie_control_test_turbodb.h"
+#include "control_acl.h"
+#include "control_credential.h"
+#include "control_database.h"
+#include "control_store.h"
+#include "control_test_turbodb.h"
 
 #include "tinytest.h"
 #include <core/error.h>
@@ -1696,113 +1696,53 @@ spec("Flowie control TurboDB fact store") {
     control_store_close(store, path);
   }
 
-  it("prevents tombstoning subjects referenced by draft or published policy") {
-    static const char principal_rule[] = "user device-7 allow {\n"
-                                         "  read topic root-a/groups/operators/devices/%u/event\n"
-                                         "}";
-    static const char group_rule[] = "group operators allow {\n"
-                                     "  read topic root-a/operations/#\n"
-                                     "}";
-    static const char role_rule[] = "role reader allow {\n"
-                                    "  read topic root-a/reports/#\n"
-                                    "}";
-    static const char replacement_rule[] = "user device-8 allow {\n"
-                                           "  write topic root-a/groups/public/devices/%c/event\n"
-                                           "}";
+  it("allows identity revocation while retired ACL records remain stored") {
     char *path = NULL;
     flowie_control_store_t *store = control_store_open(&path);
     flowie_control_user_create_command_t user = control_user_create_command("request-user", 1u);
-    flowie_control_user_create_command_t replacement_user =
-        control_user_create_command("request-replacement-user", 2u);
     flowie_control_user_disable_command_t user_disable = FLOWIE_CONTROL_USER_DISABLE_COMMAND_INIT;
     flowie_control_role_disable_command_t role_disable = FLOWIE_CONTROL_ROLE_DISABLE_COMMAND_INIT;
     flowie_control_command_result_t result = FLOWIE_CONTROL_COMMAND_RESULT_INIT;
     flowie_control_policy_publish_result_t published = FLOWIE_CONTROL_POLICY_PUBLISH_RESULT_INIT;
-    uint64_t revision = 0u;
-    size_t audit_count = 0u;
+    flowie_control_policy_status_t before = FLOWIE_CONTROL_POLICY_STATUS_INIT;
+    flowie_control_policy_status_t after = FLOWIE_CONTROL_POLICY_STATUS_INIT;
 
     check_equal(flowie_control_store_user_create(store, &user, &result), SALTS_OK);
-    replacement_user.principal_id = "device-8";
-    check_equal(flowie_control_store_user_create(store, &replacement_user, &result), SALTS_OK);
-    check_equal(
-        control_group_create(store, "root-a", "operators", NULL, "request-group", 3u, &result),
-        SALTS_OK);
-    check_equal(
-        control_group_create(store, "root-a", "public", NULL, "request-public-group", 4u, &result),
-        SALTS_OK);
-    check_equal(control_role_create(store, "root-a", "reader", "request-role", 5u, &result),
+    check_equal(control_group_create(store, "root-a", "operators", NULL, "request-group", 2u,
+                                      &result), SALTS_OK);
+    check_equal(control_role_create(store, "root-a", "reader", "request-role", 3u, &result),
                 SALTS_OK);
-    check_equal(
-        control_subject_rule_put(store, 10u, principal_rule, "request-principal-rule", 6u, &result),
-        SALTS_OK);
-    check_equal(control_subject_rule_put(store, 20u, group_rule, "request-group-rule", 7u, &result),
+    check_equal(control_subject_rule_put(store, 10u, "user device-7 allow",
+                                          "request-principal-rule", 4u, &result), SALTS_OK);
+    check_equal(control_subject_rule_put(store, 20u, "group operators allow",
+                                          "request-group-rule", 5u, &result), SALTS_OK);
+    check_equal(control_subject_rule_put(store, 30u, "role reader allow",
+                                          "request-role-rule", 6u, &result), SALTS_OK);
+    check_equal(control_policy_publish(store, "request-publish-retired", 7u, 20000u, &published),
                 SALTS_OK);
-    check_equal(control_subject_rule_put(store, 30u, role_rule, "request-role-rule", 8u, &result),
-                SALTS_OK);
+    check_equal(flowie_control_store_policy_status(store, "root-a", &before), SALTS_OK);
 
     user_disable.domain_id = "root-a";
     user_disable.principal_id = "device-7";
     user_disable.actor = "admin-1";
-    user_disable.request_id = "request-disable-user-referenced";
-    user_disable.expected_revision = 9u;
+    user_disable.request_id = "request-disable-user";
+    user_disable.expected_revision = 8u;
     user_disable.occurred_at = 10000u;
+    check_equal(flowie_control_store_user_disable(store, &user_disable, &result), SALTS_OK);
+    check_equal(control_group_delete(store, "root-a", "operators", "request-delete-group",
+                                     9u, &result), SALTS_OK);
     role_disable.domain_id = "root-a";
     role_disable.role_id = "reader";
     role_disable.actor = "admin-1";
-    role_disable.request_id = "request-disable-role-referenced";
-    role_disable.expected_revision = 9u;
-    role_disable.occurred_at = 10001u;
-    check_equal(flowie_control_store_user_disable(store, &user_disable, &result), SALTS_EBUSY);
-    check_equal(control_group_delete(store, "root-a", "operators",
-                                     "request-delete-group-referenced", 9u, &result),
-                SALTS_EBUSY);
-    check_equal(flowie_control_store_role_disable(store, &role_disable, &result), SALTS_EBUSY);
-
-    check_equal(
-        control_policy_publish(store, "request-publish-subject-rules", 9u, 20000u, &published),
-        SALTS_OK);
-    check_equal(control_subject_rule_delete(store, FLOWIE_SECURITY_SUBJECT_PRINCIPAL, "device-7",
-                                            "request-delete-principal-rule", 10u, &result),
-                SALTS_OK);
-    check_equal(control_subject_rule_delete(store, FLOWIE_SECURITY_SUBJECT_GROUP, "operators",
-                                            "request-delete-group-rule", 11u, &result),
-                SALTS_OK);
-    check_equal(control_subject_rule_delete(store, FLOWIE_SECURITY_SUBJECT_ROLE, "reader",
-                                            "request-delete-role-rule", 12u, &result),
-                SALTS_OK);
-    user_disable.expected_revision = 13u;
-    check_equal(flowie_control_store_user_disable(store, &user_disable, &result), SALTS_EBUSY);
-    check_equal(control_group_delete(store, "root-a", "operators", "request-delete-group-published",
-                                     13u, &result),
-                SALTS_EBUSY);
-    role_disable.expected_revision = 13u;
-    check_equal(flowie_control_store_role_disable(store, &role_disable, &result), SALTS_EBUSY);
-
-    check_equal(control_subject_rule_put(store, 40u, replacement_rule, "request-replacement-rule",
-                                         13u, &result),
-                SALTS_OK);
-    check_equal(
-        control_policy_publish(store, "request-publish-replacement", 14u, 21000u, &published),
-        SALTS_OK);
-    check_equal(
-        control_group_delete(store, "root-a", "operators", "request-delete-group", 15u, &result),
-        SALTS_OK);
     role_disable.request_id = "request-disable-role";
-    role_disable.expected_revision = 16u;
+    role_disable.expected_revision = 10u;
     role_disable.occurred_at = 10002u;
     check_equal(flowie_control_store_role_disable(store, &role_disable, &result), SALTS_OK);
-    user_disable.request_id = "request-disable-user";
-    user_disable.expected_revision = 17u;
-    user_disable.occurred_at = 10003u;
-    check_equal(flowie_control_store_user_disable(store, &user_disable, &result), SALTS_OK);
-    check_equal(control_group_delete(store, "root-a", "public",
-                                     "request-delete-resource-segment-group", 18u, &result),
-                SALTS_OK);
-    check_equal(flowie_control_store_revision(store, &revision), SALTS_OK);
-    check_equal(revision, 19u);
-    check_equal(flowie_control_store_audit_count(store, &audit_count), SALTS_OK);
-    check_equal(audit_count, 19u);
 
+    check_equal(flowie_control_store_policy_status(store, "root-a", &after), SALTS_OK);
+    check_equal(after.policy_version, before.policy_version);
+    check_equal(after.draft_rule_count, before.draft_rule_count);
+    check_equal(after.published_rule_count, before.published_rule_count);
     control_store_close(store, path);
   }
 

@@ -1,4 +1,4 @@
-#include "flowie_send_batch.h"
+#include "send_batch.h"
 #include <core/error_codes.h>
 #include "tinytest.h"
 #include <string.h>

@@ -1,4 +1,4 @@
-#include "flowie_control_config_internal.h"
+#include "control_config.h"
 
 #include "tinytest.h"
 #include <core/error.h>

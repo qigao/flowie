@@ -1,10 +1,8 @@
 # Flowie Control 部署与配置指南
 
-Control runtime 独立于 MQTT 数据面，组合本地授权事实源、JSON-RPC、HTMX Dashboard，以及可选的
-`/v4/authenticate` 与 `/v4/acl/check` 服务。`flowie-control` 与 `flowie_server` 是独立进程。
-部署镜像通过 [Compose 入口](../deploy/server/README.md)同时运行两个进程。
-Auth 可选择本地 Repository verifier，
-或只通过 HTTPS 调用一个第三方认证系统；Flowie Broker 不直连身份/ACL 数据库或目录。
+Control 提供账户、凭据、角色管理、HTTPS 身份认证和签名发布授权。Broker 加载签名 ACL，
+通过 Flowie FIFO 将已映射的消息交给 RulesForge。两个进程由 [Compose](../deploy/server/README.md) 装配。
+
 控制进程只监听一个显式 HTTPS 地址。空 Control Repository 会自动建立固定首位管理员；
 后续用户、Group、Role、credential 与 ACL 只通过管理 RPC 修改。当前仍缺少连接/请求级限流、
 HA/migration 和完整安全发布 gate，因此不能据此宣称整个控制面已达到生产就绪。
@@ -14,14 +12,23 @@ HA/migration 和完整安全发布 gate，因此不能据此宣称整个控制�
 
 ## 使用签名发布包管理独立 Broker
 
-`flowie_server --config <file> --profile flowie --require-security` 支持单 Domain 的
-`domain_release` 配置。作为 IoT 网关，Flowie 接收 MQTT 消息，验证设备身份并执行
-当前 Domain 的 ACL。已映射的消息先持久化入队，再交给常驻 RulesForge，输出由下游处理器接收。
+`flowie_server --config <file> --profile flowie` 支持单 Domain 的
+`domain_release` 配置。Flowie 前端接收 MQTT 消息、验证设备身份、执行 Domain ACL，
+然后将已映射的消息写入 Flowie 的持久 FIFO。Flowie 消费线程按顺序取件和确认完成。
+RulesForge 执行规则，Flowie 将产生的输出投递给外部平台。
 首次部署通过管理 HTTPS 激活基线包，Broker 随即按该包接受设备连接。
+
+```mermaid
+flowchart LR
+    F["Flowie 前端"] --> Q["Flowie FIFO<br/>TurboDB ORM 或 Redis Streams"]
+    Q --> R["RulesForge"]
+    R -->|规则输出| D["Flowie 投递"]
+    D -->|mTLS HTTPS| P["外部平台"]
+```
 
 | 职责 | 入口 |
 | --- | --- |
-| Domain Configuration | 通过部署 YAML 设置 MQTT 监听、HTTPS 用户认证、证书信任、RulesForge 运行时和下游连接。 |
+| Domain Configuration | 通过部署 YAML 设置 MQTT 监听、认证与证书信任、Flowie FIFO、RulesForge 运行时和外部平台连接。 |
 | Domain Packages | 通过管理 HTTPS 上传、校验和激活命名的签名包。包内定义 Domain 的 ACL、规则、schema、脚本和逻辑输出名。 |
 | 设备管理 | 在认证服务管理设备身份、凭据和 Domain 归属。 |
 | 下游处理 | 在独立的 mTLS HTTPS 接收端执行写库、告警或转发。 |
@@ -42,7 +49,7 @@ RulesForge provider 文件名使用部署 SDK 提供的 DLL。
 当前使用证书公钥固定和有效期校验，部署方显式选择 `revocation: not_checked`。
 更改信任、资源或验证器时更新 `validation_policy_revision`，候选包需要重新校验。
 
-使用同一套配置先运行 `flowie_server --check --config <file> --profile flowie --require-security`
+使用同一套配置先运行 `flowie_server --check --config <file> --profile flowie`
 验证证书、包仓库和已激活发布。预检打开仓库但不监听端口。正常启动去掉 `--check`。
 通过现有 `--protocol-store-driver` 与 `--protocol-store-options` 指定持久化数据库。
 一个运行中的 Broker 独占该 Domain 的验证与激活权。每个 Domain Package 对应一个 Domain 和环境。
@@ -64,19 +71,21 @@ RulesForge provider 文件名使用部署 SDK 提供的 DLL。
 
 ### 启用 RulesForge 数据链路
 
-在 `domain_release` 配置中加入 `rulesforge`。运行时和日志文件使用绝对路径，
+在 `domain_release` 下分别配置 `queue` 和 `rulesforge`。运行时和日志文件使用绝对路径，
 `staging_root` 由部署方创建并设为 Flowie 服务账户私有。worker 和 provider
-使用同一套 RulesForge SDK。常驻 worker 的发布基线为 [RulesForge 0.1.1](https://github.com/qigao/RulesForge/releases/tag/v0.1.1)。
-按部署平台下载 SDK，核对 `SHA256SUMS` 和 `rulesforge-sdk-manifest.json`。Windows 工作进程使用该
-清单对应的依赖 DLL 和编译器运行库，放在 worker 的 `bin` 目录，使其从本身的安装目录加载依赖。
+使用同一套 RulesForge SDK。Flowie 以支持只读路由校验命令 `V` 的 v0.1.2 为基线。
+按部署平台下载 SDK，核对 `SHA256SUMS` 和 `rulesforge-sdk-manifest.json`。
+保留归档中的运行库和目录布局。 [RulesForge v0.1.2](https://github.com/qigao/RulesForge/releases/tag/v0.1.2)
 后端的 CA 和 Flowie 专用 mTLS 凭据留在部署配置。
 
 ```yaml
+queue:
+  backend: db
+  journal_file: /var/lib/flowie/rules-journal.sqlite3
 rulesforge:
   executable: /opt/rulesforge/bin/rulesforge_stream_worker
-  provider: /opt/rulesforge/lib/librulesforge_toad.so
+  provider: /opt/rulesforge/plugins/librulesforge_toad.so
   staging_root: /var/lib/flowie/rules
-  journal_file: /var/lib/flowie/rules-journal.sqlite3
   timeout_ms: 2000
   sinks:
     - name: alerts
@@ -89,6 +98,16 @@ rulesforge:
 签名包里的 `rules/flow.json` 绑定精确 MQTT 主题、RulesForge 入口及事实类型。
 主题必须在该 Domain 下。ACL 控制数据发布者和水位线发布者的权限。发布包只需要
 指定逻辑输出名，例如 `alerts`，部署方提供目的地址和凭据。
+Flowie 在校验、激活和恢复时向 worker 检查所有入口与事实类型绑定。无效绑定会使准备失败。
+
+迁移旧包时，从 `rules/program.json` 删除 `mode`，将窗口时长写成带单位的值
+（例如 `window:time(100ms)`），并使 `provider` 与部署 SDK 的文件名一致。
+新 Slate Windows SDK 的 provider 位于 `plugins/rulesforge_toad.dll`。
+RulesForge v0.1.2 使用 Toad 0.1.6。将旧脚本中的 `func` 改为 `function`，其余语法按升级说明更新。
+[Toad 0.1.6 升级说明](https://github.com/qigao/ToadScript/releases/tag/v0.1.6#upgrading)
+重新计算文件清单并签名。若线上仍激活旧格式的处理代，先暂停规则主题发布并排空日志队列。
+用旧部署激活一份只包含 ACL 的过渡发布，随后升级 Flowie 和 RulesForge SDK。
+以过渡发布为基线验证并激活新版签名包，确认 `processing_ready` 为 `true` 后恢复发布。
 
 ```json
 {
@@ -101,9 +120,14 @@ rulesforge:
 数据消息格式为 `{"id":"order-1","time_ms":200,"data":{"amount":15,"total":0,"done":false}}`。
 `id` 在发布者身份内唯一，`time_ms` 是非负整数。水位线主题接收 `{"time_ms":201}`，
 发布者负责按顺序推进水位线。规则主题要求普通非 retained 的 PUBLISH，MQTT 遗嘱及
-未映射主题沿用 Broker 投递。规则主题的 MQTT QoS 1/2 确认表示 Flowie 已将消息提交至
-持久化入站队列。后端独立按队列顺序处理。QoS 2 持久会话保留每次交换的标识。
+未映射主题沿用 Broker 投递。规则主题的 MQTT QoS 1/2 确认以持久化入队为准。
+前端交接认证身份、主题、原始消息和当前发布代次。后端解析事件或水位线，
+由 RulesForge 校验事实并执行规则。QoS 2 持久会话保留每次交换的标识。
 若入队已提交而 PUBREC 状态尚未提交，重连后的重传复用已提交的任务。
+时间窗口在水位线达到事件时间时纳入该事件。进程恢复后由发布者继续推进水位线。
+后端发生永久故障后，新的规则主题消息会被拒绝。管理接口
+`GET /domains/:domain/status` 的 `processing_ready` 表示当前处理链路是否可接收新工作，
+取值为 `true`、`false` 或无处理链路时的 `null`。ACL 就绪状态由 `ready` 提供。
 
 Retro v3 的上行 Topic 可在 `sources` 条目添加 `"format":"retro_v3"`。该输入使用数字 `version:3`、
 `id`、`kind`、`name`、UTC 秒 `time` 和对象 `data`。ACK 可以省略 `name`。Flowie 按发布者和 ID 隔离工作项，
@@ -111,6 +135,37 @@ Retro v3 的上行 Topic 可在 `sources` 条目添加 `"format":"retro_v3"`。�
 签名包声明 `message RetroReceipt { string kind; string name; string body; }`。
 规则可按 `kind`、`name` 选择回执，并把 `body` 作为 HTTPS sink 输出。已有来源省略 `format` 后沿用
 `time_ms` 和 `data` 输入。该格式用于透传协议事件，支付终态、回执关联和持久化由 Portal 与支付服务处理。
+
+### 选择处理队列的存储
+
+在 `domain_release.queue` 选择存储。启用 `domain_release.rulesforge` 时必须配置该队列。
+队列负责持久接收、顺序和 QoS 2 去重，处理器负责消费后的规则执行。
+
+```yaml
+queue:
+  backend: db
+  journal_file: /var/lib/flowie/rules-journal.sqlite3
+```
+
+使用 Redis 时，在 `domain_release` 下配置以下队列。Flowie 通过 TurboDB 的 Tedis 连接
+`127.0.0.1`。使用同一信任边界内的独立 Redis 7.2+ 实例，开启 AOF 并设置
+`maxmemory-policy noeviction`。连接需要允许 `CONFIG GET maxmemory-policy`、`EVAL`
+和 `WAITAOF`。同一 namespace、环境和 Domain 只运行一个 Flowie 实例。
+
+```yaml
+queue:
+  backend: redis
+  port: 6379
+  namespace: gateway-a
+```
+
+切换前暂停规则主题的发布，等待队列排空和 QoS 2 交换完成，停止 Flowie，
+并一起备份原队列、发布库和 MQTT 会话库。先在目标存储上确认已激活的发布就绪，
+再恢复发布。历史和未完成任务由原存储保留。回滚前也需要排空当前队列并完成 QoS 2 交换。
+
+联调时在父环境设置 `FLOWIE_TEST_REDIS_PORT`、`FLOWIE_TEST_RULESFORGE_EXECUTABLE`
+和 `FLOWIE_TEST_RULESFORGE_PROVIDER`，连接独立测试 Redis 实例后运行
+`slate test --preset rulesforge-redis --targets test_flowie_control_release_redis test_flowie_server_runtime`。
 
 ### 下游处理器接入
 
@@ -127,16 +182,26 @@ Flowie 后端记录规则处理开始、完成时间和状态。它在发送前�
 服务成功启动后，已排队的消息继续处理，中断中的任务标记为中断并保留记录。
 RulesForge 窗口按重新加载的发布包重新建立。
 
-SQLite 表 `flowie_rule_event` 保存输入和处理过程，`flowie_rule_output` 保存输出及
-投递状态。每代最多 256 条未完成任务。每个 Domain 的输入、输出各保留最多 8192 条。
-达到历史容量时，写入事务淘汰最早可回收的已完成记录。未完成或投递结果未知的记录会保留，
-没有可回收记录时返回容量错误。需要保留更长历史的部署可定期备份 SQLite 日志。
+每代最多 256 条未完成任务。每个 Domain 的输入、输出各保留最多 8192 条。
+达到历史容量时淘汰最早可回收的已完成记录。未完成或投递结果未知的记录会保留，
+没有可回收记录时返回容量错误。
 
-`journal_file` 使用独立的 SQLite 文件，和 Broker 会话数据库分开。运行日志通过
-`flowie_rule_generation` 关联签名发布摘要。恢复时应使用同一备份点的两份数据库。
-未完成记录缺少摘要归属，或归属与当前发布不符时，服务启动失败。升级前请让旧服务处理完
-已接收的任务，并在停止写入后备份两份数据库。
+SQLite 使用 `flowie_rule_event`、`flowie_rule_output` 和 `flowie_rule_generation`
+记录输入、输出和签名发布摘要。Redis 使用独立的 Domain Stream、日志和回执。
+恢复时应使用同一备份点的队列、发布库和会话库。未完成记录缺少摘要归属或与当前
+发布不符时，服务启动失败。
 旧代次还有未完成任务时，激活请求会返回忙，待任务达成终态后可重新提交。
+队列排空后，若仍有事件等待水位线，激活会取消旧窗口中尚未覆盖的时间区间。
+两种队列都在发布库的 `flowie_domain_release_window_cancellation` 表按旧代次记录
+摘要、最后完成的水位线 `watermark_ms`、最大事件时间 `max_event_ms` 及
+`SALTS_ECANCELED`。未收到水位线时记为 -1。记录与激活在同一事务提交，重放不会重复写入。
+该记录覆盖正常切换，进程崩溃后的窗口仍按空状态恢复。需要完整输出时，先停止数据发布，
+推进水位线并等待投递完成，再切换发布或队列。
+
+Redis 启动校验会拒绝残留 Stream 但缺少元数据、游标越界或待处理记录不连续的状态。
+整个 namespace 为空时无法判断是否首次启用，恢复前仍须核对备份点。
+SQLite 回滚失败或 Redis 写入无法确认时，`processing_ready` 变为 `false`，
+修复存储后需重启以恢复处理。
 
 ### 网关状态与 Monitor 订阅
 
@@ -213,7 +278,7 @@ channels:
     kind: auth_provider
     config:
       backend: https
-      url: https://auth.internal.example/v4/authenticate
+      url: https://auth.internal.example/identity/authenticate
       method: password
       service_id: broker-main
       service_domain: platform-services
@@ -224,7 +289,7 @@ channels:
         ca_file: /etc/flowie/auth-ca.pem
 ```
 
-认证服务可使用现有 `flowie-control` 的 `POST /v4/authenticate`。在 Control 启用
+认证服务可使用现有 `flowie-control` 的 `POST /identity/authenticate`。在 Control 启用
 `auth.enabled`，为 Broker 配置持有 `flowie_auth_client` 角色的服务凭据，由 Control 管理用户和凭据。
 此示例中，客户端使用 MQTT username、password 和 TLS 客户端证书连接。Broker 将凭据及
 已验证的证书指纹交给认证服务。返回的主体必须属于当前部署 Domain。Broker 按主体的
@@ -267,9 +332,8 @@ USTAR，由接收器落盘并执行入口 YAML。仅含 ACL 和 Praktor 指令�
 按[根 README](../README.md#build-and-test)恢复匹配的 SDK，然后构建：
 
 ```powershell
-cmake --preset native-release-user -DBUILD_TESTS=ON -DFLOWIE_BUILD_TESTS=ON
-cmake --build --preset native-release-user
-& ./build/native-release-user/bin/flowie-control.exe --check --config C:/flowie/control.yml
+slate build --preset tests --build-dir build/windows
+& ./build/windows/bin/flowie-control.exe --check --config C:/flowie/control.yml
 ```
 
 真实 listener/Auth/ACL gate 使用临时证书、TurboDB 测试驱动和子进程，覆盖本地 credential 成功/拒绝、
@@ -277,17 +341,17 @@ cmake --build --preset native-release-user
 测试不修改源码树中的部署文件：
 
 ```powershell
-ctest --preset native-release-user -R '^test_flowie_control_https_integration$' --no-tests=error --output-on-failure
+slate test --preset tests --build-dir build/windows --target test_flowie_control_https_integration
 ```
 
 Repository 事务、生产本地 Auth、ACL generation 与 JSON-RPC management service 通过
-[Control 的 CTest 注册](../flowie/control/tests/CMakeLists.txt)验证。
+[Control 的 Slate 注册](../flowie/control/tests/module.json)验证。
 
 也可使用环境变量，优先级固定为 CLI、进程环境、显式 DotEnv：
 
 ```powershell
 $env:FLOWIE_CONTROL_CONFIG = "C:/flowie/control.yml"
-& ./build/native-release-user/bin/flowie-control.exe --check
+& ./build/windows/bin/flowie-control.exe --check
 ```
 
 仅在本地开发时使用 `--env-file/-E`。程序不会隐式读取当前目录 `.env`。`--check` 解析完整 schema，
@@ -296,51 +360,12 @@ CA/certificate/private key；它不打开 listener、不连接第三方服务或
 migration。证书、私钥、CA 或 secret reference 无法加载时立即失败，不回退到 HTTP、其他 TurboDB
 driver 或本地 credential。
 
-## 用 Praktor 发布并验证 ACL
-
-[ACL 工作流](../flowie/control/examples/praktor/acl-policy.yml)通过现有 HTTPS 接口试跑、
-写入、校验并发布 ACL，再用发布返回的版本请求两次授权判定。示例给一个测试用户允许向指定主题
-PUBLISH，并显式拒绝对同一主题 SUBSCRIBE。验证使用该用户的测试 principal，roles 和 groups
-为空，覆盖 Control 的 ACL Decision API。
-
-在仓库根目录运行，使用 Praktor 0.2.0 及其配套运行库，以及支持变量展开的 curl。
-Windows 的临时 CA 若触发系统 Schannel 的吊销状态错误，可在
-[`control-policy-rpc.yml`](../flowie/control/examples/praktor/control-policy-rpc.yml) 和
-[`control-acl-decision.yml`](../flowie/control/examples/praktor/control-acl-decision.yml)
-中将 `provider.path` 配置为 [LibreSSL 版 curl](https://curl.se/windows/) 的绝对路径。本地夹具
-通过该版本执行 HTTPS 校验。为隔离的测试 Domain 准备已启用的 operator 用户和以下进程环境变量。
-
-| 变量 | 值 |
-| --- | --- |
-| `FLOWIE_CONTROL_ORIGIN` | Control HTTPS origin，例如 `https://control.example.com:8443` |
-| `FLOWIE_CONTROL_CA_FILE` | 对该 HTTPS 服务有效的 CA PEM 文件 |
-| `FLOWIE_CONTROL_MANAGEMENT_TOKEN` | 目标 Domain 的 `policy_admin` 管理会话 token，按[管理登录契约](MANAGEMENT_RPC_API.md#create-a-management-session)取得 |
-| `FLOWIE_CONTROL_ACL_TOKEN` | 拥有 `flowie_acl_client` 权限的服务凭据 |
-| `FLOWIE_CONTROL_ACL_SERVICE_ID`、`FLOWIE_CONTROL_ACL_SERVICE_DOMAIN` | ACL 服务凭据对应的主体和 Domain |
-| `FLOWIE_ACL_DOMAIN`、`FLOWIE_ACL_USER` | 待修改 ACL 的测试 Domain 和 operator 用户 |
-| `FLOWIE_ACL_TOPIC` | 属于该 Domain 的具体测试主题，例如 `root-a/praktor/telemetry` |
-| `FLOWIE_ACL_REQUEST_ID` | 此次规则变更的唯一 ID。重试同一变更时沿用，改变输入时换新 ID |
-| `FLOWIE_ACL_EXPIRES_AT` | 发布策略的 Unix 秒级到期时间，`0` 表示无到期时间 |
-
-令牌由 curl 从进程环境读取。请求采用 HTTP/1.1 over TLS，校验证书和主机名。用 `preview` 只试跑，
-用 `verify` 执行完整流程。
-
-```text
-praktor --config flowie/control/examples/praktor/acl-policy.yml --task preview --timeout-ms 60000
-praktor --config flowie/control/examples/praktor/acl-policy.yml --task verify --timeout-ms 60000
-```
-
-`verify` 会替换该用户的整份草稿规则，占用 ordinal 10，并发布该 Domain 的**全部草稿**。
-执行期间应只由该工作流修改此测试 Domain 的草稿。现有发布 RPC 在写事务内重新校验，
-试跑与发布之间的草稿修改仍可能影响发布内容。写草稿和发布是两次独立事务。
-如果发布后的探测失败，用 `control.policy.status` 确认当前版本。
-
 ## Auth 来源选择
 
 本文中的“HTTP 认证”一律表示使用 HTTPS 的版本化 JSON 契约。企业/第三方集成只允许以下链路：
 
 ```text
-MQTT Broker -> HTTPS /v4/authenticate -> flowie-control
+MQTT Broker -> HTTPS /identity/authenticate -> flowie-control
                                          |
                                          +-> HTTPS third-party assertion service
                                          +-> local authorization Repository
@@ -401,7 +426,7 @@ principal 映射；ACL 始终只来自 flowie/control Repository。其请求 `do
 | `management.session.ttl_seconds` | 会话上限，默认 `3600`，最大 `86400`；不会超过认证 principal expiry |
 | `management.login_executor.*` | 本地管理登录的 `workers/queue_capacity/deadline_ms`，默认 `4/128/10000`；任一外部 Auth provider 启用时禁止显式配置 |
 | `dashboard.enabled` | 是否注册固定 HTMX Dashboard 路由 |
-| `auth.enabled` | 是否注册 `/v4/authenticate` 与 `/v4/acl/check`；默认关闭 |
+| `auth.enabled` | 是否注册 `/identity/authenticate`；默认关闭 |
 | `auth.local_executor.workers` | 本地 Auth 同步 verifier worker 数，`1..64`，默认 `4` |
 | `auth.local_executor.queue_capacity` | 本地 Auth 等待队列容量，`1..4096`，默认 `128`；满载返回 429 |
 | `auth.local_executor.deadline_ms` | 本地 Auth HTTP 等待上限，`1..60000`，默认 `10000`；到期返回 503 |
@@ -425,9 +450,8 @@ principal 映射；ACL 始终只来自 flowie/control Repository。其请求 `do
 
 当 `auth.enabled: true` 时还必须设置 `listener_id` 和 `method`。Broker caller 必须是 Repository 中
 enabled 的 service principal，持有 generated credential，并按 endpoint 分配 `flowie_auth_client` 或
-`flowie_acl_client`；Control YAML 不保存 service binding 或 token。auth cache 容量最大 4096，TTL 最大 60 秒，
 同一组容量/TTL 限制同时约束 positive credential cache 与 principal snapshot cache。principal cache
-命中仍会复核 user/credential revision、全局 store revision 与 policy version，任一事实源不可用时
+命中仍会复核 user/credential revision 和全局 store revision，任一事实源不可用时
 fail closed。
 认证服务还会在 Argon2id/KDF 前执行双层 token bucket：默认每个已验证 service caller 为
 `100 requests/s`、burst `200`，每个 `(caller, domain, principal)` 为 `5 requests/s`、burst `10`。
@@ -488,7 +512,7 @@ credential 创建；bootstrap 完成后重启只验证系统管理员结构，�
 `root-a/root-b/...`，再显式为目标 root 创建首位用户，通过 `control.password.set` 的 `create` mode
 设置人类密码，并创建、分配 `security_admin` 角色。管理员重置已有密码时必须显式使用 `replace`
 mode，不会从 create 失败自动降级为替换。后续只通过登录 session 保护的 JSON-RPC 创建/禁用用户，生成/轮换/
-撤销 credential，维护 Group/Role，验证并发布 ACL；不得再次添加 bootstrap，也不得直接修改数据库。
+撤销 credential，维护 Group/Role。网关 ACL 通过签名 Domain 发布包校验并激活。
 
 Dashboard 对该流程提供同一组命令的可视化入口。`system/admin` 重新登录后，在 Overview 的
 “Third-party platform setup” 中先创建并切换到第三方专属 Domain，再在 Users 中创建 `human` 用户。
@@ -530,11 +554,11 @@ service credential。
 第三方平台管理 Control 时，应在自己的 Domain 中使用独立 principal，并由平台后端通过
 `/v2/control/login` 获取短期 management session，再以该 session 调用 `/v2/control/rpc`。浏览器端
 不得持有管理密码或 session，也不能从其他 Origin 直接登录。按职责组合保留角色：只读使用
-`viewer`，Group 管理使用 `viewer + user_admin`，ACL 管理使用 `viewer + policy_admin`；只有确实负责
+`viewer`，Group 管理使用 `viewer + user_admin`。发布 ACL 需要对应 Domain 的发布权限。只有确实负责
 整个 Domain 的平台才使用 `security_admin`。
 
 此处的 management session 与 generated credential 相互独立。Repository service principal 的
-generated credential 只保护 Broker 到 `/v4/authenticate`、`/v4/acl/check` 的调用；MQTT principal 的
+generated credential 只保护 Broker 到 `/identity/authenticate` 的调用；MQTT principal 的
 generated credential 可作为 MQTT password。两者都不能作为 `/v2/control/rpc` 的 Bearer token，
 也不得相互复用。
 session 在过期、显式撤销或容量淘汰后由第三方后端重新登录获取；Flowie 重启不会撤销尚未过期的
@@ -546,7 +570,7 @@ session 在过期、显式撤销或容量淘汰后由第三方后端重新登录
 Client Identifier，用于 Session、takeover、订阅状态和集群路由。Client ID 可以是随机/哈希风格的
 非空字符串，不是凭据，也不从 Username 派生；需要持久 Session 时，重连必须复用同一个 Client ID。
 不得 Base64 解码 Token，也不得继续使用旧的 Base64 credential 环境变量。
-`/v4/authenticate` 请求中的 `secret_base64` 仅是 Broker 在 HTTP JSON 中
+`/identity/authenticate` 请求中的 `secret_base64` 仅是 Broker 在 HTTP JSON 中
 传输 MQTT Password 字节的内部编码，不是设备配置格式。升级现有设备必须 rotate credential 并原子替换
 配置；旧二进制 credential 没有兼容或 fallback 路径。
 
@@ -556,7 +580,7 @@ User Name 见 [`3.1.3.5`](https://docs.oasis-open.org/mqtt/mqtt/v5.0/os/mqtt-v5.
 标准没有要求二者相等。Flowie 启用认证时要求 User Name 非空；Client ID 遵循 MQTT 版本规则，使用
 HAProxy 的 server/cluster 接入部署还会在代理层要求 Client ID 非空。
 
-未配置外部 provider 时，`/v4/authenticate` 使用 Repository 中的本地 credential verifier；配置
+未配置外部 provider 时，`/identity/authenticate` 使用 Repository 中的本地 credential verifier；配置
 `external_https` 或 `jwt_jwks` 时，它严格替换本地 verifier，失败不会回退本地密码。不在 `flowie-control` 进程内
 加载 OIDC、LDAP/AD、RADIUS 或第三方数据库 SDK；它们全部由第三方 HTTPS 服务内部处理。
 
@@ -625,10 +649,6 @@ auth:
       ca_file: certs/identity-ca.pem
 ```
 
-`POST /v4/acl/check` 只接受具有 `flowie_acl_client` Role 的受信 service bearer。请求 body 的
-principal Domain 来自 Broker 先前获得的 Auth principal；MQTT 客户端不能通过 path、query、header
-或自定义 JSON 指定 Domain。响应是 version 4 的单次 allow/deny decision，不返回 ACL bundle。
-
 第三方成功断言的 `issuer` 和 `subject_type` 必须精确匹配配置，稳定 `subject` 被解释为当前 Domain
 中的本地 `principal_id`。Repository 随后重新检查该 principal 存在且 enabled，并只从本地事实源加载
 Role/Group；第三方 groups 只是有界映射输入，不会自动获得本地权限。第三方拒绝、超时、TLS/协议错误、
@@ -670,13 +690,15 @@ credential 仍不会建立控制面到 Broker 的即时 push 通道，最坏传�
 ## Domain 数据导出与导入
 
 安装产物 `flowie-control-data` 用于迁移一个非 `system` Domain 的声明式管理数据。构建时
-`tbe_compiler` 从 `flowie/control/schema/flowie_control_data.schema` 生成 SQLite 与 PostgreSQL DDL；工具使用
+`tbe_compiler` 从 `flowie/control/schema/control_data.schema` 生成 SQLite 与 PostgreSQL DDL；工具使用
 版本化 SQLite manifest（`.db`）作为可移植交换格式。manifest 包含 User、Group 层级、直接 membership、
 Role、直接 Role assignment、ACL draft 与发布状态，不包含密码/verifier、service token、management
 session 或历史 audit。它不是物理数据库备份，也不能替代升级前的完整备份。
 
 导出和导入必须在停止 Control/Flowie Server 写入后执行，并使用与 Control 相同的 YAML 和 secret 环境。
-导出拒绝覆盖已有文件；它先写同目录临时文件，读取前后 revision 一致后才原子发布：
+导出拒绝覆盖已有文件。工具先写同目录临时文件，在 revision 一致且通过导入结构预检后原子发布。
+若历史 ACL 仍引用已删除的组，导出会报告引用错误并清理临时文件。此时应保留原仓库的物理备份，
+核对历史主体关系。不要为了通过导出而重新创建同名授权组。迁移文件格式保持不变。
 
 ```bash
 flowie-control-data export \
@@ -719,9 +741,7 @@ MQTT CONNECT；文档中的 `read`、`write`、`readwrite` 分别控制 SUBSCRIB
 使用 `<domain>/<bounded MQTT filter>`，支持完整 segment 的 `%u` username、`%c` client ID、MQTT
 `+`/终端 `#` wildcard，以及终端 alternatives；`groups`、`devices` 不再是固定结构关键字。
 
-完整 grammar、canonical 格式、主体约束、容量限制，以及 Control UI/Management RPC 的
-draft、validate、publish 流程见 [ACL_GRAMMAR.md](ACL_GRAMMAR.md)。旧的 pipe-delimited internal rule
-不是 Control ACL 输入格式。
+ACL 语法和容量见 [ACL_GRAMMAR.md](ACL_GRAMMAR.md)。将 ACL 写入签名包，通过 Domain Packages 校验并激活。
 
 ## 登录会话与管理权限
 
@@ -769,7 +789,7 @@ Compose 的组合入口分别启动 Broker 和 Control，并在任一子进程�
 原生部署可直接启动 Control，Broker 按自己的 YAML 通过 HTTPS 调用它：
 
 ```powershell
-& ./build/native-release-user/bin/flowie-control.exe --config C:/flowie/control.yml
+& ./build/windows/bin/flowie-control.exe --config C:/flowie/control.yml
 ```
 
 Control 通过 Chttp App 绑定配置中的 HTTPS listener。客户端证书验证默认为 `none`。
@@ -779,7 +799,7 @@ Auth、Dashboard 和 RPC 绑定，再销毁 app、caller-owned RPC context、ser
 Repository 关闭失败会返回进程错误而不是静默退出。
 
 Dashboard 入口为 `/v2/control/dashboard`，只显示状态概览；管理数据集使用独立页面：
-`/v2/control/dashboard/users`、`/groups`、`/roles`、`/acls` 和 `/audit`（均以 Dashboard 入口为
+`/v2/control/dashboard/users`、`/groups`、`/roles` 和 `/audit`（均以 Dashboard 入口为
 路径前缀）。页面共享登录 session、CSRF 保护和领域 command/query service，但每次只读取并渲染当前
 数据集。`system/system_admin` 会看到 Domain 选择器：它提示 `control.domain.list` 返回的前
 100 个 Root，也接受手工输入其他已存在 Root；当前 `domain_id` 会保留在页面导航、查询、keyset
@@ -794,6 +814,6 @@ session、URL、审计或持久化明文；页面刷新、关闭提示或响应�
 选项按 parent/depth 深度优先排列；Root 节点不能成为 membership。创建 Group 时也从同一树选择
 enabled 且未达到最大深度的 parent。Groups 页面只管理树节点本身的创建与禁用，不再提供第二套
 Members 写入口。
-RPC 使用配置的 `management.rpc_path`，认证服务固定为 `POST /v4/authenticate`。反向代理必须
+RPC 使用配置的 `management.rpc_path`，认证服务固定为 `POST /identity/authenticate`。反向代理必须
 保留 `Host`，并使用公共或内部受信 TLS；不能把代理添加的身份 header 当作登录、Broker service identity
 或 Domain 来源。

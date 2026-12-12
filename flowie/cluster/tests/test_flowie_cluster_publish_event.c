@@ -1,6 +1,6 @@
-#include "flowie_cluster_publish_event_internal.h"
+#include "cluster_publish_event.h"
 
-#include "flowie_cluster_peer_wire_internal.h"
+#include "cluster_peer_wire.h"
 
 #include "tinytest.h"
 #include <core/error.h>

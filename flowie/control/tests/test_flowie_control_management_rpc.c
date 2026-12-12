@@ -1,33 +1,15 @@
-#include "flowie_control_management_rpc_internal.h"
-#include "flowie_control_test_turbodb.h"
+#include "control_management_rpc.h"
+#include "control_test_turbodb.h"
 
 #include <core/platform.h>
-#include <salts/coro.h>
-#include "flowie_control_credential_internal.h"
+#include "control_credential.h"
 #include "tinytest.h"
 #include <core/error.h>
 #include <json_parser.h>
 #include <threads/threads.h>
 
-#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
-
-typedef enum management_rpc_policy_operation_e {
-  MANAGEMENT_RPC_POLICY_VALIDATE = 1,
-  MANAGEMENT_RPC_POLICY_PUBLISH = 2,
-  MANAGEMENT_RPC_POLICY_DRY_RUN = 3
-} management_rpc_policy_operation_t;
-
-typedef struct management_rpc_policy_gate_s {
-  management_rpc_policy_operation_t operation;
-  atomic_int entered;
-  atomic_int completed;
-  atomic_int release;
-  atomic_int status_completed;
-} management_rpc_policy_gate_t;
-
-static _Atomic(management_rpc_policy_gate_t *) management_rpc_active_policy_gate;
 
 typedef struct management_rpc_fixture_s {
   flowie_control_management_caller_t caller;
@@ -36,67 +18,7 @@ typedef struct management_rpc_fixture_s {
   int external_https_enabled;
   size_t external_https_stats_calls;
   flowie_control_external_https_authenticator_stats_t external_https_stats;
-  management_rpc_policy_gate_t *policy_gate;
-  flowie_control_repository_t repository;
-  flowie_control_repository_policy_ops_t policy_ops;
 } management_rpc_fixture_t;
-
-static int management_rpc_policy_gate_wait(management_rpc_policy_operation_t operation) {
-  management_rpc_policy_gate_t *gate =
-      atomic_load_explicit(&management_rpc_active_policy_gate, memory_order_acquire);
-  if (!gate || gate->operation != operation) return SALTS_EINVAL;
-  atomic_store_explicit(&gate->entered, 1, memory_order_release);
-  while (!atomic_load_explicit(&gate->release, memory_order_acquire))
-    sleep_ms(1u);
-  atomic_store_explicit(&gate->completed, 1, memory_order_release);
-  return SALTS_OK;
-}
-
-static int management_rpc_policy_validate(void *ctx, const char *domain_id,
-                                          flowie_control_policy_validation_t *out) {
-  int rc;
-  (void)ctx;
-  if (!domain_id || !out || out->size < sizeof(*out)) return SALTS_EINVAL;
-  rc = management_rpc_policy_gate_wait(MANAGEMENT_RPC_POLICY_VALIDATE);
-  if (rc != SALTS_OK) return rc;
-  out->store_revision = 2u;
-  out->rule_count = 3u;
-  out->deny_rule_count = 1u;
-  return SALTS_OK;
-}
-
-static int management_rpc_policy_publish(void *ctx,
-                                         const flowie_control_policy_publish_command_t *command,
-                                         flowie_control_policy_publish_result_t *result) {
-  int rc;
-  (void)ctx;
-  if (!command || command->size < sizeof(*command) || !result || result->size < sizeof(*result))
-    return SALTS_EINVAL;
-  rc = management_rpc_policy_gate_wait(MANAGEMENT_RPC_POLICY_PUBLISH);
-  if (rc != SALTS_OK) return rc;
-  result->revision = 3u;
-  result->policy_version = 2u;
-  result->replayed = 0;
-  return SALTS_OK;
-}
-
-static int management_rpc_policy_dry_run(void *ctx, const char *domain_id,
-                                         const flowie_control_policy_dry_run_change_t *changes,
-                                         size_t change_count,
-                                         flowie_control_policy_dry_run_result_t *result) {
-  int rc;
-  (void)ctx;
-  if (!domain_id || !changes || change_count == 0u || !result || result->size < sizeof(*result))
-    return SALTS_EINVAL;
-  rc = management_rpc_policy_gate_wait(MANAGEMENT_RPC_POLICY_DRY_RUN);
-  if (rc != SALTS_OK) return rc;
-  result->valid = 1;
-  result->store_revision = 2u;
-  result->rule_count = 2u;
-  result->deny_rule_count = 0u;
-  result->diagnostic_count = 0u;
-  return SALTS_OK;
-}
 
 static int management_rpc_resolve(void *ctx, const Req *request,
                                   flowie_control_management_caller_t *caller_out) {
@@ -145,15 +67,6 @@ management_rpc_open(char **path_out, flowie_control_store_t **store_out,
   root.occurred_at = 1000u;
   check_equal(flowie_control_store_domain_create(*store_out, &root, &root_result), SALTS_OK);
   service_config.repository = flowie_control_store_repository(*store_out);
-  if (fixture->policy_gate) {
-    fixture->repository = *service_config.repository;
-    fixture->policy_ops = *fixture->repository.policy;
-    fixture->policy_ops.validate = management_rpc_policy_validate;
-    fixture->policy_ops.dry_run = management_rpc_policy_dry_run;
-    fixture->policy_ops.publish = management_rpc_policy_publish;
-    fixture->repository.policy = &fixture->policy_ops;
-    service_config.repository = &fixture->repository;
-  }
   check_equal(flowie_control_management_service_create(&service_config, service_out), SALTS_OK);
   rpc_config.endpoint = "/v2/control/rpc";
   rpc_config.enable_batch = 0;
@@ -233,406 +146,42 @@ static int management_rpc_error_code(json_value_t *document) {
   return error ? (int)json_number(json_object_get(error, "code")) : 0;
 }
 
-typedef struct management_rpc_responsiveness_scenario_s {
-  flowie_control_management_rpc_server_t *server;
-  flowie_control_http_app_t *app;
-  flowie_control_http_security_context_t security;
-  management_rpc_policy_gate_t *gate;
-  const char *policy_body;
-  int policy_ok;
-  int status_ok;
-  int status_completed_before_policy;
-} management_rpc_responsiveness_scenario_t;
-
-static void management_rpc_policy_task(coro_t *co, void *arg) {
-  management_rpc_responsiveness_scenario_t *scenario =
-      (management_rpc_responsiveness_scenario_t *)arg;
-  json_value_t *document = NULL;
-  mem_pool_t arena;
-  int status = SALTS_EIO;
-  (void)co;
-  if (mem_init(&arena, 0u) != 0) return;
-  document = management_rpc_call(scenario->server, scenario->app, &arena, &scenario->security,
-                                 scenario->policy_body, &status);
-  scenario->policy_ok = status == SALTS_OK && management_rpc_error_code(document) == 0;
-  json_free(document);
-  mem_destroy(&arena);
-}
-
-static void management_rpc_status_task(coro_t *co, void *arg) {
-  static const char status_body[] =
-      "{\"jsonrpc\":\"2.0\",\"method\":\"control.system.status\",\"id\":3}";
-  management_rpc_responsiveness_scenario_t *scenario =
-      (management_rpc_responsiveness_scenario_t *)arg;
-  json_value_t *document = NULL;
-  mem_pool_t arena;
-  int status = SALTS_EIO;
-  (void)co;
-  while (!atomic_load_explicit(&scenario->gate->entered, memory_order_acquire))
-    (void)coro_yield();
-  if (mem_init(&arena, 0u) == 0) {
-    document = management_rpc_call(scenario->server, scenario->app, &arena, &scenario->security,
-                                   status_body, &status);
-    scenario->status_ok = status == SALTS_OK && management_rpc_error_code(document) == 0;
-    json_free(document);
-    mem_destroy(&arena);
-  }
-  scenario->status_completed_before_policy =
-      !atomic_load_explicit(&scenario->gate->completed, memory_order_acquire);
-  atomic_store_explicit(&scenario->gate->status_completed, 1, memory_order_release);
-  atomic_store_explicit(&scenario->gate->release, 1, memory_order_release);
-}
-
-static void management_rpc_watchdog(void *arg) {
-  management_rpc_policy_gate_t *gate = (management_rpc_policy_gate_t *)arg;
-  uint64_t deadline = monotonic_ms() + 750u;
-  while (!atomic_load_explicit(&gate->status_completed, memory_order_acquire) &&
-         monotonic_ms() < deadline)
-    sleep_ms(1u);
-  atomic_store_explicit(&gate->release, 1, memory_order_release);
-}
-
-static void management_rpc_run_responsiveness_scenario(management_rpc_policy_operation_t operation,
-                                                       const char *policy_body) {
-  char *path = NULL;
-  flowie_control_store_t *store = NULL;
-  flowie_control_management_service_t *service = NULL;
-  flowie_control_management_rpc_server_t *server = NULL;
-  rpc_context_t *rpc = NULL;
-  flowie_control_http_app_t *app = NULL;
-  management_rpc_fixture_t fixture;
-  management_rpc_policy_gate_t gate;
-  management_rpc_responsiveness_scenario_t scenario;
-  coro_scheduler_t *scheduler;
-  sync_thread_t watchdog = NULL;
-
-  memset(&fixture, 0, sizeof(fixture));
-  memset(&gate, 0, sizeof(gate));
-  memset(&scenario, 0, sizeof(scenario));
-  gate.operation = operation;
-  atomic_init(&gate.entered, 0);
-  atomic_init(&gate.completed, 0);
-  atomic_init(&gate.release, 0);
-  atomic_init(&gate.status_completed, 0);
-  fixture.caller = (flowie_control_management_caller_t)FLOWIE_CONTROL_MANAGEMENT_CALLER_INIT;
-  fixture.caller.domain_id = "root-a";
-  fixture.caller.actor = "policy-admin-1";
-  fixture.caller.permissions =
-      FLOWIE_CONTROL_MANAGEMENT_VIEWER | FLOWIE_CONTROL_MANAGEMENT_POLICY_ADMIN;
-  fixture.now = 2000u;
-  fixture.policy_gate = &gate;
-  atomic_store_explicit(&management_rpc_active_policy_gate, &gate, memory_order_release);
-  server = management_rpc_open(&path, &store, &service, &rpc, &app, &fixture);
-  scheduler = coro_scheduler_create();
-  check_not_null(scheduler);
-  scenario.server = server;
-  scenario.app = app;
-  scenario.security.authenticated = true;
-  scenario.gate = &gate;
-  scenario.policy_body = policy_body;
-  check_not_null(coro_spawn(scheduler, management_rpc_policy_task, &scenario, NULL));
-  check_not_null(coro_spawn(scheduler, management_rpc_status_task, &scenario, NULL));
-  check_equal(sync_thread_create(&watchdog, management_rpc_watchdog, &gate), SALTS_OK);
-  coro_scheduler_run(scheduler);
-  check_equal(sync_thread_join(&watchdog), SALTS_OK);
-  sync_thread_destroy(&watchdog);
-
-  check_true(scenario.policy_ok);
-  check_true(scenario.status_ok);
-  check_true(scenario.status_completed_before_policy);
-  coro_scheduler_destroy(scheduler);
-  management_rpc_close(server, rpc, app, service, store, path);
-  atomic_store_explicit(&management_rpc_active_policy_gate, NULL, memory_order_release);
-}
-
 spec("Flowie management JSON-RPC") {
-  it("writes structured subject rules within a Salts coroutine stack") {
-    static const char create_user[] =
-        "{\"jsonrpc\":\"2.0\",\"method\":\"control.user.create\",\"params\":{"
-        "\"principal_id\":\"tenant-0cddbf38-d8ee-48c1-9165-6fc552c44fb4-tenant-admin-"
-        "fdf4f7d0-aec6-448b-9fe6-f0708d253f8a\",\"principal_type\":\"user\","
-        "\"request_id\":\"create-coro-policy-user\"},\"id\":1}";
-    static const char put_rule[] =
-        "{\"jsonrpc\":\"2.0\",\"method\":\"control.policy.subject_rule.put\","
-        "\"params\":{\"subject_kind\":\"user\","
-        "\"subject_id\":\"tenant-0cddbf38-d8ee-48c1-9165-6fc552c44fb4-tenant-admin-"
-        "fdf4f7d0-aec6-448b-9fe6-f0708d253f8a\",\"ordinal\":1025,"
-        "\"connection\":\"allow\",\"entries\":["
-        "{\"effect\":\"allow\",\"access\":\"write\","
-        "\"topic\":\"root-a/groups/beijing/mty/devices/+/camera/command\"},"
-        "{\"effect\":\"allow\",\"access\":\"write\","
-        "\"topic\":\"root-a/groups/beijing/mty/devices/+/trident/command\"},"
-        "{\"effect\":\"allow\",\"access\":\"read\","
-        "\"topic\":\"root-a/groups/beijing/mty/devices/+/camera/event\"},"
-        "{\"effect\":\"allow\",\"access\":\"read\","
-        "\"topic\":\"root-a/groups/beijing/mty/devices/+/trident/event\"}],"
-        "\"request_id\":\"put-coro-policy-rule\"},\"id\":2}";
-    char *path = NULL;
+  it("rejects every retired MQTT policy method") {
+    static const char *const methods[] = {
+        "control.policy.status", "control.policy.subject_rule.get",
+        "control.policy.subject_rule.list", "control.policy.subject_rule.put",
+        "control.policy.subject_rule.delete", "control.policy.validate",
+        "control.policy.dry_run", "control.policy.publish"};
+    management_rpc_fixture_t fixture = {0};
     flowie_control_store_t *store = NULL;
     flowie_control_management_service_t *service = NULL;
-    flowie_control_management_rpc_server_t *server = NULL;
     rpc_context_t *rpc = NULL;
     flowie_control_http_app_t *app = NULL;
-    management_rpc_fixture_t fixture = {FLOWIE_CONTROL_MANAGEMENT_CALLER_INIT, 5000u, SALTS_OK};
-    management_rpc_responsiveness_scenario_t scenario;
-    flowie_control_http_security_context_t security = {0};
-    json_value_t *document = NULL;
-    coro_scheduler_t *scheduler = NULL;
-    int status = SALTS_EIO;
-
-    memset(&scenario, 0, sizeof(scenario));
+    char *path = NULL;
+    fixture.caller = (flowie_control_management_caller_t)FLOWIE_CONTROL_MANAGEMENT_CALLER_INIT;
     fixture.caller.domain_id = "root-a";
-    fixture.caller.actor = "security-admin";
+    fixture.caller.actor = "admin";
     fixture.caller.permissions = FLOWIE_CONTROL_MANAGEMENT_SECURITY_ADMIN;
-    security.authenticated = true;
-    server = management_rpc_open(&path, &store, &service, &rpc, &app, &fixture);
-    document = management_rpc_request(server, app, &security, create_user, &status);
-    check_equal(status, SALTS_OK);
-    check_equal(management_rpc_error_code(document), 0);
-    json_free(document);
-
-    scheduler = coro_scheduler_create();
-    check_not_null(scheduler);
-    scenario.server = server;
-    scenario.app = app;
-    scenario.security = security;
-    scenario.policy_body = put_rule;
-    check_not_null(coro_spawn(scheduler, management_rpc_policy_task, &scenario, NULL));
-    coro_scheduler_run(scheduler);
-    check_true(scenario.policy_ok);
-
-    coro_scheduler_destroy(scheduler);
-    management_rpc_close(server, rpc, app, service, store, path);
-  }
-
-  it("round-trips structured subject rules and removes every legacy rule method") {
-    char *path = NULL;
-    flowie_control_store_t *store = NULL;
-    flowie_control_management_service_t *service = NULL;
-    flowie_control_management_rpc_server_t *server = NULL;
-    rpc_context_t *rpc = NULL;
-    flowie_control_http_app_t *app = NULL;
-    management_rpc_fixture_t fixture = {FLOWIE_CONTROL_MANAGEMENT_CALLER_INIT, 5000u, SALTS_OK};
-    flowie_control_http_security_context_t security = {0};
+    flowie_control_management_rpc_server_t *server =
+        management_rpc_open(&path, &store, &service, &rpc, &app, &fixture);
+    flowie_control_http_security_context_t security = {true};
     mem_pool_t arena;
-    json_value_t *document = NULL;
-    json_value_t *result;
-    json_value_t *entries;
-    int status = 0;
-
-    fixture.caller.domain_id = "root-a";
-    fixture.caller.actor = "security-admin";
-    fixture.caller.permissions = FLOWIE_CONTROL_MANAGEMENT_SECURITY_ADMIN;
-    security.authenticated = true;
     check_equal(mem_init(&arena, 0u), 0);
-    server = management_rpc_open(&path, &store, &service, &rpc, &app, &fixture);
-
-    document = management_rpc_call(
-        server, app, &arena, &security,
-        "{\"jsonrpc\":\"2.0\",\"method\":\"control.role.create\",\"params\":{"
-        "\"role_id\":\"publisher\",\"request_id\":\"create-publisher\"},\"id\":1}",
-        &status);
-    check_equal(management_rpc_error_code(document), 0);
-    json_free(document);
-
-    document =
-        management_rpc_call(server, app, &arena, &security,
-                            "{\"jsonrpc\":\"2.0\",\"method\":\"control.policy.subject_rule.put\","
-                            "\"params\":{\"subject_kind\":\"role\",\"subject_id\":\"publisher\","
-                            "\"ordinal\":10,\"connection\":\"allow\",\"entries\":[{"
-                            "\"effect\":\"allow\",\"access\":\"write\","
-                            "\"topic\":\"root-a/telemetry/%u/event\"}],"
-                            "\"request_id\":\"put-publisher-rule\"},\"id\":2}",
-                            &status);
-    check_equal(management_rpc_error_code(document), 0);
-    json_free(document);
-
-    document =
-        management_rpc_call(server, app, &arena, &security,
-                            "{\"jsonrpc\":\"2.0\",\"method\":\"control.policy.subject_rule.get\","
-                            "\"params\":{\"subject_kind\":\"role\",\"subject_id\":\"publisher\"},"
-                            "\"id\":3}",
-                            &status);
-    check_equal(management_rpc_error_code(document), 0);
-    result = json_object_get(document, "result");
-    check_equal(json_string(json_object_get(result, "subject_kind")), "role");
-    check_equal(json_string(json_object_get(result, "subject_id")), "publisher");
-    check_equal((uint64_t)json_number(json_object_get(result, "ordinal")), 10u);
-    entries = json_object_get(result, "entries");
-    check_equal(json_array_size(entries), 1u);
-    check_equal(
-        json_string(json_object_get(json_array_get(entries, 0u), "access")),
-        "write");
-    json_free(document);
-
-    document =
-        management_rpc_call(server, app, &arena, &security,
-                            "{\"jsonrpc\":\"2.0\",\"method\":\"control.policy.subject_rule.list\","
-                            "\"params\":{\"subject_kind\":\"role\",\"limit\":10},\"id\":4}",
-                            &status);
-    check_equal(management_rpc_error_code(document), 0);
-    result = json_object_get(document, "result");
-    check_equal(json_array_size(json_object_get(result, "items")), 1u);
-    json_free(document);
-
-    document = management_rpc_call(
-        server, app, &arena, &security,
-        "{\"jsonrpc\":\"2.0\",\"method\":\"control.policy.subject_rule.delete\","
-        "\"params\":{\"subject_kind\":\"role\",\"subject_id\":\"publisher\","
-        "\"request_id\":\"delete-publisher-rule\"},\"id\":5}",
-        &status);
-    check_equal(management_rpc_error_code(document), 0);
-    json_free(document);
-
-    document =
-        management_rpc_call(server, app, &arena, &security,
-                            "{\"jsonrpc\":\"2.0\",\"method\":\"control.policy.rule.put\","
-                            "\"params\":{\"ordinal\":1,\"rule_line\":\"role publisher allow\","
-                            "\"request_id\":\"legacy\"},\"id\":6}",
-                            &status);
-    check_equal(management_rpc_error_code(document), RPC_ERROR_METHOD_NOT_FOUND);
-    json_free(document);
-    document = management_rpc_call(
-        server, app, &arena, &security,
-        "{\"jsonrpc\":\"2.0\",\"method\":\"control.policy.rule.list\",\"id\":7}", &status);
-    check_equal(management_rpc_error_code(document), RPC_ERROR_METHOD_NOT_FOUND);
-    json_free(document);
-    document = management_rpc_call(
-        server, app, &arena, &security,
-        "{\"jsonrpc\":\"2.0\",\"method\":\"control.policy.rule.delete\","
-        "\"params\":{\"ordinal\":10,\"request_id\":\"legacy-delete\"},\"id\":8}",
-        &status);
-    check_equal(management_rpc_error_code(document), RPC_ERROR_METHOD_NOT_FOUND);
-    json_free(document);
-
-    management_rpc_close(server, rpc, app, service, store, path);
+    for (size_t i = 0; i < sizeof(methods) / sizeof(methods[0]); ++i) {
+      char body[128];
+      const int size = snprintf(body, sizeof(body),
+          "{\"jsonrpc\":\"2.0\",\"method\":\"%s\",\"id\":1}", methods[i]);
+      check_true(size > 0 && (size_t)size < sizeof(body));
+      int status = 0;
+      json_value_t *response = management_rpc_call(server, app, &arena, &security, body, &status);
+      check_not_null(response);
+      check_equal(status, SALTS_ENOENT);
+      check_equal(json_number(json_object_get(json_object_get(response, "error"), "code")), -32601.0);
+      json_free(response);
+    }
     mem_destroy(&arena);
-  }
-
-  it("dry-runs structured policy changes without mutating repository state") {
-    char *path = NULL;
-    flowie_control_store_t *store = NULL;
-    flowie_control_management_service_t *service = NULL;
-    flowie_control_management_rpc_server_t *server = NULL;
-    rpc_context_t *rpc = NULL;
-    flowie_control_http_app_t *app = NULL;
-    management_rpc_fixture_t fixture = {FLOWIE_CONTROL_MANAGEMENT_CALLER_INIT, 5000u, SALTS_OK};
-    flowie_control_http_security_context_t security = {0};
-    mem_pool_t arena;
-    json_value_t *document = NULL;
-    json_value_t *result = NULL;
-    uint64_t revision_before = 0u;
-    uint64_t revision_after = 0u;
-    size_t audit_before = 0u;
-    size_t audit_after = 0u;
-    int status = 0;
-
-    fixture.caller.domain_id = "root-a";
-    fixture.caller.actor = "policy-admin";
-    fixture.caller.permissions = FLOWIE_CONTROL_MANAGEMENT_POLICY_ADMIN;
-    security.authenticated = true;
-    check_equal(mem_init(&arena, 0u), 0);
-    server = management_rpc_open(&path, &store, &service, &rpc, &app, &fixture);
-
-    fixture.caller.permissions = FLOWIE_CONTROL_MANAGEMENT_SECURITY_ADMIN;
-    document = management_rpc_call(
-        server, app, &arena, &security,
-        "{\"jsonrpc\":\"2.0\",\"method\":\"control.role.create\",\"params\":{"
-        "\"role_id\":\"publisher\",\"request_id\":\"create-publisher\"},\"id\":1}",
-        &status);
-    check_equal(management_rpc_error_code(document), 0);
-    json_free(document);
-    fixture.caller.permissions = FLOWIE_CONTROL_MANAGEMENT_POLICY_ADMIN;
-    check_equal(flowie_control_store_revision(store, &revision_before), SALTS_OK);
-    check_equal(flowie_control_store_audit_count(store, &audit_before), SALTS_OK);
-
-    document = management_rpc_call(
-        server, app, &arena, &security,
-        "{\"jsonrpc\":\"2.0\",\"method\":\"control.policy.dry_run\",\"params\":{"
-        "\"changes\":[{\"operation\":\"put\",\"subject_kind\":\"role\","
-        "\"subject_id\":\"publisher\",\"ordinal\":10,\"connection\":\"allow\","
-        "\"entries\":[{\"effect\":\"allow\",\"access\":\"write\","
-        "\"topic\":\"root-a/telemetry/%u/event\"}]}]},\"id\":2}",
-        &status);
-    check_equal(status, SALTS_OK);
-    check_equal(management_rpc_error_code(document), 0);
-    result = json_object_get(document, "result");
-    check_not_null(result);
-    check_true(json_bool(json_object_get(result, "valid")));
-    check_equal((uint64_t)json_number(json_object_get(result, "store_revision")),
-                revision_before);
-    check_equal((uint64_t)json_number(json_object_get(result, "rule_count")), 2u);
-    check_equal(json_array_size(json_object_get(result, "diagnostics")), 0u);
-    json_free(document);
-
-    fixture.caller.permissions = FLOWIE_CONTROL_MANAGEMENT_VIEWER;
-    document = management_rpc_call(
-        server, app, &arena, &security,
-        "{\"jsonrpc\":\"2.0\",\"method\":\"control.policy.dry_run\",\"params\":{"
-        "\"changes\":[{\"operation\":\"delete\",\"subject_kind\":\"role\","
-        "\"subject_id\":\"publisher\"}]},\"id\":3}",
-        &status);
-    check_equal(management_rpc_error_code(document), -32003);
-    json_free(document);
-
-    fixture.caller.permissions = FLOWIE_CONTROL_MANAGEMENT_POLICY_ADMIN;
-    document = management_rpc_call(
-        server, app, &arena, &security,
-        "{\"jsonrpc\":\"2.0\",\"method\":\"control.policy.dry_run\",\"params\":{"
-        "\"changes\":[{\"operation\":\"put\",\"subject_kind\":\"role\","
-        "\"subject_id\":\"missing-role\",\"ordinal\":11,\"connection\":\"allow\","
-        "\"entries\":[{\"effect\":\"allow\",\"access\":\"read\","
-        "\"topic\":\"root-a/telemetry/%u/event\"}]}]},\"id\":4}",
-        &status);
-    check_equal(status, SALTS_OK);
-    check_equal(management_rpc_error_code(document), 0);
-    result = json_object_get(document, "result");
-    check_false(json_bool(json_object_get(result, "valid")));
-    check_equal(
-        json_string(json_object_get(
-            json_array_get(json_object_get(result, "diagnostics"), 0u), "code")),
-        "subject_not_found");
-    json_free(document);
-
-    document = management_rpc_call(
-        server, app, &arena, &security,
-        "{\"jsonrpc\":\"2.0\",\"method\":\"control.policy.dry_run\",\"params\":{"
-        "\"changes\":[{\"operation\":\"delete\",\"subject_kind\":\"role\","
-        "\"subject_id\":\"publisher\",\"ordinal\":10}]},\"id\":5}",
-        &status);
-    check_equal(management_rpc_error_code(document), RPC_ERROR_INVALID_PARAMS);
-    json_free(document);
-
-    check_equal(flowie_control_store_revision(store, &revision_after), SALTS_OK);
-    check_equal(flowie_control_store_audit_count(store, &audit_after), SALTS_OK);
-    check_equal(revision_after, revision_before);
-    check_equal(audit_after, audit_before);
-
     management_rpc_close(server, rpc, app, service, store, path);
-    mem_destroy(&arena);
-  }
-
-  it("keeps the coroutine owner responsive while validating policy") {
-    management_rpc_run_responsiveness_scenario(
-        MANAGEMENT_RPC_POLICY_VALIDATE,
-        "{\"jsonrpc\":\"2.0\",\"method\":\"control.policy.validate\",\"id\":1}");
-  }
-
-  it("keeps the coroutine owner responsive while publishing policy") {
-    management_rpc_run_responsiveness_scenario(
-        MANAGEMENT_RPC_POLICY_PUBLISH,
-        "{\"jsonrpc\":\"2.0\",\"method\":\"control.policy.publish\",\"params\":{"
-        "\"request_id\":\"policy-publish-responsive\"},\"id\":2}");
-  }
-
-  it("keeps the coroutine owner responsive while dry-running policy") {
-    management_rpc_run_responsiveness_scenario(
-        MANAGEMENT_RPC_POLICY_DRY_RUN,
-        "{\"jsonrpc\":\"2.0\",\"method\":\"control.policy.dry_run\",\"params\":{"
-        "\"changes\":[{\"operation\":\"put\",\"subject_kind\":\"role\","
-        "\"subject_id\":\"publisher\",\"ordinal\":10,\"connection\":\"allow\","
-        "\"entries\":[{\"effect\":\"allow\",\"access\":\"write\","
-        "\"topic\":\"root-a/telemetry/%u/event\"}]}]},\"id\":4}");
   }
 
   it("binds a dedicated caller-owned context and rejects unsafe RPC forms") {
@@ -653,7 +202,7 @@ spec("Flowie management JSON-RPC") {
     fixture.caller.permissions = FLOWIE_CONTROL_MANAGEMENT_VIEWER;
     check_equal(mem_init(&arena, 0u), 0);
     server = management_rpc_open(&path, &store, &service, &rpc, &app, &fixture);
-    check_equal(rpc->method_count, 35u);
+    check_equal(rpc->method_count, 27u);
     check_equal(flowie_control_http_app_lookup_context(app, "/v2/control/rpc"), server);
 
     document = management_rpc_call(

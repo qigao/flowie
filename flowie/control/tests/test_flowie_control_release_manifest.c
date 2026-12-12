@@ -1,20 +1,26 @@
-#include "flowie_control_release_manifest_internal.h"
-#include "flowie_control_release_archive_internal.h"
-#include "flowie_control_release_store_internal.h"
-#include "flowie_control_release_mqtt_internal.h"
-#include "flowie_control_release_http_internal.h"
-#include "flowie_control_test_turbodb.h"
-#include "flowie_release_network_fixture.h"
+#define TINYTEST_NO_MAIN
+#include "control_release_manifest.h"
+#include "control_release_archive.h"
+#include "control_release_consumer.h"
+#include "control_release_store.h"
+#include "control_release_mqtt.h"
+#include "control_release_http.h"
+#include "control_test_turbodb.h"
+#include "release_network_fixture.h"
 
+#include <core/clock.h>
 #include <core/error.h>
-#include <core/zstd.h>
+#include <core/process.h>
 #include <http_client/http.h>
 #include <crypto/sha256.h>
 #include <crypto/sm2.h>
 #include <crypto/sm2_x509.h>
 #include <crypto/sm3.h>
 
+#include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 #define EMPTY_SM3 "1ab21d8355cfa17f8e61194831e81a8f22bec8c728fefb747ed035eb5082aa2b"
 #define MANIFEST_ENTRIES "\"entrypoints\":{\"acl\":\"acl.yml\",\"routes\":\"routes.yml\"},\"files\":[" \
@@ -86,6 +92,53 @@ static int test_release_https_admission(test_release_https_t *http, int other,
   return rc;
 }
 
+typedef struct test_release_consumer_s {
+  unsigned count;
+  int64_t sequence;
+  size_t size;
+  unsigned char payload;
+} test_release_consumer_t;
+
+static int test_release_consumer_lifecycle(void *context) {
+  (void)context;
+  return SALTS_OK;
+}
+
+static int test_release_consumer_process(void *context, const flowie_release_journal_scope_t *scope,
+    const flowie_release_job_t *job, flowie_release_delivery_outcome_t *delivery) {
+  (void)scope;
+  (void)delivery;
+  test_release_consumer_t *state = context;
+  ++state->count;
+  state->sequence = job->sequence;
+  state->size = job->size;
+  state->payload = job->payload[0];
+  return SALTS_OK;
+}
+
+static const char *test_program;
+
+/* SQLite has already rolled back. TurboDB's default final-release policy
+   terminates the owner if its mandatory rollback fails again. */
+static int test_rollback_child(const char *path) {
+  flowie_control_test_turbodb_t database;
+  flowie_control_release_store_t *store = NULL;
+  const uint8_t digest[32] = {1};
+  const flowie_release_journal_scope_t scope = {"qa", "device-a", 1u, digest};
+  if (flowie_control_test_turbodb_init(&database, path) != 0 ||
+      flowie_control_release_journal_open(&database.config, &store) != SALTS_OK)
+    return EXIT_FAILURE;
+  if (flowie_control_release_journal_ready(store) &&
+      flowie_control_release_enqueue(store, &scope, "writer", "device-a/event", "a", 1u, NULL) != SALTS_OK &&
+      !flowie_control_release_journal_ready(store) &&
+      flowie_control_release_enqueue(store, &scope, "writer", "device-a/event", "b", 1u, NULL) == SALTS_EIO) {
+    fputs("journal fenced before close\n", stderr);
+    fflush(stderr);
+  }
+  flowie_control_release_store_close(store);
+  return EXIT_SUCCESS;
+}
+
 spec("Flowie Control release manifest verification") {
   static X509_KEY *ca_key, *leaf_key;
   static tls_test_certificate *ca, *leaf;
@@ -99,7 +152,10 @@ spec("Flowie Control release manifest verification") {
   static flowie_release_manifest_t *result;
   static flowie_release_archive_t *archive;
   static flowie_control_release_store_t *release_store;
+  static flowie_control_release_consumer_t *consumer;
+  static test_release_consumer_t consumer_state;
   static char *database_path;
+  static process_t *rollback_child;
   static void *stored_bytes;
   static flowie_control_release_mqtt_t *mqtt_runtime;
   static test_release_https_t https;
@@ -142,6 +198,8 @@ spec("Flowie Control release manifest verification") {
   }
 
   after_each() {
+    process_destroy(rollback_child);
+    rollback_child = NULL;
     test_release_https_close(&https);
     flowie_test_cnet_close(mqtt_client);
     if (endpoint) {
@@ -149,6 +207,7 @@ spec("Flowie Control release manifest verification") {
       flowie_endpoint_core_destroy(endpoint);
     }
     flowie_control_release_mqtt_close(mqtt_runtime);
+    check_equal(flowie_control_release_consumer_close(&consumer), SALTS_OK);
     flowie_control_release_archive_destroy(archive);
     flowie_control_release_store_close(release_store);
     if (database_path) {
@@ -379,7 +438,7 @@ spec("Flowie Control release manifest verification") {
     tar_size = test_tar_add(tar, tar_size, "routes.yml", NULL, NULL, 0);
     tar_size = test_tar_manifest(tar, tar_size, text, signature, signature_size);
     size_t compressed_size = 0;
-    check_equal(zstd_compress(compressed, sizeof(compressed), &compressed_size, tar, tar_size, 0),
+    check_equal(test_release_compress(compressed, sizeof(compressed), &compressed_size, tar, tar_size),
                 SALTS_OK);
     check_equal(flowie_control_release_archive_verify(&signer, "device-a", "qa", compressed,
         compressed_size, &archive), SALTS_OK);
@@ -399,7 +458,7 @@ spec("Flowie Control release manifest verification") {
     archive = NULL;
 
     tar[TEST_TAR_BLOCK] = 1;
-    check_equal(zstd_compress(compressed, sizeof(compressed), &compressed_size, tar, tar_size, 0),
+    check_equal(test_release_compress(compressed, sizeof(compressed), &compressed_size, tar, tar_size),
                 SALTS_OK);
     check_equal(flowie_control_release_archive_verify(&signer, "device-a", "qa", compressed,
         compressed_size, &archive), SALTS_EPROTO);
@@ -420,7 +479,7 @@ spec("Flowie Control release manifest verification") {
       if (i == 2u) tar[100] = '7'; /* Malformed checksum. */
       const size_t length = i == 3u ? tar_size - TEST_TAR_BLOCK : tar_size;
       size_t compressed_size = 0;
-      check_equal(zstd_compress(compressed, sizeof(compressed), &compressed_size, tar, length, 0),
+      check_equal(test_release_compress(compressed, sizeof(compressed), &compressed_size, tar, length),
                   SALTS_OK);
       check_equal(flowie_control_release_archive_verify(&signer, "device-a", "qa", compressed,
           compressed_size, &archive), SALTS_EPROTO);
@@ -429,7 +488,7 @@ spec("Flowie Control release manifest verification") {
 
     (void)test_tar_add(tar, 0, "acl.yml", NULL, NULL, 0);
     size_t compressed_size = 0;
-    check_equal(zstd_compress(compressed, sizeof(compressed), &compressed_size, tar, tar_size, 0),
+    check_equal(test_release_compress(compressed, sizeof(compressed), &compressed_size, tar, tar_size),
                 SALTS_OK);
     check_equal(flowie_control_release_archive_verify(&signer, "device-a", "qa", compressed,
         compressed_size - 1u, &archive), SALTS_EPROTO);
@@ -467,7 +526,7 @@ spec("Flowie Control release manifest verification") {
     tar_size = test_tar_add(tar, tar_size, "routes.yml", NULL, NULL, 0);
     tar_size = test_tar_manifest(tar, tar_size, named, signature, signature_size);
     size_t compressed_size = 0;
-    check_equal(zstd_compress(compressed, sizeof(compressed), &compressed_size, tar, tar_size, 0),
+    check_equal(test_release_compress(compressed, sizeof(compressed), &compressed_size, tar, tar_size),
                 SALTS_OK);
     flowie_control_release_receipt_t first, replay;
     check_equal(flowie_control_release_store_admit(release_store, "prod", "device-a", "signer-a",
@@ -502,13 +561,13 @@ spec("Flowie Control release manifest verification") {
                 SALTS_OK);
     check_equal(active.generation, 0u);
     check_equal(flowie_control_release_store_commit(release_store, "qa", "device-a", "operator-a",
-        "activate-a", 1u, "test-policy", archive, acl_digest, &active, &replayed), SALTS_ECANCELED);
+        "activate-a", 1u, "test-policy", archive, acl_digest, NULL, &active, &replayed), SALTS_ECANCELED);
     check_equal(flowie_control_release_store_validation(release_store, "qa", "device-a",
         first.digest, 0, "test-policy"), SALTS_OK);
     check_equal(flowie_control_release_store_commit(release_store, "qa", "device-a", "operator-a",
-        "activate-a", 0u, "other-policy", archive, acl_digest, &active, &replayed), SALTS_EAUTH);
+        "activate-a", 0u, "other-policy", archive, acl_digest, NULL, &active, &replayed), SALTS_EAUTH);
     check_equal(flowie_control_release_store_commit(release_store, "qa", "device-a", "operator-a",
-        "activate-a", 0u, "test-policy", archive, acl_digest, &active, &replayed), SALTS_OK);
+        "activate-a", 0u, "test-policy", archive, acl_digest, NULL, &active, &replayed), SALTS_OK);
     check_equal(active.generation, 1u);
     check_equal(active.acl_version, 1u);
     check_equal(active.digest, first.digest, sizeof(first.digest));
@@ -517,24 +576,24 @@ spec("Flowie Control release manifest verification") {
     release_store = NULL;
     check_equal(flowie_control_release_store_open(&database.config, &limits, &release_store), SALTS_OK);
     check_equal(flowie_control_release_store_commit(release_store, "qa", "device-a", "operator-a",
-        "activate-a", 0u, "test-policy", archive, acl_digest, &active, &replayed), SALTS_OK);
+        "activate-a", 0u, "test-policy", archive, acl_digest, NULL, &active, &replayed), SALTS_OK);
     check_equal(replayed, 1);
     check_equal(active.generation, 1u);
     check_equal(flowie_control_release_store_commit(release_store, "qa", "device-a", "operator-a",
-        "activate-a", 1u, "test-policy", archive, acl_digest, &active, &replayed), SALTS_EALREADY);
+        "activate-a", 1u, "test-policy", archive, acl_digest, NULL, &active, &replayed), SALTS_EALREADY);
     check_equal(flowie_control_release_store_current(release_store, "qa", "device-a", &active),
                 SALTS_OK);
     check_equal(active.generation, 1u);
 
     memset(tar + tar_size, 0, TEST_TAR_BLOCK);
-    check_equal(zstd_compress(compressed, sizeof(compressed), &compressed_size, tar,
-        tar_size + TEST_TAR_BLOCK, 0), SALTS_OK);
+    check_equal(test_release_compress(compressed, sizeof(compressed), &compressed_size, tar,
+        tar_size + TEST_TAR_BLOCK), SALTS_OK);
     check_equal(flowie_control_release_store_admit(release_store, "qa", "device-a", "signer-a",
         &signer, compressed, compressed_size, &replay), SALTS_ENOSPC);
     check_equal(replay.created, 0);
   }
 
-  it("recovers unstarted rule events and retains interrupted delivery records") {
+  it("recovers the FIFO through a processor callback and retains interrupted delivery records") {
     flowie_control_test_turbodb_t database;
     database_path = tt_make_temp_file("flowie-rule-journal", ".sqlite3");
     check_not_null(database_path);
@@ -552,7 +611,7 @@ spec("Flowie Control release manifest verification") {
     check_equal(flowie_control_release_claim(release_store, &scope, &job), SALTS_OK);
     check_equal(job.sequence, 1);
     check_equal(flowie_control_release_record_output(release_store, &scope, job.sequence,
-        "interrupted-output", "alerts", "intent", 6u), SALTS_OK);
+        "interrupted-output", "alerts", "intent", 6u, 0), SALTS_OK);
     flowie_control_release_store_close(release_store);
     release_store = NULL;
     check_equal(flowie_control_release_journal_open(&database.config, &release_store), SALTS_OK);
@@ -562,17 +621,78 @@ spec("Flowie Control release manifest verification") {
     check_equal(flowie_control_release_journal_verify(release_store, &wrong_release), SALTS_EPROTO);
     check_equal(flowie_control_release_journal_verify(release_store, &restored_older), SALTS_EPROTO);
     check_equal(flowie_control_release_journal_verify(release_store, &scope), SALTS_OK);
-    check_equal(flowie_control_release_interrupt(release_store, &scope), SALTS_OK);
-    check_equal(flowie_control_release_claim(release_store, &scope, &job), SALTS_OK);
-    check_equal(job.sequence, 2);
-    check_equal(job.size, 1u);
-    check_equal(job.payload[0], 'b');
-    check_equal(flowie_control_release_finish(release_store, &scope, job.sequence, SALTS_OK), SALTS_OK);
+    const flowie_control_release_consumer_config_t config = {.journal = release_store,
+        .environment = scope.environment, .domain = scope.domain, .context = &consumer_state,
+        .open = test_release_consumer_lifecycle, .close = test_release_consumer_lifecycle,
+        .process = test_release_consumer_process};
+    const flowie_control_release_active_t active = {.generation = 1u, .digest = {1u}};
+    consumer_state = (test_release_consumer_t){0};
+    check_equal(flowie_control_release_consumer_open(&config, &consumer), SALTS_OK);
+    flowie_control_release_consumer_activate(consumer, &active, 1);
     int pending = 1;
-    check_equal(flowie_control_release_pending(release_store, &scope, &pending), SALTS_OK);
+    const uint64_t deadline = monotonic_ms() + 2000u;
+    while (pending && monotonic_ms() < deadline) {
+      check_equal(flowie_control_release_pending(release_store, &scope, &pending), SALTS_OK);
+      if (pending) sleep_ms(1u);
+    }
+    check_equal(flowie_control_release_consumer_close(&consumer), SALTS_OK);
     check_equal(pending, 0);
-    check_equal(flowie_control_release_finish_output(release_store, "interrupted-output", SALTS_OK, 202u),
+    check_equal(consumer_state.count, 1u);
+    check_equal(consumer_state.sequence, 2);
+    check_equal(consumer_state.size, 1u);
+    check_equal(consumer_state.payload, 'b');
+    check_equal(flowie_control_release_finish_output(release_store, "interrupted-output", SALTS_OK, 202u, 0),
         SALTS_EIO);
+  }
+
+  it("reports a permanently unusable journal after rollback fails") {
+    flowie_control_test_turbodb_t database;
+    database_path = tt_make_temp_file("flowie-rule-rollback", ".sqlite3");
+    check_not_null(database_path);
+    check_equal(flowie_control_test_turbodb_init(&database, database_path), 0);
+    check_equal(flowie_control_release_journal_open(&database.config, &release_store), SALTS_OK);
+    check_true(flowie_control_release_journal_ready(release_store));
+    flowie_control_release_store_close(release_store);
+    release_store = NULL;
+    flowie_control_database_t *db = NULL;
+    check_equal(flowie_control_test_database_open(database_path, &db), FLOWIE_CONTROL_DB_OK);
+    flowie_control_statement_t *stmt = NULL;
+    int status = flowie_control_database_prepare(db,
+        "CREATE TRIGGER abort_admission BEFORE INSERT ON flowie_rule_event "
+        "BEGIN SELECT RAISE(ROLLBACK,'injected automatic rollback'); END", -1, &stmt, NULL);
+    if (status == FLOWIE_CONTROL_DB_OK) status = flowie_control_database_step(stmt);
+    flowie_control_database_finalize(stmt);
+    check_equal(flowie_control_database_close(db), FLOWIE_CONTROL_DB_OK);
+    check_equal(status, FLOWIE_CONTROL_DB_DONE);
+    const char *args[] = {"--rollback-child", database_path, NULL};
+    process_options_t options;
+    process_options_init(&options);
+    options.program = test_program;
+    options.args = args;
+    options.timeout_ms = 10000u;
+    char output[4096] = {0};
+    options.max_output_bytes = sizeof(output) - 1u;
+    process_result_t child = {0};
+    check_equal(process_spawn(&options, &rollback_child), SALTS_OK);
+    check_equal(process_wait(rollback_child, &child), SALTS_OK);
+    size_t total = 0;
+    while (total < sizeof(output) - 1u) {
+      size_t count = 0;
+      int rc = process_read_stderr(rollback_child, output + total, sizeof(output) - 1u - total, &count);
+      total += count;
+      if (rc == SALTS_EOF) break;
+      check_equal(rc, SALTS_OK);
+      if (!count) break;
+    }
+    check_not_null(strstr(output, "journal fenced before close"));
+    check_not_null(strstr(output, "ORM cleanup failed"));
+#ifdef _WIN32
+    check_equal(child.state, SALTS_PROCESS_EXITED);
+    check_not_equal(child.exit_code, EXIT_SUCCESS);
+#else
+    check_equal(child.state, SALTS_PROCESS_SIGNALED);
+    check_equal(child.term_signal, SIGABRT);
+#endif
   }
 
   it("rotates settled history at capacity and keeps uncertain deliveries") {
@@ -587,7 +707,7 @@ spec("Flowie Control release manifest verification") {
     flowie_release_job_t job;
     check_equal(flowie_control_release_claim(release_store, &scope, &job), SALTS_OK);
     check_equal(flowie_control_release_record_output(release_store, &scope, job.sequence,
-        "unknown", "alerts", "intent", 6u), SALTS_OK);
+        "unknown", "alerts", "intent", 6u, 0), SALTS_OK);
     check_equal(flowie_control_release_interrupt(release_store, &scope), SALTS_OK);
 
     flowie_control_database_t *db = NULL;
@@ -607,9 +727,11 @@ spec("Flowie Control release manifest verification") {
     check_equal(flowie_control_release_claim(release_store, &scope, &job), SALTS_OK);
     check_equal(job.sequence, 8193);
     check_equal(flowie_control_release_record_output(release_store, &scope, job.sequence,
-        "new-1", "alerts", "z", 1u), SALTS_OK);
+        "new-1", "alerts", "expired", 7u, monotonic_ms()), SALTS_ETIMEDOUT);
     check_equal(flowie_control_release_record_output(release_store, &scope, job.sequence,
-        "new-2", "alerts", "z", 1u), SALTS_OK);
+        "new-1", "alerts", "z", 1u, 0), SALTS_OK);
+    check_equal(flowie_control_release_record_output(release_store, &scope, job.sequence,
+        "new-2", "alerts", "z", 1u, 0), SALTS_OK);
 
     check_equal(flowie_control_test_database_open(database_path, &db), FLOWIE_CONTROL_DB_OK);
     flowie_control_statement_t *stmt = NULL;
@@ -678,8 +800,8 @@ spec("Flowie Control release manifest verification") {
     unnamed_size = test_tar_manifest(tar, unnamed_size, manifest, signature, signature_size);
     static uint8_t unnamed_compressed[TEST_TAR_CAPACITY * 2u];
     size_t unnamed_compressed_size = 0;
-    check_equal(zstd_compress(unnamed_compressed, sizeof(unnamed_compressed),
-        &unnamed_compressed_size, tar, unnamed_size, 0), SALTS_OK);
+    check_equal(test_release_compress(unnamed_compressed, sizeof(unnamed_compressed),
+        &unnamed_compressed_size, tar, unnamed_size), SALTS_OK);
     check_equal(test_release_https_request(&https, CHTTP_METHOD_POST, releases, upload, 2,
         unnamed_compressed, unnamed_compressed_size, 0), SALTS_OK);
     check_equal(https.response.status_code, 422u);
@@ -920,4 +1042,16 @@ spec("Flowie Control release manifest verification") {
     check_equal(flowie_security_authenticate(restored->auth_provider, &request, &principal), SALTS_OK);
     check_equal(principal.policy_version, 2u);
   }
+}
+
+int main(int argc, char **argv) {
+  if (argc == 3 && strcmp(argv[1], "--rollback-child") == 0) {
+#ifdef _WIN32
+    (void)_set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+#endif
+    return test_rollback_child(argv[2]);
+  }
+  test_program = argv[0];
+  return ttest_main__(argc, argv, TTEST_INVOKE_SPEC_ADAPTER__, TT_USE_COLOR != 0, TT_USE_TAP != 0,
+                      TTEST_IS_ATTY__() != 0, TTEST_PRINT_TRACE_DEFAULT__);
 }

@@ -5,11 +5,14 @@
 [原生 SDK 资格验证](../.github/workflows/native-sdk-qualification.yml)调用
 [共享管线](../.github/workflows/native-sdk-pipeline.yml)，构建、安装和打包 11 个平台配置。
 Windows x64 和 ARM64 各使用 MSVC 与 LLVM-MinGW，Linux x64 和 ARM64 各使用 GCC 与 Clang，
-macOS ARM64 使用 Clang。上述原生配置通过 CTest 执行注册用例。Android x64 和 ARM64
-交叉构建并检查安装产物的 16 KiB ELF 对齐。版本 tag 通过
+macOS ARM64 使用 Clang。上述原生配置通过 Slate 执行注册用例。Android x64 和 ARM64
+仅交叉构建 MQTT 客户端及其依赖。Android 安装包只导出 `flowie_client` 和
+`flowie_protocol`，核对客户端架构、运行库清单和所有共享库的 16 KiB ELF 对齐。
+Android 不要求 Broker、Control、TurboDB 或宿主 IDL 编译器，设备运行需另行验证。
+各平台的依赖版本按源码中的 `.env.example` 分别核对。版本 tag 通过
 [SDK 发布 workflow](../.github/workflows/native-sdk-release.yml)发布归档、manifest 和校验和。
 
-本地复验使用 [根 README](../README.md#build-and-test) 中的 SDK 恢复、完整构建和 CTest 命令。
+本地复验使用 [根 README](../README.md#build-and-test) 中的 SDK 恢复、完整构建和 Slate 命令。
 已有场景和待补覆盖见 [MQTT 测试矩阵](MQTT_TEST_MATRIX.md)，固定 broker 的准备见
 [Mosquitto 互操作环境](../interop/mosquitto-2.0.22/README.md)。
 `test_flowie_mqtt_client_live` 只验证公共 broker 的连通性。固定 broker 互操作使用独立测试配置。
@@ -17,7 +20,7 @@ macOS ARM64 使用 Clang。上述原生配置通过 CTest 执行注册用例。A
 ## 产品发布验收
 
 下列门槛适用于 MQTT 协议、客户端、Broker endpoint、应用宿主和持久化的组合验收。
-仓库当前仅声明 `FLOWIE_MQTT_RELEASE_GATE`，尚未注册综合 manifest 自检或证据校验脚本。
+当前自动化通过各 Slate 套件收集证据；综合产品验收仍需核对下列分项。
 执行实际注册的分项测试时，记录源码 revision、平台、SDK/backend 版本、TLS 模式、结果和未执行的用例。
 长稳验证还需记录同 revision 的 corpus、soak、sanitizer、seed 与资源增长证据。
 原生 SDK 资格验证只覆盖其各 job 注册和执行的测试。
@@ -68,4 +71,4 @@ key-provider reference 注入。TLS 始终校验服务主机名；
 的认证模块。真实 mTLS 验收需要观察双向证书验证成功，以及缺失客户端证书时握手被拒绝。
 多轮认证能力以部署所选 provider 的契约为准。
 
-没有隔离数据库的常规 CTest 配置可以省略 PostgreSQL live suite，发布证据中应记录其执行状态。
+没有隔离数据库的常规 Slate 配置可以省略 PostgreSQL live suite，发布证据中应记录其执行状态。

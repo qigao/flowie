@@ -466,7 +466,7 @@ The bundled Compose entrypoint starts both child processes, forwards termination
 and terminates the remaining child if the other exits. Native deployments can supervise
 the executables independently. [Deployment guide](../deploy/server/README.md).
 
-The legacy `flowie_supervisor` source records a separate Worker process design. Current CMake
+The legacy `flowie_supervisor` source records a separate Worker process design. Current Slate
 builds the Broker executable and Control tools. External TurboFlow hosts own Graph startup and
 shutdown when composing the broker core.
 
@@ -502,7 +502,7 @@ local immutable snapshot lookup.
 - a graph or persistence failure leaves the session inflight record at its previous committed
   generation and follows the configured retry/disconnect policy;
 - source migration rollback requires deploying the previous complete TurboFlow release; Flowie is
-  part of the invariant product build and cannot be removed with a CMake feature switch;
+  part of the invariant product build and cannot be removed with a build switch;
 - no TurboMQTT runtime file is modified, so source migration can be audited or repeated without
   changing the original application.
 
@@ -713,7 +713,7 @@ The historical Windows Release `benchmark_flowie_send_batch` measured retained-v
 for 32 ranges. A 10,000-sample run measured 0.332 vs 0.457 microseconds for 2-byte ranges
 and 0.294 vs 0.534 microseconds for 64-byte ranges. The comparison excludes native and TLS
 work. The source remains in [transport tests](../flowie/transport/tests), while the current
-CTest registers `test_flowie_send_batch` for correctness.
+Slate registers `test_flowie_send_batch` for correctness.
 
 That historical run passed 46 of 49 enabled tests. Three GmSSL handshake suites also failed
 on its unchanged `bd84cac` baseline. Its Debug/ASan configuration was blocked by the

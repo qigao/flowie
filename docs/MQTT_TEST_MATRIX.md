@@ -16,7 +16,7 @@ log/snapshot/state-machine recovery、真实 TCP/TLS/WS/WSS、BDD、ACL/RPC/dash
 Will/Will Delay、session resume、Topic Alias、Subscription Identifier、Receive Maximum、
 Enhanced AUTH、ACL、真实 TCP/TLS/WS/WSS 基本往返及 WS/WSS admission 安全边界。
 
-上述注册数来自 CTest 配置，修复与复验结果来自测试输出；不代表组合状态空间已穷尽。与 Mosquitto 官方
+可用 `slate test --preset tests --list` 枚举常规套件。各项复验结果以测试输出为准。与 Mosquitto 官方
 broker suite 的场景分类相比，固定版本跨 broker 互操作、持续 sanitizer fuzz 和规定时长的长稳仍属于
 独立执行环境。本矩阵使这些范围可逐项复验并进入分层 gate；已经进入 release gate 的子集仍按具体
 测试证据界定。
@@ -98,7 +98,7 @@ consumed bytes 与状态 oracle，避免 CSV/XML 对二进制、空值、嵌套 
 fuzz corpus 使用原始 `.bin` 与独立 metadata；soak/benchmark 明细可使用 CSV。TinyTest 的执行结果通过
 `--junit <file>` 输出 JUnit XML 给 CI，或通过 `--tap` 输出 TAP；XML 不作为测试向量输入。
 
-建议 CTest 标签及默认时限：
+建议的测试标签与时限如下。
 
 | 标签 | 用途 | 默认时限 | Gate |
 |---|---|---:|---|
@@ -135,7 +135,7 @@ CONNACK reason，否则关闭；已建连 MQTT 5 协议错误在规范允许时�
 
 ## B. Session owner 与 MQTT 状态机
 
-从 [core 测试注册](../flowie/core/tests/CMakeLists.txt)中的现有 owner、session 和 repository 用例扩展。
+从 [core 测试注册](../flowie/core/tests/module.json)中的现有 owner、session 和 repository 用例扩展。
 所有事件通过 owner 公开或测试边界进入，
 不可直接篡改内部字段制造终态。
 
@@ -176,7 +176,7 @@ CONNACK reason，否则关闭；已建连 MQTT 5 协议错误在规范允许时�
 3.1/3.1.1/5 × QoS 0/1/2 的真实 CONNECT、SUBSCRIBE、PUBLISH ACK、UNSUBSCRIBE、PING 和正常
 DISCONNECT 证据。它只关闭 NET-001 的发布基线子集；NET-002..006 的 framing、异常 shutdown、资源
 基线与 WS/WSS admission 仍需用当前 Core API 提供独立已注册结果。旧
-Transport 场景以 [core CTest 注册](../flowie/core/tests/CMakeLists.txt)及实际执行结果为准。
+Transport 场景以 [core Slate 注册](../flowie/core/tests/module.json)及实际执行结果为准。
 
 ## D. 持久化与故障注入
 
@@ -279,7 +279,7 @@ allocation、连接、session、route、pending command 和 CNet handle 回到 f
 
 | ID | 优先级 | 支持/环境标签 | 检查 | 失败条件 | 标签/超时 |
 |---|---|---|---|---|---|
-| MQTT-GATE-001 | HIGH | `[🪟][🐧]` | configure/CTest guard 枚举 `flowie-release` 必需 live tests | 任一必需测试不存在或 `Disabled` 即失败，不允许以 0 tests 通过 | `flowie-release` / 10 s |
+| MQTT-GATE-001 | HIGH | `[🪟][🐧]` | 发布检查枚举 `flowie-release` 必需 live tests | 任一必需测试不存在或 `Disabled` 即失败，不允许以 0 tests 通过 | `flowie-release` / 10 s |
 | MQTT-GATE-002 | HIGH | `[🪟][🐧][orm][turboraft][fixed-broker]` | release manifest 收集 test、label、owner/version、证书模式与结果 | 缺少 standalone ORM、TurboRaft store/state machine、固定 interop 或真实 TLS/mTLS 证据即失败 | `flowie-release` / 10 s |
 | MQTT-GATE-003 | MED | `[🪟][🐧][scheduled][sanitizer]` | nightly corpus、soak 和 sanitizer 结果关联同一 revision | crash、sanitizer finding、资源单调增长或无法复现的缺失 seed 即失败 | scheduled job |
 
@@ -301,7 +301,7 @@ wire、owner 和持久化三类断言同时成立。
 
 - AUTH、Topic Alias、Assigned Client Identifier、Receive Maximum 等属性的编解码及非法组合由
   [协议矩阵](../flowie/protocol/tests/test_flowie_mqtt_protocol_matrix.c)验证。Endpoint 行为和会话恢复
-  证据按 [core CTest 注册](../flowie/core/tests/CMakeLists.txt)逐项核对。
+  证据按 [core Slate 注册](../flowie/core/tests/module.json)逐项核对。
 - standalone repository commit 故障、重建恢复与二进制边界由 ORM harness 复用统一
   row/revision/故障契约覆盖。
 - TCP/TLS/WS/WSS 的基本 CONNECT/SUBSCRIBE/QoS 0/1/2 PUBLISH/UNSUBSCRIBE/PING/DISCONNECT 已由
@@ -312,13 +312,13 @@ wire、owner 和持久化三类断言同时成立。
   `flowie/core/tests/test_flowie_protocol_repository.c` 覆盖；QoS checkpoint、CAS、丢失 commit reply、损坏记录、
   expiry revision fencing 和二进制边界已经进入统一 trace。
 - `flowie/core/tests/test_flowie_mqtt_endurance.c` 保留单实例路由 churn、shared-group 单交付和
-  shutdown 收敛场景的源码。当前 core CMake 尚未注册该测试。
+  shutdown 收敛场景的源码。当前 core 清单 尚未注册该测试。
 - `flowie/cluster/tests/test_flowie_cluster_raft_store.c` 验证 term/vote、日志与快照恢复；
   `flowie/cluster/tests/test_flowie_cluster_state_machine.c` 验证 owner/PUBLISH 数据只在 commit 后应用。
-- Client 本地功能和可选公网 smoke 见 [client CTest 注册](../flowie/client/tests/CMakeLists.txt)。
+- Client 本地功能和可选公网 smoke 见 [client Slate 注册](../flowie/client/tests/module.json)。
   发布兼容性验证使用固定 broker。
 
-新增 CTest target 时，先沿用相邻 `cmake_add_test(...)`、TinyTest fixture 和 CNet helper。只有 failure
+新增 Slate target 时，先沿用相邻 `module.json`、TinyTest fixture 和 CNet helper。只有 failure
 domain 不同或需要 sanitizer/live backend 时才拆 executable。测试文件、证书、corpus 与 runner 都归属
 对应 `tests/` 或 `interop/`，不得把 mock/stub 或测试数据放入生产头文件。
 

@@ -1,4 +1,4 @@
-#include "flowie_cluster_raft_runtime_internal.h"
+#include "cluster_raft_runtime.h"
 
 #include "tinytest.h"
 #include <core/error.h>

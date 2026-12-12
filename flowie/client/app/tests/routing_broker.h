@@ -1,5 +1,5 @@
 #pragma once
-#include "flowie_mqtt_protocol.h"
+#include "mqtt_protocol.h"
 #include <array>
 #include <atomic>
 #include <set>

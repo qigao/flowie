@@ -1,8 +1,8 @@
-#include "flowie_control_dashboard_internal.h"
-#include "flowie_control_http_request_internal.h"
-#include "flowie_control_test_turbodb.h"
+#include "control_dashboard.h"
+#include "control_http_request.h"
+#include "control_test_turbodb.h"
 
-#include <salts/coro.h>
+#include <coro/coro.h>
 #include "tinytest.h"
 #include <core/error.h>
 #include <threads/threads.h>
@@ -279,7 +279,7 @@ spec("Flowie ACL dashboard") {
     check_equal(flowie_control_store_revision(store, &revision), SALTS_OK);
     check_equal(revision, 1u);
     body = tstr_format("csrf={}&operation=user.create&principal_id=device%2D1&"
-                         "principal_type=device&request_id=app-parser&", DASHBOARD_CSRF);
+                         "principal_type=device&request_id=app-parser", DASHBOARD_CSRF);
     check_not_null(body);
     check_equal(flowie_control_dashboard_process_form(dashboard, &caller, DASHBOARD_CSRF,
                                                        body, tstr_len(body)), SALTS_OK);
@@ -380,23 +380,21 @@ spec("Flowie ACL dashboard") {
   }
 
   it("parses only canonical independent keyset cursors") {
-    request_item_t items[6] = {{"domain_id", "root-a"},     {"users_after", "device%3C1%3E"},
+    request_item_t items[5] = {{"domain_id", "root-a"},     {"users_after", "device%3C1%3E"},
                                {"groups_after", "group-1"}, {"roles_after", "role-1"},
-                               {"policy_after", "0"},       {"audit_after", "42"}};
+                               {"audit_after", "42"}};
     Req request;
     flowie_control_dashboard_page_t page = FLOWIE_CONTROL_DASHBOARD_PAGE_INIT;
 
     memset(&request, 0, sizeof(request));
     request.query.items = items;
-    request.query.count = 6;
-    request.query.capacity = 6;
+    request.query.count = 5;
+    request.query.capacity = 5;
     check_equal(flowie_control_dashboard_page_parse(&request, &page), SALTS_OK);
     check_equal(page.domain_id, "root-a");
     check_equal(page.users_after, "device<1>");
     check_equal(page.groups_after, "group-1");
     check_equal(page.roles_after, "role-1");
-    check_true(page.policy_has_after);
-    check_equal(page.policy_after, 0u);
     check_true(page.audit_has_after);
     check_equal(page.audit_after, 42u);
   }
@@ -605,9 +603,6 @@ spec("Flowie ACL dashboard") {
     flowie_control_user_create_command_t user = FLOWIE_CONTROL_USER_CREATE_COMMAND_INIT;
     flowie_control_group_create_command_t group = FLOWIE_CONTROL_GROUP_CREATE_COMMAND_INIT;
     flowie_control_role_create_command_t role = FLOWIE_CONTROL_ROLE_CREATE_COMMAND_INIT;
-    flowie_control_acl_document_t policy_document = FLOWIE_CONTROL_ACL_DOCUMENT_INIT;
-    flowie_control_policy_subject_rule_put_command_t rule =
-        FLOWIE_CONTROL_POLICY_SUBJECT_RULE_PUT_COMMAND_INIT;
     flowie_control_command_result_t result = FLOWIE_CONTROL_COMMAND_RESULT_INIT;
     flowie_control_http_app_t *app = flowie_control_http_app_create();
 
@@ -652,25 +647,6 @@ spec("Flowie ACL dashboard") {
     role.expected_revision = 5u;
     role.occurred_at = 2004u;
     check_equal(flowie_control_management_role_create(service, &caller, &role, &result), SALTS_OK);
-    rule.domain_id = caller.domain_id;
-    rule.ordinal = 10u;
-    check_equal(flowie_control_acl_parse("role publisher allow {\n"
-                                         "  readwrite topic root-a/telemetry/%u/events\n"
-                                         "}",
-                                         sizeof("role publisher allow {\n"
-                                                "  readwrite topic root-a/telemetry/%u/events\n"
-                                                "}") -
-                                             1u,
-                                         &policy_document),
-                SALTS_OK);
-    rule.document = &policy_document;
-    rule.actor = caller.actor;
-    rule.request_id = "request-rule";
-    rule.expected_revision = 6u;
-    rule.occurred_at = 2005u;
-    check_equal(flowie_control_management_policy_subject_rule_put(service, &caller, &rule, &result),
-                SALTS_OK);
-
     check_equal(
         flowie_control_dashboard_render(dashboard, &caller, DASHBOARD_CSRF, &html, &html_size),
         SALTS_OK);
@@ -681,7 +657,6 @@ spec("Flowie ACL dashboard") {
     check_contains(html, "operation\" value=\"user.disable");
     check_contains(html, "operation\" value=\"group.member.add");
     check_contains(html, "operation\" value=\"role.assign");
-    check_contains(html, "operation\" value=\"policy.subject_rule.delete");
     check_contains(html, "hx-post=\"/v2/control/dashboard/action\"");
     check_contains(html, "hx-include=\"closest .command\"");
     check_contains(html, "hx-target=\"#dashboard\"");
@@ -698,18 +673,16 @@ spec("Flowie ACL dashboard") {
     check_contains(html, "id=\"users\"");
     check_contains(html, "id=\"groups\"");
     check_contains(html, "id=\"roles\"");
-    check_contains(html, "id=\"acl-rules\"");
+    check_null(strstr(html, "id=\"acl-rules\""));
     check_contains(html, "aria-label=\"Users pagination\"");
     check_contains(html, "class=\"group-tree\" role=\"tree\"");
     check_contains(html, "class=\"group-tree__node group-tree__node--depth-0\" role=\"treeitem\"");
     check_contains(html, "class=\"group-tree__node group-tree__node--depth-1\" role=\"treeitem\"");
     check_contains(html, "aria-label=\"Roles pagination\"");
-    check_contains(html, "aria-label=\"ACL pagination\"");
     check_contains(html, "aria-label=\"Audit pagination\"");
     check_contains(html, "aria-label=\"Users tools\"");
     check_contains(html, "aria-label=\"Groups tools\"");
     check_contains(html, "aria-label=\"Roles tools\"");
-    check_contains(html, "aria-label=\"ACL tools\"");
     check_contains(html, "popovertarget=\"users-query\"");
     check_contains(html, "popovertarget=\"users-add\"");
     check_contains(html, "popovertarget=\"user-access-1\"");
@@ -738,30 +711,10 @@ spec("Flowie ACL dashboard") {
     check_contains(html, "data-picker-target");
     check_contains(html, "data-request-id");
     check_false(strstr(html, "Request ID") != NULL);
-    check_contains(html, "data-acl-builder-host");
-    check_contains(html, "data-acl-subject-kind");
-    check_contains(html, "data-acl-subject=\"user\"");
-    check_contains(html, "data-acl-subject=\"role\"");
-    check_contains(html, "data-acl-subject=\"group\"");
-    check_contains(html, "Topic permissions<textarea data-acl-entries");
-    check_contains(html, "<span>Canonical document</span>");
-    check_false(strstr(html, "data-acl-action") != NULL);
-    check_contains(html, "<table class=\"acl-rule-table\"");
-    check_contains(html, "<tr class=\"acl-rule-row\"><td class=\"acl-rule__ordinal\">10</td>");
-    check_contains(
-        html, "<td class=\"acl-rule__subject\"><small>Role</small><code>publisher</code></td>");
-    check_contains(html, "<td class=\"acl-rule__decision\">Allow</td>");
-    check_contains(html, "1 statements · 1 rules");
-    check_contains(html, "<code>%u</code> username");
-    check_false(strstr(html, "class=\"resource-tree\"") != NULL);
-    check_contains(html, ">View document</summary>");
     check_false(strstr(html, "user-edit-") != NULL);
     check_false(strstr(html, "group-edit-") != NULL);
     check_false(strstr(html, "role-edit-") != NULL);
     check_contains(html, "popovertarget=\"user-delete-1\"");
-    check_contains(html, "popovertarget=\"acl-edit-1\"");
-    check_contains(html, "Edit ACL");
-    check_contains(html, "popovertarget=\"acl-delete-1\"");
     check_contains(html, "class=\"actions-column\">Actions");
     check_false(strstr(html, "<form") != NULL);
     check_false(strstr(html, "type=\"submit\"") != NULL);
@@ -819,7 +772,6 @@ spec("Flowie ACL dashboard") {
     check_equal(flowie_control_http_app_lookup_context(app, FLOWIE_CONTROL_DASHBOARD_USERS_PATH), dashboard);
     check_equal(flowie_control_http_app_lookup_context(app, FLOWIE_CONTROL_DASHBOARD_GROUPS_PATH), dashboard);
     check_equal(flowie_control_http_app_lookup_context(app, FLOWIE_CONTROL_DASHBOARD_ROLES_PATH), dashboard);
-    check_equal(flowie_control_http_app_lookup_context(app, FLOWIE_CONTROL_DASHBOARD_ACLS_PATH), dashboard);
     check_equal(flowie_control_http_app_lookup_context(app, FLOWIE_CONTROL_DASHBOARD_AUDIT_PATH), dashboard);
     check_equal(flowie_control_http_app_lookup_context(app, FLOWIE_CONTROL_DASHBOARD_INTEGRATION_PATH),
                 dashboard);
@@ -835,7 +787,6 @@ spec("Flowie ACL dashboard") {
     check_null(flowie_control_http_app_lookup_context(app, FLOWIE_CONTROL_DASHBOARD_USERS_PATH));
     check_null(flowie_control_http_app_lookup_context(app, FLOWIE_CONTROL_DASHBOARD_GROUPS_PATH));
     check_null(flowie_control_http_app_lookup_context(app, FLOWIE_CONTROL_DASHBOARD_ROLES_PATH));
-    check_null(flowie_control_http_app_lookup_context(app, FLOWIE_CONTROL_DASHBOARD_ACLS_PATH));
     check_null(flowie_control_http_app_lookup_context(app, FLOWIE_CONTROL_DASHBOARD_AUDIT_PATH));
     check_null(flowie_control_http_app_lookup_context(app, FLOWIE_CONTROL_DASHBOARD_INTEGRATION_PATH));
     check_null(flowie_control_http_app_lookup_context(app, FLOWIE_CONTROL_DASHBOARD_CONTENT_PATH));
@@ -852,16 +803,15 @@ spec("Flowie ACL dashboard") {
   it("renders records audit and integration as isolated pages") {
     static const flowie_control_dashboard_section_t sections[] = {
         FLOWIE_CONTROL_DASHBOARD_SECTION_USERS, FLOWIE_CONTROL_DASHBOARD_SECTION_GROUPS,
-        FLOWIE_CONTROL_DASHBOARD_SECTION_ROLES, FLOWIE_CONTROL_DASHBOARD_SECTION_ACLS,
+        FLOWIE_CONTROL_DASHBOARD_SECTION_ROLES,
         FLOWIE_CONTROL_DASHBOARD_SECTION_AUDIT, FLOWIE_CONTROL_DASHBOARD_SECTION_INTEGRATION};
-    static const char *const names[] = {"users", "groups", "roles", "acls", "audit", "integration"};
+    static const char *const names[] = {"users", "groups", "roles", "audit", "integration"};
     static const char *const ids[] = {"users",     "groups", "roles",
-                                      "acl-rules", "audit",  "integration"};
+                                      "audit",  "integration"};
     static const char *const active_links[] = {
         "href=\"/v2/control/dashboard/users\" aria-current=\"page\"",
         "href=\"/v2/control/dashboard/groups\" aria-current=\"page\"",
         "href=\"/v2/control/dashboard/roles\" aria-current=\"page\"",
-        "href=\"/v2/control/dashboard/acls\" aria-current=\"page\"",
         "href=\"/v2/control/dashboard/audit\" aria-current=\"page\"",
         "href=\"/v2/control/dashboard/integration\" aria-current=\"page\""};
     char *path = NULL;
@@ -1403,7 +1353,7 @@ spec("Flowie ACL dashboard") {
     dashboard_close(dashboard, service, store, path);
   }
 
-  it("exposes group deletion membership assignment and rule deletion through domain commands") {
+  it("exposes group deletion membership assignment through domain commands") {
     char *path = NULL;
     char body[1024];
     flowie_control_store_t *store = NULL;
@@ -1411,10 +1361,7 @@ spec("Flowie ACL dashboard") {
     flowie_control_dashboard_t *dashboard = NULL;
     flowie_control_management_caller_t caller = FLOWIE_CONTROL_MANAGEMENT_CALLER_INIT;
     flowie_control_user_view_t user = FLOWIE_CONTROL_USER_VIEW_INIT;
-    flowie_control_policy_subject_rule_view_t rule = FLOWIE_CONTROL_POLICY_SUBJECT_RULE_VIEW_INIT;
     uint64_t revision = 0u;
-    size_t count = 0u;
-    int has_more = 0;
 
     caller.domain_id = "root-a";
     caller.actor = "security-admin";
@@ -1485,22 +1432,6 @@ spec("Flowie ACL dashboard") {
                                                       strlen(body)),
                 SALTS_OK);
     (void)snprintf(body, sizeof(body),
-                   "csrf=%s&operation=policy.subject_rule.put&ordinal=10&"
-                   "rule_document=user%%20device-1%%20allow&"
-                   "request_id=request-rule-put",
-                   DASHBOARD_CSRF);
-    check_equal(flowie_control_dashboard_process_form(dashboard, &caller, DASHBOARD_CSRF, body,
-                                                      strlen(body)),
-                SALTS_OK);
-    (void)snprintf(body, sizeof(body),
-                   "csrf=%s&operation=policy.subject_rule.delete&subject_kind=user&"
-                   "subject_id=device-1&"
-                   "request_id=request-rule-delete",
-                   DASHBOARD_CSRF);
-    check_equal(flowie_control_dashboard_process_form(dashboard, &caller, DASHBOARD_CSRF, body,
-                                                      strlen(body)),
-                SALTS_OK);
-    (void)snprintf(body, sizeof(body),
                    "csrf=%s&operation=user.disable&principal_id=device-1&"
                    "request_id=request-user-disable",
                    DASHBOARD_CSRF);
@@ -1510,15 +1441,9 @@ spec("Flowie ACL dashboard") {
 
     check_equal(flowie_control_management_user_get(service, &caller, "device-1", &user), SALTS_OK);
     check_false(user.enabled);
-    check_equal(user.revision, 13u);
-    check_equal(flowie_control_management_policy_subject_rule_list(service, &caller,
-                                                                   FLOWIE_SECURITY_SUBJECT_ANY, 0u,
-                                                                   0, &rule, 1u, &count, &has_more),
-                SALTS_OK);
-    check_equal(count, 0u);
-    check_false(has_more);
+    check_equal(user.revision, 11u);
     check_equal(flowie_control_store_revision(store, &revision), SALTS_OK);
-    check_equal(revision, 13u);
+    check_equal(revision, 11u);
 
     dashboard_close(dashboard, service, store, path);
   }

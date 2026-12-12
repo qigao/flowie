@@ -1,7 +1,7 @@
-#include "flowie_control_auth_cache_internal.h"
-#include "flowie_control_credential_internal.h"
-#include "flowie_control_store_internal.h"
-#include "flowie_control_test_turbodb.h"
+#include "control_auth_cache.h"
+#include "control_credential.h"
+#include "control_store.h"
+#include "control_test_turbodb.h"
 
 #include "tinytest.h"
 #include <core/error.h>

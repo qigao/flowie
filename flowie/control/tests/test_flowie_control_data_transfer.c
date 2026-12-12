@@ -1,10 +1,11 @@
-#include "flowie_control_acl_internal.h"
-#include "flowie_control_data_transfer_internal.h"
-#include "flowie_control_store_internal.h"
-#include "flowie_control_test_turbodb.h"
+#include "control_acl.h"
+#include "control_data_transfer.h"
+#include "control_store.h"
+#include "control_test_turbodb.h"
 
 #include "tinytest.h"
 #include <core/error.h>
+#include <file/fs.h>
 
 #include <stdlib.h>
 #include <string.h>
@@ -20,6 +21,57 @@ static flowie_control_store_t *data_test_store_open(const char *path) {
 }
 
 spec("Flowie Control Domain data transfer") {
+  it("refuses to publish a manifest with a retired ACL referencing a deleted group") {
+    char *path = tt_make_temp_file("flowie-data-retired", ".sqlite3");
+    char *archive = tt_make_temp_file("flowie-data-retired", ".db");
+    check_not_null(path);
+    check_not_null(archive);
+    check_equal(tt_remove_file(archive), 0);
+    flowie_control_store_t *store = data_test_store_open(path);
+    const flowie_control_repository_t *repo = flowie_control_store_repository(store);
+    flowie_control_command_result_t result = FLOWIE_CONTROL_COMMAND_RESULT_INIT;
+    flowie_control_domain_create_command_t domain = FLOWIE_CONTROL_DOMAIN_CREATE_COMMAND_INIT;
+    domain.domain_id = "root-a";
+    domain.actor = "test";
+    domain.request_id = "domain";
+    domain.occurred_at = 1u;
+    check_equal(repo->user->domain_create(repo->ctx, &domain, &result), SALTS_OK);
+    flowie_control_group_create_command_t group = FLOWIE_CONTROL_GROUP_CREATE_COMMAND_INIT;
+    group.domain_id = domain.domain_id;
+    group.group_id = "operators";
+    group.actor = domain.actor;
+    group.request_id = "group";
+    group.occurred_at = 2u;
+    check_equal(repo->group->create(repo->ctx, &group, &result), SALTS_OK);
+    flowie_control_acl_document_t document = FLOWIE_CONTROL_ACL_DOCUMENT_INIT;
+    static const char acl[] = "group operators allow";
+    check_equal(flowie_control_acl_parse(acl, sizeof(acl) - 1u, &document), SALTS_OK);
+    flowie_control_policy_subject_rule_put_command_t rule =
+        FLOWIE_CONTROL_POLICY_SUBJECT_RULE_PUT_COMMAND_INIT;
+    rule.domain_id = domain.domain_id;
+    rule.actor = domain.actor;
+    rule.ordinal = 10u;
+    rule.document = &document;
+    rule.request_id = "policy";
+    rule.occurred_at = 3u;
+    check_equal(repo->policy->subject_rule_put(repo->ctx, &rule, &result), SALTS_OK);
+    flowie_control_group_delete_command_t remove_group = FLOWIE_CONTROL_GROUP_DELETE_COMMAND_INIT;
+    remove_group.domain_id = domain.domain_id;
+    remove_group.group_id = group.group_id;
+    remove_group.actor = domain.actor;
+    remove_group.request_id = "delete";
+    remove_group.occurred_at = 4u;
+    check_equal(repo->group->delete_group(repo->ctx, &remove_group, &result), SALTS_OK);
+    flowie_control_data_transfer_result_t exported = FLOWIE_CONTROL_DATA_TRANSFER_RESULT_INIT;
+    check_equal(flowie_control_data_export(repo, domain.domain_id, archive, &exported), SALTS_EPROTO);
+    check_true(exported.invalid_policy);
+    check_not_equal(fs_access(archive, SALTS_FS_ACCESS_EXISTS), SALTS_OK);
+    flowie_control_store_destroy(store);
+    check_equal(tt_remove_file(path), 0);
+    free(path);
+    free(archive);
+  }
+
   it("exports, dry-runs, and imports declarative Domain data without credentials") {
     static const char acl[] =
         "user device-7 allow {\n"

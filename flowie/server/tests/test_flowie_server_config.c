@@ -1,10 +1,12 @@
-#include "flowie_server_config_internal.h"
+#include "server_config.h"
 
 #include "flowie.h"
 
 #include "tinytest.h"
 #include <core/error.h>
 
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 spec("Flowie standalone YAML configuration") {
@@ -105,44 +107,55 @@ spec("Flowie standalone YAML configuration") {
     check_equal(config.network_cpus[1], 0u);
   }
 
-  it("loads the deployed EU endpoint and complete HTTPS security chain") {
+  it("loads the signed ACL and RulesForge deployment profile") {
     flowie_server_config_t *config = NULL;
     flowie_server_config_error_t error = FLOWIE_SERVER_CONFIG_ERROR_INIT;
-    const flowie_endpoint_config_t *endpoint;
-    const flowie_server_http_provider_config_t *auth;
-    const flowie_server_http_provider_config_t *acl;
-
-    check_equal(flowie_server_config_load(FLOWIE_TEST_EU_CONFIG, "flowie", 1, &config, &error),
-                SALTS_OK);
-    check_not_null(config);
-    endpoint = flowie_server_config_endpoint(config);
-    auth = flowie_server_config_auth(config);
-    acl = flowie_server_config_acl(config);
-    check_not_null(endpoint);
-    check_not_null(auth);
-    check_not_null(acl);
-    check_equal(endpoint->host, "127.0.0.1");
-    check_equal(endpoint->port, 18883);
-    check_equal(endpoint->manage_sessions, 1);
-    check_equal(endpoint->network_policy, FLOWIE_NETWORK_ROUND_ROBIN);
-    check_equal(endpoint->network_cpu_count, 0u);
-    check_equal(flowie_server_config_endpoint_name(config), "mqtt.endpoint");
-    check_equal(flowie_server_config_realm_name(config), "mqtt.security");
-    check_equal(flowie_server_config_realm_resource_uid(config), "security:mqtt");
-    check_equal(flowie_server_config_realm_owner_name(config), "security.main");
-    check_equal(flowie_server_config_acl_provider_name(config), "mqtt.acl-service");
-    check_equal(flowie_server_config_auth_method(config), "password");
-    check_equal(auth->url, "https://127.0.0.1:8443/v4/authenticate");
-    check_equal(acl->url, "https://127.0.0.1:8443/v4/acl/check");
-    check_equal(auth->service_id, "broker-main");
-    check_equal(acl->service_domain, "platform-services");
-    check_equal(auth->service_token_ref, "env://FLOWIE_AUTH_SERVICE_TOKEN");
-    check_equal(auth->ca_file, "/etc/flowie/certs/control-ca.crt");
-    check_equal(acl->ca_file, "/etc/flowie/certs/control-ca.crt");
-    check_equal(auth->timeout_ms, 3000u);
-    check_equal(auth->max_body_size, 4096u);
-    check_equal(acl->max_body_size, 65536u);
+    const char *path = FLOWIE_TEST_GATEWAY_CONFIG;
+    const char *journal = "/var/lib/flowie/rules-journal.sqlite3";
+#if defined(_WIN32)
+    char *fixture = tt_make_temp_file("flowie-gateway-config", ".yml");
+    check_not_null(fixture);
+    FILE *input = fopen(path, "rb");
+    FILE *output = fopen(fixture, "wb");
+    check_not_null(input);
+    check_not_null(output);
+    char line[1024];
+    while (fgets(line, sizeof(line), input)) {
+      char *absolute = strstr(line, ": /");
+      if (absolute) {
+        absolute += 2;
+        fprintf(output, "%.*sC:%s", (int)(absolute - line), line, absolute);
+      } else {
+        fputs(line, output);
+      }
+    }
+    check_equal(fclose(input), 0);
+    check_equal(fclose(output), 0);
+    path = fixture;
+    journal = "C:/var/lib/flowie/rules-journal.sqlite3";
+#endif
+    const int rc = flowie_server_config_load(path, "flowie", 1, &config, &error);
+#if defined(_WIN32)
+    check_equal(tt_remove_file(fixture), 0);
+    free(fixture);
+#endif
+    check_equal(rc, SALTS_OK);
+    const flowie_server_release_config_t *release = flowie_server_config_release(config);
+    check_not_null(release);
+    check_equal(release->domain, "device-a");
+    check_equal(release->queue.journal_file, journal);
+    check_equal(release->rulesforge.timeout_ms, 2000u);
+    check_equal(release->auth.url, "https://auth.internal.example/identity/authenticate");
     flowie_server_config_destroy(config);
+  }
+
+  it("rejects the remote ACL profile even without the security flag") {
+    flowie_server_config_t *config = NULL;
+    flowie_server_config_error_t error = FLOWIE_SERVER_CONFIG_ERROR_INIT;
+    check_equal(flowie_server_config_load(FLOWIE_TEST_LEGACY_HTTP_CONFIG, "flowie", 0,
+                                         &config, &error), SALTS_EINVAL);
+    check_null(config);
+    check_equal(error.path, "$.profiles.*.domain_release");
   }
 
   it("fails closed when security is required but the profile has no auth provider") {

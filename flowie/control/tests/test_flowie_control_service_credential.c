@@ -1,6 +1,7 @@
-#include "flowie_control_credential_internal.h"
-#include "flowie_control_service_credential_internal.h"
-#include "flowie_control_test_turbodb.h"
+#include "control_credential.h"
+#include "control_service_credential.h"
+#include "control_release_access.h"
+#include "control_test_turbodb.h"
 
 #include "tinytest.h"
 #include <core/error.h>
@@ -98,8 +99,8 @@ static service_credential_fixture_t service_credential_fixture_open(uint32_t per
 
   if ((permissions & FLOWIE_CONTROL_SERVICE_AUTHENTICATE) != 0u)
     service_credential_add_role(&fixture, FLOWIE_CONTROL_SERVICE_ROLE_AUTH_CLIENT, "auth");
-  if ((permissions & FLOWIE_CONTROL_SERVICE_ACL_CHECK) != 0u)
-    service_credential_add_role(&fixture, FLOWIE_CONTROL_SERVICE_ROLE_ACL_CLIENT, "acl");
+  if ((permissions & FLOWIE_CONTROL_SERVICE_RELEASE_VALIDATE) != 0u)
+    service_credential_add_role(&fixture, FLOWIE_RELEASE_ACCESS_VALIDATE, "acl");
 
   resolver_config.listener_id = "flowie-control-auth";
   resolver_config.repository = flowie_control_store_repository(fixture.store);
@@ -132,20 +133,20 @@ static int service_credential_resolve(service_credential_fixture_t *fixture,
 spec("Flowie repository-backed service credentials") {
   it("resolves one service with its Domain and endpoint roles") {
     service_credential_fixture_t fixture = service_credential_fixture_open(
-        FLOWIE_CONTROL_SERVICE_AUTHENTICATE | FLOWIE_CONTROL_SERVICE_ACL_CHECK);
+        FLOWIE_CONTROL_SERVICE_AUTHENTICATE | FLOWIE_CONTROL_SERVICE_RELEASE_VALIDATE);
     flowie_control_verified_caller_t caller = FLOWIE_CONTROL_VERIFIED_CALLER_INIT;
 
     check_equal(
         service_credential_resolve(
             &fixture, "root-a", "broker-a", fixture.credential.token, fixture.credential.token_size,
-            FLOWIE_CONTROL_SERVICE_AUTHENTICATE | FLOWIE_CONTROL_SERVICE_ACL_CHECK, &caller),
+            FLOWIE_CONTROL_SERVICE_AUTHENTICATE | FLOWIE_CONTROL_SERVICE_RELEASE_VALIDATE, &caller),
         SALTS_OK);
     check_equal(caller.listener_id, "flowie-control-auth");
     check_equal(caller.service_id, "broker-a");
     check_equal(caller.domain_id, "root-a");
     check_true(caller.authenticated);
     check_bits(caller.permissions,
-               FLOWIE_CONTROL_SERVICE_AUTHENTICATE | FLOWIE_CONTROL_SERVICE_ACL_CHECK);
+               FLOWIE_CONTROL_SERVICE_AUTHENTICATE | FLOWIE_CONTROL_SERVICE_RELEASE_VALIDATE);
 
     service_credential_fixture_close(&fixture);
   }
@@ -184,7 +185,7 @@ spec("Flowie repository-backed service credentials") {
     caller = (flowie_control_verified_caller_t)FLOWIE_CONTROL_VERIFIED_CALLER_INIT;
     check_equal(service_credential_resolve(&fixture, "root-a", "broker-a", fixture.credential.token,
                                            fixture.credential.token_size,
-                                           FLOWIE_CONTROL_SERVICE_ACL_CHECK, &caller),
+                                           FLOWIE_CONTROL_SERVICE_RELEASE_VALIDATE, &caller),
                 SALTS_EPERM);
     check_false(caller.authenticated);
 
@@ -193,7 +194,7 @@ spec("Flowie repository-backed service credentials") {
 
   it("rejects a revoked service credential") {
     service_credential_fixture_t fixture =
-        service_credential_fixture_open(FLOWIE_CONTROL_SERVICE_ACL_CHECK);
+        service_credential_fixture_open(FLOWIE_CONTROL_SERVICE_RELEASE_VALIDATE);
     flowie_control_credential_revoke_command_t revoke =
         FLOWIE_CONTROL_CREDENTIAL_REVOKE_COMMAND_INIT;
     flowie_control_command_result_t result = FLOWIE_CONTROL_COMMAND_RESULT_INIT;
@@ -208,7 +209,7 @@ spec("Flowie repository-backed service credentials") {
     check_equal(flowie_control_store_credential_revoke(fixture.store, &revoke, &result), SALTS_OK);
     check_equal(service_credential_resolve(&fixture, "root-a", "broker-a", fixture.credential.token,
                                            fixture.credential.token_size,
-                                           FLOWIE_CONTROL_SERVICE_ACL_CHECK, &caller),
+                                           FLOWIE_CONTROL_SERVICE_RELEASE_VALIDATE, &caller),
                 SALTS_EPERM);
     check_false(caller.authenticated);
 

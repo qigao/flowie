@@ -27,11 +27,11 @@ jobs:
         run: |
           import json, os, re, subprocess, sys
           from pathlib import Path
-          version = json.loads(Path("vcpkg.json").read_text(encoding="utf-8"))["version-semver"]
+          version = json.loads(Path("slate.json").read_text(encoding="utf-8"))["version"]
           if not re.fullmatch(r"\d+\.\d+\.\d+", version):
               raise ValueError("Flowie must declare an exact release version")
           matrix = subprocess.check_output(
-              [sys.executable, "-B", "cmake/ci/setup_native_ci.py", "--matrix"], text=True).strip()
+              [sys.executable, "-B", "slates/ci/setup_native_ci.py", "--matrix"], text=True).strip()
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
               output.write("version=" + version + "\n")
               output.write("matrix=" + matrix + "\n")
@@ -54,14 +54,14 @@ jobs:
         with:
           python-version: "3.12"
       - name: Check script contracts
-        run: python -B -m unittest discover -s cmake/ci -p "test_*.py"
+        run: python -B -m unittest discover -s slates/ci -p "test_*.py"
       - uses: ilammy/msvc-dev-cmd@v1
         if: startsWith(matrix.profile, 'windows-msvc-')
         with:
           arch: ${{ matrix.rid == 'windows-arm64' && 'arm64' || 'x64' }}
       - id: configuration
         name: Materialize .env from the source revision
-        run: python -B cmake/ci/setup_native_ci.py --materialize ${{ matrix.profile }}
+        run: python -B slates/ci/setup_native_ci.py --materialize ${{ matrix.profile }}
       - uses: actions/checkout@v4
         with:
           repository: qigao/vcpkg-cache
@@ -72,22 +72,65 @@ jobs:
         if: startsWith(matrix.profile, 'windows-llvm-mingw-')
         with:
           target: ${{ matrix.rid == 'windows-arm64' && 'arm64' || 'x64' }}
-      - name: Restore shared vcpkg and host generators
-        run: python -B cmake/ci/setup_native_ci.py
-      - name: Restore exact published SDK archives
+      - name: Install pinned Slate
         shell: pwsh
         run: |
-          & ./cmake/ci/restore-native-sdks.ps1 -Rid "${{ matrix.rid }}" -Profile "${{ matrix.profile }}"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Configure the complete build graph
-        run: cmake --fresh --preset ${{ matrix.preset }}
-      - name: Build the configured graph
-        run: cmake --build --preset ${{ matrix.preset }}
-      - name: Run formal CTest
+          $bin = python slates/ci/install_slate.py build/tools
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $bin >> $env:GITHUB_PATH
+      - name: Prepare Windows pkgconf
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: python build/dependencies/vcpkg-cache/scripts/windows_pkgconf.py
+      - name: Expose Windows pkgconf to Slate
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $dir = New-Item -ItemType Directory -Path build/tools/pkgconf
+          Copy-Item -LiteralPath $env:PKG_CONFIG -Destination "$dir/pkgconf.exe"
+          "$dir" >> $env:GITHUB_PATH
+      - name: Install Linux build tools
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y llvm ninja-build pkgconf
+      - name: Prepare macOS archive tool
+        if: runner.os == 'macOS'
+        run: |
+          mkdir -p "$RUNNER_TEMP/slate-tools"
+          ln -s "$(xcrun --find ar)" "$RUNNER_TEMP/slate-tools/llvm-ar"
+          echo "$RUNNER_TEMP/slate-tools" >> "$GITHUB_PATH"
+      - name: Restore shared vcpkg and host generators
+        run: slate exec prepare-shared
+      - name: Restore exact published SDK archives
+        shell: pwsh
+        env:
+          RULESFORGE_LIVE_VERSION: ${{ steps.configuration.outputs.rulesforge_live_version }}
+        run: |
+          $restoreArgs = @('--rid', '${{ matrix.rid }}', '--profile', '${{ matrix.profile }}')
+          if ('${{ matrix.rulesforge_live }}' -eq 'true') {
+            $restoreArgs += @('--rulesforge-live-version', $env:RULESFORGE_LIVE_VERSION)
+          }
+          slate exec restore-sdks -- @restoreArgs
+          exit $LASTEXITCODE
+      - name: Build the complete Slate graph
+        run: slate build --preset ${{ matrix.preset }} --build-dir build/${{ matrix.preset }}
+      - name: Run native tests
         if: matrix.native
-        run: ctest --preset ${{ matrix.preset }} --output-on-failure --no-tests=error -j 1
+        shell: bash
+        run: |
+          set -o pipefail
+          slate test --preset ${{ matrix.preset }} --build-dir build/${{ matrix.preset }} 2>&1 | tee build/${{ matrix.preset }}/tests.log
+      - name: Qualify the signed-release path with RulesForge
+        if: matrix.rulesforge_live
+        shell: pwsh
+        run: |
+          $receipt = Get-Content build/native-sdk-environment.json -Raw | ConvertFrom-Json
+          $sdk = $receipt.RULESFORGE_LIVE_ROOT
+          $env:FLOWIE_TEST_RULESFORGE_EXECUTABLE = (Resolve-Path "$sdk/bin/rulesforge_stream_worker.exe").Path
+          $env:FLOWIE_TEST_RULESFORGE_PROVIDER = (Resolve-Path "$sdk/plugins/rulesforge_toad.dll").Path
+          slate test --preset rulesforge-live --compiler llvm-mingw --build-dir build/rulesforge-live --target test_flowie_server_runtime
+          exit $LASTEXITCODE
       - name: Install the SDK
-        run: cmake --install build/${{ matrix.preset }}
+        run: slate install --preset ${{ matrix.preset }} --build-dir build/${{ matrix.preset }} --components runtime,dev --prefix build/${{ matrix.preset }}/stage
       - name: Package the original installation
         shell: python
         env:
@@ -97,19 +140,17 @@ jobs:
           NATIVE_TESTS: ${{ matrix.native }}
           SOURCE_SHA: ${{ inputs.source_sha }}
         run: |
-          import hashlib, importlib.util, json, os, struct, subprocess, tarfile
+          import json, os, struct, subprocess, sys
           from pathlib import Path
+          sys.path.insert(0, "slates/ci")
+          import setup_native_ci as setup
           preset = os.environ["PRESET"]
           version = os.environ["VERSION"]
           build = Path("build") / preset
-          cache = dict(line.split("=", 1) for line in
-                       (build / "CMakeCache.txt").read_text(encoding="utf-8").splitlines()
-                       if line.startswith("CMAKE_PROJECT_VERSION:STATIC="))
-          if cache["CMAKE_PROJECT_VERSION:STATIC"] != version:
-              raise ValueError("Configured CMake version differs from the release identity")
           stage = build / "stage"
-          (stage / "lib/cmake/Flowie/FlowieConfig.cmake").read_bytes()
           profile = os.environ["PROFILE"]
+          rid, _ = setup.settings.SDK_PROFILES[profile]
+          setup.check_installed_packages(stage, rid, version)
           arm64 = profile.endswith("-arm64")
           if profile.startswith("windows-"):
               library = "libflowie_client.dll" if "-llvm-mingw-" in profile else "flowie_client.dll"
@@ -137,31 +178,30 @@ jobs:
           dist.mkdir()
           name = "flowie-" + version + "-" + os.environ["PROFILE"] + ".tar"
           archive = dist / name
-          with tarfile.open(archive, "w") as package:
-              package.add(stage, arcname=".")
-          spec = importlib.util.spec_from_file_location("settings", "cmake/ci/restore-native-sdks.py")
-          settings = importlib.util.module_from_spec(spec)
-          spec.loader.exec_module(settings)
-          values = settings.load_environment_file(".env", {})
+          # Keep the SDK directories at the archive root.
+          subprocess.run(
+              ["slate", "fs", "pack", "-C", str(stage), str(archive),
+               *(entry.name for entry in sorted(stage.iterdir()))], check=True)
+          values = json.loads(Path("build/native-sdk-environment.json").read_text(encoding="utf-8"))
           source = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
           if source != os.environ["SOURCE_SHA"]:
               raise ValueError("Archive source differs from the requested revision")
           if os.environ["NATIVE_TESTS"] != "true":
-              readelf = Path(values["ANDROID_NDK_HOME"]) / "toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+              readelf = Path(values["ANDROID_NDK_TOOLCHAIN_DIR"]) / "bin/llvm-readelf"
               for library in stage.rglob("*.so"):
                   headers = subprocess.check_output([str(readelf), "--program-headers", "--wide", str(library)], text=True)
                   loads = [line.split() for line in headers.splitlines() if line.lstrip().startswith("LOAD ")]
                   if not loads or any(int(fields[-1], 16) < 16384 for fields in loads):
                       raise ValueError("Android ELF requires 16 KiB LOAD alignment: " + str(library))
-          with archive.open("rb") as stream:
-              digest = hashlib.file_digest(stream, "sha256").hexdigest()
+          digest = subprocess.check_output(["slate", "fs", "sha256", str(archive)],
+                                           text=True).split(maxsplit=1)[0]
           metadata = {
               "profile": os.environ["PROFILE"], "file": name,
               "sizeBytes": archive.stat().st_size,
               "sha256": digest,
               "source": os.environ["SOURCE_SHA"],
               "native_tests": os.environ["NATIVE_TESTS"] == "true",
-              "dependencies": {key: values[key] for key in settings.VERSIONS.values()}}
+              "dependencies": setup.release_versions(rid, values)}
           (dist / (os.environ["PROFILE"] + ".json")).write_text(
               json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
       - uses: actions/upload-artifact@v4
@@ -174,8 +214,8 @@ jobs:
         with:
           name: flowie-tests-${{ matrix.profile }}
           path: |
-            build/${{ matrix.preset }}/Testing/Temporary/
-            build/${{ matrix.preset }}/flowie/client/app/tests/workbench-*.bmp
+            build/${{ matrix.preset }}/tests.log
+            build/${{ matrix.preset }}/**/workbench-*.bmp
           if-no-files-found: warn
 
   archives:
@@ -199,13 +239,12 @@ jobs:
           dist = Path("dist")
           sdks = [json.loads(path.read_text(encoding="utf-8"))
                   for path in sorted(dist.glob("*.json"))]
-          expected = {row["profile"]: row["native"] for row in json.loads(os.environ["MATRIX"])["include"]}
-          received = {sdk["profile"]: sdk["native_tests"] for sdk in sdks}
+          expected = {row["profile"]: (row["native"], row["dependencies"])
+                      for row in json.loads(os.environ["MATRIX"])["include"]}
+          received = {sdk["profile"]: (sdk["native_tests"], sdk["dependencies"]) for sdk in sdks}
           if (len(sdks) != len(expected) or received != expected or
                   any(item["source"] != os.environ["SOURCE_SHA"] for item in sdks)):
               raise ValueError("Incomplete or inconsistent platform archives")
-          if any(item["dependencies"] != sdks[0]["dependencies"] for item in sdks):
-              raise ValueError("Platform SDKs used different dependency releases")
           manifest = dist / ("flowie-" + os.environ["VERSION"] + "-manifest.json")
           manifest.write_text(json.dumps({
               "schema": 1, "name": "Flowie", "version": os.environ["VERSION"],

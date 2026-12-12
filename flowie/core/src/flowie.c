@@ -1,6 +1,6 @@
 #include "flowie.h"
-#include "flowie_security_internal.h"
-#include "flowie_topic_index_internal.h"
+#include "security/security.h"
+#include "topic_index.h"
 
 #include <core/error.h>
 

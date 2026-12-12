@@ -1,4 +1,4 @@
-#include "flowie_control_startup_options_internal.h"
+#include "control_startup_options.h"
 
 #include "tinytest.h"
 #include <core/error.h>

@@ -1,4 +1,4 @@
-#include "flowie_cluster_owner_directory_internal.h"
+#include "cluster_owner_directory.h"
 
 #include "tinytest.h"
 #include <core/error.h>

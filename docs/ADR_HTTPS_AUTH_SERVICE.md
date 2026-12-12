@@ -2,6 +2,8 @@
 
 ## 状态
 
+此 ADR 记录已退役的远程 ACL 架构。现行部署使用 [Domain Release](ADR_DOMAIN_RELEASE.md) 中的签名 ACL、FIFO 和 RulesForge。
+
 已采纳。适用于 bundled `flowie_server` 与 `flowie-control`。
 
 本文中的 HTTP 均指 HTTPS。明文 `http://`、Broker 直连认证数据库、Broker 直读 ACL 表和配置固定
@@ -360,7 +362,7 @@ TLS 测试的动态 PKI 和阻塞测试服务端使用 GmSSL，动态证书为 P
 测试 provider 统一后，独立实现的互操作性仍由固定 Mosquitto gate 验证。
 
 这次迁移要求升级 SDK，并适配其 `cmeta_*`/`coro_*` 入口。CI 与 SDK 发布 manifest 记录构建来源。
-[安装包配置](../cmake/FlowieConfig.cmake.in)按消费方指定的 SDK 根查找构建时记录的精确版本。
+[SDK 恢复入口](../slates/ci/restore-native-sdks.py)核验所选版本及平台。
 升级时成组重建 Flowie、SDK 与消费方，回滚时恢复对应的整套二进制。用户配置与凭据格式沿用原契约。
 
 ## 验证范围与剩余风险

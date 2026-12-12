@@ -1,0 +1,186 @@
+{
+  "targets": {
+    "binary_parser": {
+      "when": {"os": ["windows", "linux", "macos"]},
+      "provider": {"path": "${envPath:SALTS_BASE_ROOT}/share/slate/binary_parser/pkg.json"}
+    },
+    "cmd_parser": {
+      "when": {"os": ["windows", "linux", "macos"]},
+      "provider": {"path": "${envPath:SALTS_BASE_ROOT}/share/slate/cmd_parser/pkg.json"}
+    },
+    "cyaml": {
+      "when": {"os": ["windows", "linux", "macos"]},
+      "provider": {"path": "${envPath:SALTS_BASE_ROOT}/share/slate/cyaml/pkg.json"}
+    },
+    "ini_parser": {
+      "when": {"os": ["windows", "linux", "macos"]},
+      "provider": {"path": "${envPath:SALTS_BASE_ROOT}/share/slate/ini_parser/pkg.json"}
+    },
+    "serial": {
+      "when": {"os": ["windows", "linux", "macos"]},
+      "provider": {"path": "${envPath:SALTS_BASE_ROOT}/share/slate/serial/pkg.json"}
+    },
+    "tinytest": {
+      "when": {"os": ["windows", "linux", "macos"]},
+      "provider": {"path": "${envPath:SALTS_BASE_ROOT}/share/slate/tinytest/pkg.json"}
+    },
+    "unicode": {
+      "when": {"os": ["windows", "linux", "macos"]},
+      "provider": {"path": "${envPath:SALTS_BASE_ROOT}/share/slate/unicode/pkg.json"}
+    },
+    "cmeta_ace": {
+      "when": {"os": ["windows", "linux", "macos"]},
+      "provider": {"path": "${envPath:CMETA_ROOT}/share/slate/cmeta_ace/pkg.json"}
+    },
+    "cmeta_plugin": {
+      "when": {"os": ["windows", "linux", "macos"]},
+      "provider": {"path": "${envPath:CMETA_ROOT}/share/slate/cmeta_plugin/pkg.json"}
+    },
+    "jinja": {
+      "when": {"os": ["windows", "linux", "macos"]},
+      "provider": {"path": "${envPath:SALTS_UTILS_ROOT}/share/slate/jinja/pkg.json"}
+    },
+    "chttp_app": {
+      "when": {"os": ["windows", "linux", "macos"]},
+      "provider": {"path": "${envPath:CHTTP_ROOT}/share/slate/chttp_app/pkg.json"}
+    },
+    "chttp_cjwt": {
+      "when": {"os": ["windows", "linux", "macos"]},
+      "provider": {"path": "${envPath:CHTTP_ROOT}/share/slate/chttp_cjwt/pkg.json"}
+    },
+    "chttp_server": {
+      "when": {"os": ["windows", "linux", "macos"]},
+      "provider": {"path": "${envPath:CHTTP_ROOT}/share/slate/chttp_server/pkg.json"}
+    },
+    "tedis": {
+      "when": {"os": ["windows", "linux", "macos"]},
+      "provider": {"path": "${envPath:TURBODB_ROOT}/share/slate/tedis/pkg.json"}
+    },
+    "turbo_orm": {
+      "when": {"os": ["windows", "linux", "macos"]},
+      "provider": {"path": "${envPath:TURBODB_ROOT}/share/slate/turbo_orm/pkg.json"}
+    },
+    "turboraft_core": {
+      "provider": {"root": "${envPath:TURBORAFT_ROOT}"},
+      "when": {"config": "cluster"},
+      "public": {"requiredIncludeDirs": ["include"], "deps": ["salts"]},
+      "private": {"deps": ["cmeta_cstl", "cserde", "data_bind"]},
+      "variants": [
+        {
+          "when": {"driver": ["gcc", "clang", "llvm-mingw"]},
+          "public": {"libs": ["lib/libturboraft_core.a"]}
+        },
+        {
+          "when": {"driver": "msvc"},
+          "public": {"libs": ["lib/turboraft_core.lib"]}
+        }
+      ]
+    },
+    "turboraft_service": {
+      "provider": {"root": "${envPath:TURBORAFT_ROOT}"},
+      "when": {"config": "cluster"},
+      "public": {"requiredIncludeDirs": ["include"], "deps": ["turboraft_core"]},
+      "variants": [
+        {
+          "when": {"driver": ["gcc", "clang", "llvm-mingw"]},
+          "public": {"libs": ["lib/libturboraft_service.a"]}
+        },
+        {
+          "when": {"driver": "msvc"},
+          "public": {"libs": ["lib/turboraft_service.lib"]}
+        }
+      ]
+    },
+    "turboraft_data_stream": {
+      "provider": {"root": "${envPath:TURBORAFT_ROOT}"},
+      "when": {"config": "cluster"},
+      "public": {"requiredIncludeDirs": ["include"], "deps": ["turboraft_core"]},
+      "private": {"deps": ["salts", "salts_crypto"]},
+      "variants": [
+        {
+          "when": {"driver": ["gcc", "clang", "llvm-mingw"]},
+          "public": {"libs": ["lib/libturboraft_data_stream.a"]}
+        },
+        {
+          "when": {"driver": "msvc"},
+          "public": {"libs": ["lib/turboraft_data_stream.lib"]}
+        }
+      ]
+    },
+    "turboraft_wal_storage": {
+      "provider": {"root": "${envPath:TURBORAFT_ROOT}"},
+      "when": {"config": "cluster"},
+      "public": {"requiredIncludeDirs": ["include"], "deps": ["turboraft_core"]},
+      "private": {"deps": ["salts", "salts_crypto", "xxhash"]},
+      "variants": [
+        {
+          "when": {"driver": ["gcc", "clang", "llvm-mingw"]},
+          "public": {"libs": ["lib/libturboraft_wal_storage.a"]}
+        },
+        {
+          "when": {"driver": "msvc"},
+          "public": {"libs": ["lib/turboraft_wal_storage.lib"]}
+        }
+      ]
+    },
+    "turboraft_cnet": {
+      "provider": {"root": "${envPath:TURBORAFT_ROOT}"},
+      "when": {"config": "cluster"},
+      "public": {
+        "requiredIncludeDirs": ["include"],
+        "deps": ["turboraft_core", "cnet"]
+      },
+      "private": {"deps": ["cmeta_cstl", "cmeta_cmeta"]},
+      "variants": [
+        {
+          "when": {"driver": ["gcc", "clang", "llvm-mingw"]},
+          "public": {"libs": ["lib/libturboraft_cnet.a"]}
+        },
+        {
+          "when": {"driver": "msvc"},
+          "public": {"libs": ["lib/turboraft_cnet.lib"]}
+        }
+      ]
+    },
+    "xxhash": {
+      "when": {"os": ["windows", "linux", "macos"]},
+      "provider": {"root": "$vcpkg", "port": "xxhash", "pc": "libxxhash"}
+    },
+    "sqlite3": {
+      "when": {"os": ["windows", "linux", "macos"]},
+      "provider": {"root": "$vcpkg", "port": "sqlite3"}
+    },
+    "libpq": {
+      "when": {"os": ["windows", "linux", "macos"]},
+      "provider": {"root": "$vcpkg", "port": "libpq"}
+    },
+    "zstd": {
+      "when": {"os": ["windows", "linux", "macos"]},
+      "provider": {"root": "$vcpkg", "port": "zstd", "pc": "libzstd"}
+    },
+    "gmssl": {
+      "when": {"os": ["windows", "linux", "macos"]},
+      "provider": {"root": "$vcpkg", "port": "gmssl"},
+      "public": {
+        "defines": {
+          "ENABLE_TLS": null,
+          "ENABLE_SECP256R1": null,
+          "ENABLE_SECP384R1": null,
+          "ENABLE_SHA1": null,
+          "ENABLE_SHA2": null,
+          "ENABLE_AES": null,
+          "ENABLE_SM9": null,
+          "ENABLE_ZUC": null,
+          "ENABLE_CMS": null,
+          "ENABLE_SM4_ECB": null,
+          "ENABLE_SM4_OFB": null,
+          "ENABLE_SM4_CFB": null,
+          "ENABLE_SM4_CCM": null,
+          "ENABLE_SM4_XTS": null,
+          "ENABLE_SM4_CBC_MAC": null
+        }
+      },
+      "variants": [{"when": {"os": "windows"}, "public": {"libs": ["ws2_32"]}}]
+    }
+  }
+}

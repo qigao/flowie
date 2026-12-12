@@ -1,4 +1,4 @@
-#include "flowie_test_cnet.h"
+#include "test_cnet.h"
 
 #include "tinytest.h"
 #include <core/error.h>

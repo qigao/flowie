@@ -79,15 +79,13 @@ the selected response and its history. Collection runs start in **Activity**.
 
 ## Build and run
 
-Load `.env` through the existing native SDK restore entry point, then configure/build
-with `native-release-user`. Windows `.env` selects `OPENWTL_VERSION` and
-`OPENWTL_SHA256` (see `.env.example`). CMake FetchContent verifies that archive and
-links only `OpenWTL::WTL`; it does not search for another ATL provider. This
-header-only library supplies the Windows GUI framework absent from the client SDK.
+Run the [SDK restore](../../../README.md#build-and-test) and build with
+`slate build --preset windows-llvm-mingw-x64 --build-dir build/windows`.
+The restore verifies the pinned OpenWTL archive before staging the GUI headers.
 Version 0.1.2 supports LLVM-MinGW and MSVC, with Apache-2.0 OpenATL and MS-PL WTL
 sources. No Scintilla or second GUI toolkit is required.
 
-Run `build/native-release-user/bin/flowie_mqtt_workbench.exe`. Start a local broker,
+Run `build/windows/bin/flowie_mqtt_workbench.exe`. Start a local broker,
 choose New Request → MQTT → Client, enter host/port, and choose Connect. Subscribe to `workbench/#`,
 then publish to `workbench/test`.
 For multiple clients, add a Subscriber and connect/subscribe it first, then add one
@@ -95,7 +93,7 @@ or more Publishers to the same broker/topic. Switch between tabs to inspect thei
 independent RX/TX counts. Different host/port settings test separate brokers without
 disconnecting the other tabs.
 Choose JSON to validate before publishing. App tests run through
-`ctest --preset native-release-user -R test_flowie_workbench --output-on-failure`.
+`slate test --preset windows-llvm-mingw-x64 --build-dir build/windows --target test_flowie_workbench`.
 The native window suite also writes `workbench-http.bmp`, `workbench-studio.bmp`,
 `workbench-subscriptions.bmp` and `workbench-command-focus.bmp` into its build-side
 test working directory for visual inspection. The publish and monitor views also have

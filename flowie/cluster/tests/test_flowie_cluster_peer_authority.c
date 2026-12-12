@@ -1,4 +1,4 @@
-#include "flowie_cluster_peer_authority_internal.h"
+#include "cluster_peer_authority.h"
 
 #include "tinytest.h"
 #include <core/error.h>

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "flowie_mqtt_client.h"
+#include "mqtt_client.h"
 #include <array>
 #include <atomic>
 #include <chrono>

@@ -1,44 +1,42 @@
 {
   "name": "flowie_client",
   "kind": "shared",
-  "outputPrefix": "lib",
-  "include": [
-    "app/module.json",
-    "tests/module.json"
-  ],
+  "include": ["app/module.json", "tests/module.json"],
   "sources": {
-    "files": [
-      "src/flowie_mqtt_client.c"
-    ]
+    "files": ["src/mqtt_client.c"]
   },
   "public": {
-    "includeDirs": [
-      "include",
-      "../protocol/include"
-    ]
+    "includeDirs": ["include", "../protocol/include"]
   },
   "private": {
-    "includeDirs": [
-      "../detail"
-    ],
+    "includeDirs": ["../detail"],
     "defines": {
       "FLOWIE_MQTT_CLIENT_BUILD": null
     },
-    "deps": [
-      "flowie_protocol",
-      "salts_core",
-      "cmeta_cstl",
-      "salts_cnet",
-      "chttp_client",
-      "monocypher"
-    ]
+    "deps": ["flowie_protocol", "salts", "cmeta_cstl", "cnet", "chttp_client", "monocypher"]
   },
   "install": {
     "headers": [
       {
-        "from": "include/flowie_mqtt_client.h",
+        "from": "include",
         "to": "include"
       }
+    ],
+    "assets": [
+      {"from": "${envPath:CHTTP_ROOT}/share/licenses/Chttp", "to": "share/licenses/Chttp"},
+      {"from": "${envPath:SALTS_CORE_ROOT}/share/licenses", "to": "share/licenses/salts-cnet"}
     ]
+  },
+  "targets": {
+    "flowie_mqtt_publish": {
+      "when": {"os": ["windows", "linux", "macos"]},
+      "kind": "executable",
+      "sources": {
+        "files": ["tools/publish/main.c"]
+      },
+      "private": {
+        "deps": ["flowie_client", "salts"]
+      }
+    }
   }
 }

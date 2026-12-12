@@ -1,4 +1,4 @@
-#include "flowie_cluster_owner_projection_internal.h"
+#include "cluster_owner_projection.h"
 
 #include "tinytest.h"
 #include <core/error.h>

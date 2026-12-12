@@ -3,7 +3,6 @@ build*/
 install/
 bin/
 out/
-cmake-build-*/
 .vcpkg_installed/
 vcpkg_installed/
 conan-cache/

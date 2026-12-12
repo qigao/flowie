@@ -1,4 +1,4 @@
-#include "flowie_mqtt_client.h"
+#include "mqtt_client.h"
 
 #include <core/error.h>
 #include <core/platform.h>

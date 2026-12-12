@@ -16,15 +16,16 @@ See the [documentation index](docs/README.md) for guides, deployment and archite
 
 For an MQTT IoT gateway, **Domain Configuration** is the deployment YAML for authentication,
 TLS and downstream connections. Operators use **Domain Packages** to upload, validate and activate
-signed packages containing the Domain's ACL and RulesForge pipeline. The gateway acknowledges durable MQTT admission
-and the backend delivers rule outputs to the configured HTTPS processors. [IoT gateway deployment](deploy/server/README.md#iot-网关部署)
+signed packages containing the Domain's ACL and RulesForge pipeline. The frontend acknowledges durable MQTT admission.
+The backend runs RulesForge on queued messages as its first business-processing step and delivers the rule outputs to
+the configured HTTPS processors. [IoT gateway deployment](deploy/server/README.md#iot-网关部署)
 
 ## Built on Salts
 
 Flowie is intentionally layered on the shared Salts foundation:
 
-Source builds use the SDK versions selected in `.env`. The installed Flowie package
-records the exact versions it links. Chttp supplies the required App and shared JWT interfaces.
+Source builds use the SDK versions selected in `.env`. The release manifest
+records the SDK versions used by each CI build. Chttp supplies the required App and shared JWT interfaces.
 
 Flowie consumes the split `SaltsBase`, `CMeta`, `SaltsUtils` and `SaltsCNet`
 packages. Core facilities use headers such as `<core/error.h>`,
@@ -41,14 +42,14 @@ bounded queues still govern admission; allocation failures return an error
 (or stop the server progress owner before consuming its pending command).
 Retained scatter/gather sends continue to use `cnet_send_slicev` directly.
 Flowie's public ORM header also references CFlow type descriptors, so
-`Flowie::Flowie` propagates `CMeta::CFlow` to consumers.
+the installed `flowie` package includes the required CMeta headers.
 
-- **Salts::CNet** provides TCP/TLS transport and explicit connection/session progress.
+- **Salts CNet** provides TCP/TLS transport and explicit connection/session progress.
 - **Salts Core / Coroutine / runtime primitives** provide common systems facilities.
 - **SaltsUtils** provides JSON/YAML/command-line/LTV and related parser components used by broker/server features.
 - **CHTTP** provides HTTP and WebSocket client/server infrastructure.
 - **TurboDB ORM** provides database integration through the configured installed profile.
-- experimental server/cluster mode integrates with TurboRaft 0.3.2 and Salts CNet through their public packages; it requires explicit opt-in.
+- The optional `cluster` preset uses TurboRaft 0.3.4 and Salts CNet.
 
 Flowie does not push MQTT-specific state back into Salts. Dependency direction remains one-way.
 
@@ -117,9 +118,9 @@ MQTT sessions, subscriptions, retained publications, connection shutdown, and in
 ```text
 downstream product adapters (optional)
               ↓
-        Flowie::Flowie
+          flowie
               ↓
- Flowie::Protocol + Salts::CNet + CHttp::Client/Server
+ flowie_protocol + salts_cnet + chttp_client/server
 ```
 
 The public Flowie API does not expose upper-layer orchestration types.
@@ -137,157 +138,63 @@ The public Flowie API does not expose upper-layer orchestration types.
 | `flowie/control/` | 控制面源码、schema、解析器与界面资源 |
 | `flowie/detail/` | 不安装的跨模块内部头文件 |
 | `tests/support/` | 跨模块复用的测试夹具 |
-| `cmake/Flowie*.cmake` | SDK 依赖发现、运行时依赖复制与安装导出 |
+| `slates/` | 工具链、SDK 依赖、生成脚本及 CI 恢复入口 |
 
-各模块维护自己的 `CMakeLists.txt` 和 `tests/`；根 CMake 负责组装。
-安装后的 `Flowie::Protocol`、`Flowie::Client`、`Flowie::Flowie` 与头文件名保持稳定。
-目录迁移、依赖方向和验证边界见[项目结构决策](docs/ADR_PROJECT_LAYOUT.md)。
+各模块在 `module.json` 中声明目标并引入测试。根 `slate.json` 选择平台、预设和发布版本。
 
 ## Build and test
 
-Windows development build:
+Flowie uses Slate 0.1.26, Ninja, pkgconf and Python 3.12. Copy `.env.example` to `.env`, select a clean checkout of the pinned vcpkg-cache tag and set a writable shared dependency directory. SDK restoration uses an authenticated GitHub CLI and a parent-process `GH_TOKEN` or `GITHUB_TOKEN`. [Slate release](https://github.com/qigao/slates-build/releases/tag/v0.1.26)
 
 ```powershell
-./cmake/ci/restore-native-sdks.ps1 -Rid windows-x64 -Profile windows-llvm-mingw-x64 -Local
-cmake --preset native-release-user -DBUILD_TESTS=ON -DBUILD_TESTING=ON -DFLOWIE_BUILD_TESTS=ON
-cmake --build --preset native-release-user
-ctest --preset native-release-user --output-on-failure
+slate exec prepare-shared
+slate exec restore-sdks -- --rid windows-x64 --profile windows-llvm-mingw-x64
+slate doctor --preset windows-llvm-mingw-x64
+slate build --preset windows-llvm-mingw-x64 --build-dir build/windows
+slate test --preset windows-llvm-mingw-x64 --build-dir build/windows
+slate install --preset windows-llvm-mingw-x64 --build-dir build/windows --components runtime,dev --prefix build/flowie-sdk
 ```
 
-On Windows ARM64, restore with `-Rid windows-arm64` and select the matching
-profile and preset. Use an ARM64 Visual Studio developer shell for MSVC.
+Native profiles build the broker, client, protocol library, command-line programs and tests, including the MQTT soak suite. Windows includes the MQTT Workbench. Use `slate test --preset tests --list` to inspect test names and `slate test --preset soak --label mqtt-soak` to run the soak suite by itself. The `benchmark`, `mqtt-live`, `fixed-interop`, `postgres-live` and `fuzz` presets enable the corresponding suites. The fixed-broker suite reads the endpoint, capabilities and CA path from `.env`.
 
-| SDK profile | Local configure, build and test preset |
-| --- | --- |
-| `windows-msvc-arm64` | `msvc-arm64-release-user` |
-| `windows-llvm-mingw-arm64` | `llvm-mingw-native-arm64-release-user` |
+SDK restoration selects build settings and release versions from the repository `.env`. Slate builds resolve declared keys from the parent environment first, then `.env`. Python verifies upstream release and CI identities and exports resolved SDK roots and non-sensitive build settings in `build/native-sdk-environment.json`. Slate handles archive hashing and extraction and packages the installed release SDK in CI.
 
-The build options are listed in `CMakeOptions.cmake` and the module CMake files.
-
-The native client SDK is built in eleven configurations. Each job restores upstream
-SDKs that match its compiler and target architecture and builds the complete preset graph.
-
-| Platform | Architecture | Toolchain |
-| --- | --- | --- |
-| Windows | x64, arm64 | MSVC, LLVM-MinGW |
-| Linux | x64, arm64 | GCC, Clang |
-| macOS | arm64 | Clang |
-| Android | x86_64, arm64-v8a | NDK Clang |
-
-Native jobs run CTest on the target architecture. Android jobs cross-compile,
-install and check 16 KiB ELF alignment on Ubuntu. The OpenWTL Workbench ships
-with the Windows SDKs. The workflow checks the installed architecture of the
-client library and Windows Workbench before producing the SDK archives, release
-manifest and SHA256SUMS. Version tags publish those
-files to GitHub Releases.
-
-CI generates each job's `.env` from `.env.example` and sets workspace-local
-paths. Android uses the runner's `ANDROID_NDK_HOME`. Windows copies the pinned
-OpenWTL version and SHA-256. Credentials come from the runner token environment.
-
-The shared vcpkg-cache release provides the installed dependencies and the re2c and Lemon
-archives. The bootstrap restores them through the selected shared checkout and records the
-returned paths in `.env`. Native jobs upload CTest logs, with Workbench window renders on Windows.
-For Android, restore also records `SALTS_IDLC_ROOT` and `SALTS_IDLC_BASE_ROOT` for
-the same-version host compiler and its runtime. Control schemas are generated on
-the host while Android targets link the Android SDK.
-Automatic branch and pull request builds ignore changes limited to CMake, JSON, and documentation.
-Manual workflow dispatch can validate those changes. Version tags trigger the release workflow.
-
-Common options include:
-
-- `FLOWIE_BUILD_SERVER` — build the standalone MQTT server.
-- `BUILD_TESTS` and `FLOWIE_BUILD_TESTS` enable module test directories. Set both
-  to `ON` when configuring a full local regression run. `BUILD_TESTING` controls CTest and protocol tests.
-- `FLOWIE_BUILD_CLUSTER` includes the experimental TurboRaft cluster module. See
-  the cluster configuration below.
-- `FLOWIE_BUILD_CONTROL` — build the separate Control executable and its tools. The standalone
-  broker includes the signed Domain Release service when `FLOWIE_BUILD_SERVER` is enabled.
-
-### Slate 本地构建
-
-Windows x64 可使用 Slate 0.1.14、Ninja、CMake 和 `pkgconf` 构建。
-先按上述 Windows 流程恢复 LLVM-MinGW 的 SDK。Slate 直接读取根目录的 `.env`，
-进程环境中的同名变量优先，须指向同一轮恢复的 SDK。
-SDK 恢复会从 `RE2C_ROOT` 写入 Slate 专用的 `FLOWIE_RE2C_ROOT`，避免 VS Code
-继承其他项目的 re2c 路径。更新 re2c 后通过同一恢复流程同步这两个字段。
-
-```powershell
-slate doctor --preset release
-slate build --preset release
-slate test --preset release --list
-slate test --preset release --build-dir build/slate-tests
-```
-
-`release` 构建 MQTT 协议库、Client 和 Broker DLL、`flowie_server`、
-`flowie-control` 与 `flowie-control-data`。本地 Control 进程从源码目录读取 Dashboard 资源。
-测试随所属模块注册，可按名称用
-`--filter` 选择，或按标签用 `--label` 选择。
-已配置匹配的 `TURBORAFT_ROOT` 时，使用 `--preset cluster` 构建集群扩展，
-并使用 `slate test --preset cluster --label server/cluster` 运行集群测试。
-完整测试图可用 `slate graph --preset cluster --format json --tests` 查看。
-
-Windows MQTT Workbench 使用 `workbench` 预设。将 `FLOWIE_OPENWTL_ROOT` 指向由
-`.env` 中固定版本和 SHA-256 验证后解压的 OpenWTL 目录。这一预设需要支持把任务输出
-作为链接输入的 Slate 构建，Ninja 会通过 LLVM-MinGW 的 `windres` 生成并链接资源。
-
-```powershell
-slate build --preset workbench --target flowie_mqtt_workbench
-slate test --preset workbench --label workbench
-slate install --preset workbench --target flowie_mqtt_workbench --components runtime,dev --prefix build/workbench-stage
-```
-
-Linux、MSVC、Android、发布打包、夜间 soak/fuzz 及外部服务资格测试使用上文的 CMake/CTest 流程。
+Use `slate build --preset release --target flowie_client` to build just the client and its dependencies. The standalone broker target is `flowie_server` and the control service target is `flowie-control`.
 
 ## Upstream dependency versions
 
-`.env` is the sole source of non-secret build configuration. `.env.example` is a template;
-merge selected fields into `.env` while preserving credentials and machine settings.
-The restore loader replaces inherited build settings with the selected file values and never
-imports credentials from the file. CMake consumes the loaded environment and does not read dotenv.
+The environment template pins CHttp 0.2.6 and TurboDB 0.1.14 with their common SaltsBase 0.1.17, CMeta 0.1.16, SaltsCNet 0.1.30, SaltsUtils 0.1.17 and vcpkg-cache 0.1.9. Windows OpenWTL is pinned by version and SHA-256. [Environment template](.env.example) · [CHttp release](https://github.com/qigao/chttp/releases/tag/v0.2.6) · [TurboDB release](https://github.com/qigao/turbodb/releases/tag/v0.1.14)
 
-[.env.example](.env.example) pins the matching vcpkg-cache, SaltsBase, CMeta, SaltsUtils,
-SaltsCNet, CHttp, and TurboDB releases. Cluster builds also select TurboRaft.
-Set the corresponding roots in `.env`.
+The shared restore resolves the vcpkg release lock and stages the host Re2c and Lemon packages from the same [vcpkg-cache release](https://github.com/qigao/vcpkg-cache/releases/tag/v0.1.9), including the matching Lemon template. SDK restoration checks release identities, platform, size and SHA-256 before updating the selected roots in `.env`. Restore each compiler and triplet into its own SDK roots. The optional `cluster` preset requires TurboRaft 0.3.4 for the selected toolchain. Its Windows LLVM-MinGW restore helper requires an update for CNet 0.1.30. [Cluster build constraints](docs/FEATURE_TURBORAFT_CNET_CONTROL_PLANE.md#building-the-windows-llvm-mingw-sdk)
 
-- `SALTS_BASE_ROOT`, `CMETA_ROOT`, `SALTS_UTILS_ROOT`, `SALTS_CORE_ROOT` / `SALTS_CNET_ROOT`;
-- `CHTTP_ROOT` and `TURBODB_ROOT`, plus `TURBORAFT_ROOT` for cluster builds;
-- `VCPKG_CACHE_REPOSITORY_ROOT` selects the matching shared infrastructure checkout;
-- `VCPKG_INSTALLED_DIR`, `RE2C_ROOT`, `LEMON_ROOT` reference its restored installations.
+CI retains eleven profiles. Use the profile name as the Slate preset. Native profiles run the registered tests. Windows LLVM-MinGW x64 also qualifies signed releases using the RulesForge SDK pinned by `RULESFORGE_LIVE_VERSION`. Android checks the installed ELF architecture and 16 KiB load alignment.
 
-Flowie does not maintain copies of vcpkg or host-tool release declarations. Restore these
-through the [shared vcpkg-cache entry point](https://github.com/qigao/vcpkg-cache/blob/v0.1.9/docs/restore-native-dependency.md),
-then select their returned roots in `.env`. The SDK restore entry points are:
+| Target | Release profiles |
+| --- | --- |
+| Windows x64 and ARM64 | `windows-llvm-mingw-{x64,arm64}`, `windows-msvc-{x64,arm64}` |
+| Linux x64 and ARM64 | `linux-clang-{x64,arm64}`, `linux-gcc-{x64,arm64}` |
+| macOS ARM64 | `macos-clang-arm64` |
+| Android | `android-x64` (RID `android-x86_64`), `android-arm64` (RID `android-arm64-v8a`) |
 
-```powershell
-./cmake/ci/restore-native-sdks.ps1 -Rid windows-x64 -Profile windows-llvm-mingw-x64 -Local
-cmake --fresh --preset native-release-user -DBUILD_TESTS=ON -DBUILD_TESTING=ON -DFLOWIE_BUILD_TESTS=ON
-cmake --build --preset native-release-user
-ctest --preset native-release-user --output-on-failure -j 1
+Android builds only the MQTT client and its dependencies. The SDK exports `flowie_client` and `flowie_protocol`. It requires neither TurboDB nor the host IDL compiler. Set `ANDROID_NDK_HOME` to the NDK root, `ANDROID_NDK_TOOLCHAIN_DIR` to its `toolchains/llvm/prebuilt/<host>` directory and `VCPKG_TARGET_TRIPLET` to `arm64-android` or `x64-android`. Use a separate installation prefix for each ABI.
+
+```sh
+slate exec prepare-shared
+slate exec restore-sdks -- --rid android-arm64-v8a --profile android-arm64
+slate build --preset android-arm64 --build-dir build/android-arm64
+slate install --preset android-arm64 --build-dir build/android-arm64 --components runtime,dev --prefix build/android-arm64/stage
 ```
 
-Restore verifies release manifests, producer CI and archive digests before committing versioned
-SDK roots back to `.env`. TurboDB uses the published SDK; source-build GUI dependencies are not
-part of the Flowie build graph. SDK/compiler/triplet changes require an explicit fresh configure.
-
-Cluster builds use `-DBUILD_CLUSTER=ON -DFLOWIE_BUILD_CLUSTER=ON` and the exact
-`TURBORAFT_VERSION` / `TURBORAFT_ROOT`.
-TurboRaft 0.3.2 uses `TurboRaft::CNet`; no additional messaging package is required.
-Its release has no Windows LLVM-MinGW archive. This profile was built from the exact
-[0.3.2 source revision](https://github.com/qigao/turboraft/tree/3e311ba3e23585a75c16cea1a5d462edcf332c09)
-using its existing native preset and the same SDK family; its formal CTests passed before use.
-Restore verifies that the selected archives match the requested releases. Source configuration
-supplies the SDK roots to CMake `find_package`, which can also search its default paths.
-The installed `FlowieConfig.cmake` confines SDK lookup to its explicit paths.
+Both Android client profiles have the required upstream SDKs. Six of nine native profiles have matching upstream archives. TurboDB lacks both MSVC profiles and Linux GCC ARM64. CHttp also lacks Windows MSVC ARM64 and Linux GCC ARM64. Qualification stops at the first missing exact upstream archive. Publication requires the complete eleven-profile matrix.
 
 ## HTTP and WebSocket integration
 
 HTTP/WebSocket support comes from the standalone [CHTTP](https://github.com/qigao/chttp) SDK:
 
-- outbound HTTP and WebSocket client code links `CHttp::Client`;
-- HTTP and WebSocket listeners link `CHttp::App`; Controller actions and ordered
+- outbound HTTP and WebSocket client code links `chttp_client`;
+- HTTP and WebSocket listeners link `chttp_app`; Controller actions and ordered
   WebSocket events run on its bounded workers;
-- JWT/JWKS authentication links the shared static `CHttp::JWT` target and public
+- JWT/JWKS authentication links the shared static `chttp_jwt` target and public
   `<cjwt/cjwt.h>` header, without a second local cjwt/provider copy;
 - TCP/TLS transport remains owned by Salts CNet.
 
@@ -303,14 +210,11 @@ These are independent component dependencies, not evidence that Flowie owns a pa
 
 ## Run the standalone broker
 
-```powershell
-flowie_server --host 127.0.0.1 --port 1883 --transport tcp
-```
-
-WebSocket listener example:
+Configure a signed Domain, its FIFO, and RulesForge with the
+[gateway example](deploy/server/iot-gateway.yml.example). Pass the deployment YAML to the server.
 
 ```powershell
-flowie_server --host 127.0.0.1 --port 8080 --transport ws --path /mqtt
+flowie_server --config C:/flowie/iot-gateway.yml --profile flowie
 ```
 
 TLS/WSS certificate configuration uses:
@@ -323,11 +227,10 @@ SALTS_TLS_KEY_FILE
 Validate startup configuration without listening:
 
 ```powershell
-flowie_server --check --protocol-store-driver sqlite --protocol-store-options '{"filename":":memory:"}'
+flowie_server --check --config C:/flowie/iot-gateway.yml --protocol-store-driver sqlite --protocol-store-options '{"filename":":memory:"}'
 ```
 
-TCP/TLS brokers can opt into multiple fixed CNet owners with `--network-workers 4`
-or `network_workers: 4` in the endpoint adapter's YAML `config`. Zero or one keeps
+TLS listeners can opt into multiple fixed CNet owners with `network_workers: 4` in the endpoint adapter's YAML `config`. Zero or one keeps
 the single-owner default. `network_command_bytes` (`--network-command-bytes`) is
 an aggregate mailbox budget, divided across owners; each partition must fit one
 maximum-sized packet. The default 16 MiB budget supports four owners with the
@@ -375,7 +278,7 @@ configuration struct; existing zero-initialized settings preserve the defaults.
 
 ## CNet connection management and Server composition
 
-TCP/TLS owners use the Manager API in `Salts::CNet` for bounded attachment reservation,
+TCP/TLS owners use the Manager API in Salts CNet for bounded attachment reservation,
 adoption and retirement. Each owner initializes, advances and destroys its
 manager on its worker thread. CNet owns flowie/transport terminal callbacks; peer
 storage is reused only by the manager recycle callback after callbacks return.
@@ -402,24 +305,18 @@ Endpoint before its dependencies. WS/WSS placement remains owned by CHttp.
 See [the ACE/CNet decision](docs/ADR_ACE_CNET_23_SERVER_CLIENT.md) for ownership,
 validation and rollback boundaries. No performance gain is claimed.
 
-## CMake consumption
+## Consume the installed SDK
 
-```cmake
-find_package(Flowie CONFIG REQUIRED)
-target_link_libraries(my_broker PRIVATE Flowie::Flowie)
+Set `FLOWIE_ROOT` to the installation prefix. Import the package used by the application in the consuming project's `slate.json`.
+
+```json
+{
+  "env": ["FLOWIE_ROOT"],
+  "libraries": ["${envPath:FLOWIE_ROOT}/share/slate/flowie_client/pkg.json"]
+}
 ```
 
-Point `CMAKE_PREFIX_PATH` or `Flowie_DIR` at the Flowie installation and set the
-dependency roots and vcpkg triplet listed in [SDK configuration](#upstream-dependency-versions).
-The package requires the split SDK versions recorded at install time, including
-Chttp App/JWT, plus GmSSL from the selected vcpkg installation.
-
-Consumers may also use the narrower exported targets:
-
-- `Flowie::Protocol`
-- `Flowie::Client`
-
-`Flowie::Transport` is an implementation detail and is not installed/exported as a public target.
+Declare `flowie_client` in the application module's `private.deps` and include `mqtt_client.h`. All profiles export `flowie_protocol` and install `mqtt_protocol.h` under `include/`. Native profiles also export the broker package `flowie` and install `flowie.h` under `include/`. Other public Flowie headers use `include/flowie/`.
 
 ## Design principles
 

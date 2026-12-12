@@ -3,7 +3,7 @@
 ## 背景与影响
 
 本次整理同时覆盖源码模块和 CMake。重构前有两处 MED 结构问题（事实）：核心库直接编译
-`server/cluster/flowie_cluster.c`；Broker 使用的 `flowie_connection` 在客户端目录定义。
+`server/cluster/cluster.c`；Broker 使用的 `flowie_connection` 在客户端目录定义。
 这使目录归属与实际依赖方向不一致，修改客户端构建文件也会影响服务端传输实现。
 Control 的应用源码、可执行入口与测试注册集中在一个 CMake 文件，测试源码目录与构建作用域也不一致。
 
@@ -15,22 +15,23 @@ Control 的应用源码、可执行入口与测试注册集中在一个 CMake �
 | 按能力归属整理源码，并保留现有 target | 目录、源码所有权与构建入口一致 | 需要同步源码路径、测试夹具和安装头文件路径 |
 | 同时重写运行时接口与依赖注入 | 可进一步调整运行时边界 | 改变生命周期及错误语义，超出本次目录整理范围 |
 
-选择第二项。所有一方产品源码放入 `flowie/`，模块内部按 `include/`、`src/`、`tests/`
-区分公开头文件、实现和测试；没有公开 SDK 的应用模块只保留 `src/` 与 `tests/`。
+选择第二项。一方产品源码位于 `flowie/`，模块以 `include/`、`src/`、`tests/` 区分
+模块头文件、实现和测试。`cluster`、`control`、`server` 的 `include/` 存放仓库内部
+头文件，例如 `control_runtime.h`。头文件的可见性由 Slate 构建依赖和所属目标的
+`install.headers` 映射决定。Core 私有安全声明使用 `security/security.h`，以保留 Windows
+系统头文件 `security.h` 的搜索路径。
 schema、parser、assets、templates 保留独立资源目录。
 
 - `protocol` 负责 MQTT 编解码；`client` 使用协议与外部网络 SDK。
 - `transport` 拥有共享连接、发送批次、CPU affinity、执行绑定及 I/O 策略。
-  `Flowie::Connection` 和 `Flowie::Transport` 仍是构建内部 target。
-- `core/src/cluster` 拥有无外部集群 SDK 依赖的基础契约；`cluster/src` 拥有可选的
-  TurboRaft/CNet 扩展。core 不再编译 server 应用目录的文件。
-- `server` 与 `control` 组装应用。各自的测试在本模块 `tests/CMakeLists.txt` 注册。
+  `flowie_connection` 和 `flowie_transport` 是构建内部 target。
+- `core/src/cluster` 拥有无外部集群 SDK 依赖的基础契约。`cluster/include` 和 `cluster/src`
+  分别存放可选 TurboRaft/CNet 扩展的内部头文件和实现。
+- `server` 与 `control` 组装应用。各自的测试在本模块 `tests/module.json` 注册。
 - `flowie/detail` 只保存共享的私有头文件，不形成新库；`tests/support` 只保存测试夹具。
 
-根 `CMakeLists.txt` 依次加载依赖、工具、vendor、产品模块、运行时复制和安装导出。
-`flowie/CMakeLists.txt` 按 protocol、transport、client、core、可选 cluster、server、control
-的顺序声明 target。`cmake/FlowieDependencies.cmake`、`FlowieRuntime.cmake`、
-`FlowieInstall.cmake` 分别负责依赖查找、运行时文件和安装导出。
+根 `slate.json` 组装产品模块和上游 SDK 包。工具链归 `slates/Platforms.json`，
+原生端口和需要手工描述的 SDK 入口归 `slates/Dependencies.json`，安装内容随各模块声明。
 
 ## 状态、接口与兼容性
 
@@ -38,36 +39,46 @@ schema、parser、assets、templates 保留独立资源目录。
 standalone 协议事实仍由 repository 拥有，可选集群事实仍由 TurboRaft 提交状态拥有。
 目录迁移没有运行时状态迁移步骤，也没有数据转换或外部副作用。
 
-公开 target `Flowie::Protocol`、`Flowie::Client`、`Flowie::Flowie`、平铺安装头文件名、
-CLI、配置和容器部署入口保持不变。`flowie_execution.h` 源文件归入 transport，仍以原名安装，
-core 的构建接口同时传递该头文件目录。SDK 发行版本见[根 README](../README.md#upstream-dependency-versions)。
+原生平台安装后的 Slate 包名为 `flowie_protocol`、`flowie_client` 和 `flowie`。消费者需要更新包导入声明。
+MQTT 头文件和 Broker 的 `flowie.h` 安装到 `include/`，例如 `#include "mqtt_client.h"`。
+其余公开头文件使用 `include/flowie/`，例如 `#include "flowie/security.h"`。
+`flowie/execution.h` 由 transport 提供，由 core 导出。将头文件放入 `flowie/` 可避免 `security.h`
+与 Windows SDK 的同名头文件冲突。SDK 发行版本见[根 README](../README.md#upstream-dependency-versions)。
 
-LOW 兼容性影响（事实）：直接引用旧仓库源码路径的外部脚本需要更新路径；使用安装包 target 的
-消费者无须调整 include。旧 build tree 需要重新 configure，生成器会重建发生路径变化的对象。
+LOW 兼容性影响（事实）：直接引用旧仓库源码路径的外部脚本需要更新路径。
+直接包含旧版带 `flowie_` 前缀头文件的 SDK 消费者需改用 `flowie/` 下的对应头文件。
+旧构建目录需要重新生成，生成器会重建源路径发生变化的对象。
 不搬移数据库、配置、部署资源或构建缓存。保留原有 legacy supervisor 源码，未扩大其构建范围。
 
 ## 验证与回滚
 
-验证入口为 `native-release-user` 的完整构建图、正式 CTest 和 `cmake --install`。
+当前验证使用完整 Slate 图、正式测试和安装步骤。
 目录迁移时的 Windows LLVM-MinGW 集群回归覆盖 CNet peer、容量、关闭、快照恢复和相邻模块。
 当前 CI 的平台及覆盖范围见[发布要求](RELEASE_GATE.md)。
 
-回滚只需反向迁移目录并恢复对应 CMake、CI 和文档路径，再重新 configure/build；不涉及数据回滚。
+回滚目录整理时，在独立构建目录使用迁移前修订对应的源码、构建清单和 CI 配置。
 应保留同时存在的运行时修复，不能用重置整个工作区的方式撤销目录整理。
 
-## Slate 本地构建入口
+## Slate 构建与 SDK 迁移
 
-Windows x64 LLVM-MinGW 开发构建新增 Slate 入口，覆盖协议、传输、Client、Core、
-Server、Control 和可选集群扩展。考虑过由 Slate 包装 CMake 与直接声明 Ninja 图。
-采用模块自有的 Slate 清单，让 Ninja 跟踪生成文件、源码和链接输入，让 Slate 发现原有 TinyTest
-测试。CMake 继续承担仓库的发布矩阵、安装导出和 Workbench。
+Flowie 使用 Slate 0.1.26 和 Ninja 构建本地及 CI 配置。模块清单描述 re2c、Lemon、
+主机 IDL 编译器和资源生成器的输入输出。Broker 从根清单生成版本头。
+安装后的库由 `share/slate/<name>/pkg.json` 导出，其平台、ABI 和版本可在发布前核对。
 
-两套清单共享源码、测试夹具与已恢复 SDK。当前 SDK 发布仅提供 CMake 元数据，因此
-`presets/SlateDependencies.json` 声明已验证 ABI 所需的库、头文件、编译定义和 DLL。
-升级 SDK 时需对照上游 CMake 导出核对这些声明。Flowie 自身发版时同步根
-`CMakeLists.txt` 与 Core 清单的 Broker 版本。生成结果写入各自的构建目录，
-共用现有 re2c、Lemon、salts-idlc 和 SQL 嵌入脚本。该构建入口没有运行时数据迁移步骤。
+CHttp 0.2.6 的组件包声明了对配套 Salts SDK 的依赖，Flowie 直接导入这些 `pkg.json`，
+以及 SaltsBase、CMeta、CNet 和 Utils 的上游包。模块使用上游 target 名称。
+TurboDB 0.1.14 的 `turbo_orm` 与 `tedis` 包声明共享的 Salts 依赖。Flowie 直接导入
+这两份上游 `pkg.json`。TurboRaft 0.3.4 只为 `turboraft_headers` 发布 `pkg.json`，
+Flowie 使用的五个 Raft 静态库仍由 `cluster` 的依赖清单声明。
 
-验证采用 Slate 的完整 Release build、模块测试、集群测试及 Ninja 增量构建。
-用既有同 ABI CMake 产物比对 Client 与 Broker 的 PE 导出。回滚可删除 Slate 配置和
-模块清单，随后用原 CMake preset 构建。
+Android 只交付 MQTT 客户端和协议库。仅筛选构建目标仍会让 Slate 在生成时解析服务端的
+TurboDB、数据库驱动和宿主 IDL 工具，安装时还会引入未使用的共享库。因此在模块和
+`slates/Dependencies.json` 的目标声明中限定原生平台，两个 Android 预设保留完整的客户端依赖图。
+Re2c、Lemon 和 `lempar.c` 由同一版 vcpkg-cache 提供。Android 的 `libc++_shared.so`
+使用 SaltsBase 随包版本，与 CHttp、CNet 和 SaltsUtils 统一来源，避免与本机 NDK 的副本冲突。
+更换上游版本后核对两个 ABI 的安装清单、运行库依赖和 ELF 对齐。使用独立安装前缀，
+需要回滚时切回原 SDK，避免旧版服务端文件残留。
+
+旧版 SDK 使用者可保留原安装前缀。原生平台升级后的三个导入名为 `flowie_protocol`、
+`flowie_client` 和 `flowie`。源码构建回滚时，从迁移前的修订使用原构建入口和独立构建目录。
+应用回滚时切回对应版本的 SDK 安装前缀。

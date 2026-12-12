@@ -3,9 +3,10 @@
     {
       "files": ["test_flowie_mqtt_protocol.c"],
       "target": {
+        "when": {"os": ["windows", "linux", "macos"]},
         "kind": "executable",
         "private": {
-          "deps": ["flowie_protocol", "salts_tinytest"]
+          "deps": ["flowie_protocol", "tinytest"]
         },
         "test": {
           "labels": ["flowie", "flowie-release"]
@@ -15,12 +16,13 @@
   ],
   "targets": {
     "test_flowie_mqtt_protocol_matrix": {
+      "when": {"os": ["windows", "linux", "macos"]},
       "kind": "executable",
       "sources": {
         "files": ["test_flowie_mqtt_protocol_matrix.c"]
       },
       "private": {
-        "deps": ["flowie_protocol", "salts_tinytest"]
+        "deps": ["flowie_protocol", "tinytest"]
       },
       "test": {
         "labels": ["flowie", "flowie-release", "mqtt-fast", "mqtt-negative"],
@@ -28,16 +30,32 @@
       }
     },
     "test_flowie_mqtt_protocol_corpus": {
+      "when": {"os": ["windows", "linux", "macos"]},
       "kind": "executable",
       "sources": {
         "files": ["test_flowie_mqtt_protocol_corpus.c"]
       },
       "private": {
-        "deps": ["flowie_protocol", "salts_tinytest"]
+        "deps": ["flowie_protocol", "tinytest"]
       },
       "test": {
         "labels": ["flowie", "flowie-release", "mqtt-fast", "mqtt-negative", "mqtt-fuzz"],
         "timeout": 20
+      }
+    },
+    "fuzz_flowie_mqtt_protocol": {
+      "kind": "executable",
+      "when": {
+        "driver": "clang",
+        "config": "fuzz"
+      },
+      "sources": {
+        "files": ["fuzz_flowie_mqtt_protocol.c"]
+      },
+      "private": {
+        "deps": ["flowie_protocol"],
+        "flags": ["-fsanitize=fuzzer,address,undefined", "-fno-omit-frame-pointer"],
+        "linkFlags": ["-fsanitize=fuzzer,address,undefined"]
       }
     }
   }

@@ -47,7 +47,7 @@ if [ ! -r "$FLOWIE_CONFIG" ]; then
   exit 66
 fi
 
-set -- flowie_server --require-security --config "$FLOWIE_CONFIG" --profile "$FLOWIE_PROFILE"
+set -- flowie_server --config "$FLOWIE_CONFIG" --profile "$FLOWIE_PROFILE"
 case "$FLOWIE_CHECK" in
   1|true|yes|on) set -- "$@" --check ;;
 esac

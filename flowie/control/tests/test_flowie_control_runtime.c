@@ -1,8 +1,8 @@
-#include "flowie_control_bootstrap_internal.h"
-#include "flowie_control_runtime_internal.h"
-#include "flowie_control_test_turbodb.h"
+#include "control_bootstrap.h"
+#include "control_runtime.h"
+#include "control_test_turbodb.h"
 
-#include "flowie_test_cnet.h"
+#include "test_cnet.h"
 #include "tinytest.h"
 #include "tls_test_support.h"
 #include <core/error.h>
@@ -228,7 +228,7 @@ spec("Flowie controller runtime") {
     static const char *const dashboard_paths[] = {
         "/v2/control/dashboard",             "/v2/control/dashboard/users",
         "/v2/control/dashboard/groups",      "/v2/control/dashboard/roles",
-        "/v2/control/dashboard/acls",        "/v2/control/dashboard/audit",
+        "/v2/control/dashboard/audit",
         "/v2/control/dashboard/integration", "/v2/control/dashboard/content",
         "/v2/control/dashboard/action",      "/v2/control/assets/control.css",
         "/v2/control/assets/control.js",     "/v2/control/assets/htmx-2.0.9.min.js",

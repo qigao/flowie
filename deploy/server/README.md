@@ -7,7 +7,7 @@
 RulesForge worker 与 provider、MQTT 服务端证书和私钥，以及单独的协议 SQLite 和规则日志 SQLite。
 创建示例中的 `staging_root`，仅授予 Flowie 服务账户访问权限。
 
-1. 部署认证服务并登记设备。可使用 `flowie-control` 的 `POST /v4/authenticate`，通过服务账户的
+1. 部署认证服务并登记设备。可使用 `flowie-control` 的 `POST /identity/authenticate`，通过服务账户的
    `FLOWIE_AUTH_SERVICE_TOKEN` 验证网关身份。设备使用自己的 TLS 客户端证书和 MQTT 凭据。
 2. 替换示例中的签名信任、管理客户端 CA、Control 授权地址、认证服务与下游地址。将配置保存到
    `/etc/flowie/iot-gateway.yml`，为服务设置 `SALTS_TLS_CERT_FILE` 和 `SALTS_TLS_KEY_FILE`。
@@ -15,7 +15,7 @@ RulesForge worker 与 provider、MQTT 服务端证书和私钥，以及单独的
 3. 用以下命令预检，通过后去掉 `--check` 启动。部署 YAML 变更通过重启生效。
 
 ```sh
-flowie_server --check --require-security --profile flowie \
+flowie_server --check --profile flowie \
   --config /etc/flowie/iot-gateway.yml \
   --protocol-store-driver sqlite \
   --protocol-store-options '{"filename":"/var/lib/flowie/protocol.sqlite3"}'
@@ -42,9 +42,8 @@ loopback。直接运行镜像而不覆盖 entrypoint 时仍保持 Broker-only，
 
 ### Compose 运行契约
 
-此 Compose profile 的 `flowie_server` 管理 MQTT listener、连接、会话、订阅、上下行收发和协议状态。账号、租户、设备及 ACL
-以 `flowie-control` Repository 为唯一事实源：MQTT CONNECT 通过 HTTPS `/v4/authenticate` 认证，PUBLISH/
-SUBSCRIBE 通过 HTTPS `/v4/acl/check` 逐请求判定。上面的 IoT 网关 profile 使用签名包 ACL 和 RulesForge。
+此 Compose profile 运行签名 Domain 发布模式。Control 提供 HTTPS 身份认证和发布授权。
+Broker 在本地执行签名 ACL，将已映射的消息持久化入队。RulesForge 消费后产生的输出由 Flowie 投递给外部平台。
 
 入口脚本只装配配置、profile 与协议库：
 
@@ -81,7 +80,7 @@ pool 容量上界为 `2 × max_connections + 8`，每个 coroutine 都有独立 
 `network_policy` 选择 `round-robin` 或 `least-connections`。TCP/TLS 还可用 `network_cpus`
 提供与 owner 数量一致的 CPU 列表；WS/WSS 不支持显式 CPU 绑定，UDP/KCP 不支持多个 owner。
 MQTT 协议状态仍由 endpoint execution shard 管理。建议先用
-`flowie_server --check --require-security --config /etc/flowie/flowie.yml --profile flowie
+`flowie_server --check --config /etc/flowie/flowie.yml --profile flowie
 --protocol-store-driver sqlite --protocol-store-options '{"filename":":memory:"}'`
 校验 YAML、安全装配和 TurboDB schema，
 并保存三条不含 MQTT 身份或内容的
@@ -118,7 +117,7 @@ TLS 和 secret reference 预检。布尔值只接受 `0/1/false/true/no/yes/off/
 
 本示例保留 Dashboard，因此 `listener.tls.client_auth` 必须为 `none`，管理员使用首次登录密码进入改密流程。
 若部署纯机器控制面，可关闭 Dashboard，改为 `client_auth: required` 并配置 `client_ca_file`；mTLS 只增加
-传输端身份校验，Broker 调用 `/v4/authenticate` 和 `/v4/acl/check` 时仍需 Repository 中生成的 service
+传输端身份校验，Broker 调用 `/identity/authenticate` 时仍需 Repository 中生成的 service
 credential 与对应 Role。
 
 ## 构建
@@ -126,13 +125,11 @@ credential 与对应 Role。
 ### 发布 SDK 与 Compose
 
 当前分包 SDK 使用 `Dockerfile.sdk`。它在 Ubuntu 24.04 中恢复并校验
-[根配置模板](../../.env.example)所选的上游 SDK，通过现有 CMake presets 构建 Flowie。
+[根配置模板](../../.env.example)所选的上游 SDK，通过 Slate 的 `container` 预设构建 Flowie。
 Ubuntu 24.04 运行层与发布 SDK 的 glibc 相匹配。
 Debian 12 宿主可以直接运行该镜像。运行时保留三个 executable、Dashboard 资源、依赖许可、
 共享库和 TurboDB 插件的原绝对安装路径，并检查动态库解析是否完整。
-构建使用带 SHA-256 校验的 CMake 3.31.0，避免旧版 CMake 在嵌套依赖查找时
-改写 `PACKAGE_PREFIX_DIR`，将插件路径误指向另一个 SDK；详见
-[CMake 官方说明](https://cmake.org/cmake/help/latest/module/CMakePackageConfigHelpers.html)。
+构建层校验 Slate 发布归档的 SHA-256。
 运行层以 UID 10001、禁用网络执行内存 SQLite 的 Broker 初始化检查。
 
 准备本目录的运行配置 `.env` 后，在干净的源码提交上执行：
@@ -153,8 +150,7 @@ SHA-256，并以该内容摘要作为 `FLOWIE_SOURCE_REVISION`，不能只用 HE
 
 `compose.build.yml` 要求显式传入根仓库 `.env.example` 所列的依赖版本。将所选版本
 加载到当前 shell 或写入本次 Compose 使用的 env 文件。SDK 构建层据此生成自己的
-`.env`，并核验发布归档。`deploy/server/Dockerfile` 记录旧的单体 SDK 源码构建；
-当前 split SDK 镜像使用 [`Dockerfile.sdk`](Dockerfile.sdk)。
+`.env`，并核验发布归档。容器构建入口为 [`Dockerfile.sdk`](Dockerfile.sdk)。
 
 ## Compose 部署
 
@@ -175,16 +171,19 @@ Control 的 HTTPS。跨主机 PostgreSQL 应配置 GmSSL `direct_tls` 及其 rem
 mkdir -p deploy/server/config deploy/server/certs deploy/server/secrets
 cp deploy/server/.env.example deploy/server/.env
 cp deploy/server/control.yml.example deploy/server/config/control.yml
+cp deploy/server/iot-gateway.yml.example deploy/server/config/flowie.yml
 umask 077
 touch deploy/server/secrets/control-key-password
 touch deploy/server/secrets/flowie-auth-service-token
 ```
 
-把现有环境的 `flowie.yml` 保存为 `deploy/server/config/flowie.yml`。其中 endpoint 是 MQTT listener 的唯一
-配置源，Auth/ACL channel 指向同容器的 `flowie-control` HTTPS listener，并以
-`env://FLOWIE_AUTH_SERVICE_TOKEN` 引用 service credential。将该 credential 的 token 值写入
-`deploy/server/secrets/flowie-auth-service-token`；入口只在启动时读取一次，不要把 token 写入 `.env`、YAML、
-Compose 文件或镜像层。
+在 `deploy/server/config/flowie.yml` 配置 Domain、签名信任、队列和 RulesForge。
+将 HTTPS 身份认证和发布授权地址指向 Control，使用与证书匹配的主机名。
+将认证服务账户 token 写入 `deploy/server/secrets/flowie-auth-service-token`。
+把与容器平台匹配的 RulesForge SDK 解包至 `FLOWIE_RULESFORGE_SDK_DIR`。
+Compose 将其只读挂载到 `/opt/rulesforge`。MQTT TLS 证书与私钥由
+`FLOWIE_MQTT_CERT_FILE` 和 `FLOWIE_MQTT_KEY_FILE` 指定，默认从挂载的 `/etc/flowie/certs` 读取。
+已有数据卷需要创建 `staging_root` 指定的私有目录，归属容器 UID/GID。
 
 将证书链和私钥分别保存为：
 
@@ -199,7 +198,7 @@ Control YAML、命令行或镜像。若私钥未加密，从 `config/control.yml
 仍需作为显式、权限受控的空文件存在。
 
 `control-key-password` 只解锁 Control HTTPS 服务端私钥，不是 `system/admin` 登录密码；
-`flowie-auth-service-token` 是 Broker 调用 Control Auth/ACL API 的 service credential。Vault、云 Secret Manager
+`flowie-auth-service-token` 是 Broker 调用 Control 身份认证 API 的 service credential。Vault、云 Secret Manager
 或其他第三方平台应在启动前把 secret 原子地落地到该文件，并保持下述 group/mode。entrypoint 只在进程
 启动时读取一次，因此更新文件后执行：
 
@@ -259,34 +258,22 @@ Control 通过 SDK 的内存证书入口加载 PEM 证书链与 PKCS#8 私钥，
 
 容器健康检查同时探测 MQTT 与 Control TCP listener；任一 listener 不可达都会标记容器 unhealthy。运行态
 验收还应执行 MQTT 5 CONNECT/CONNACK、QoS 1 publish/subscribe、Control 管理登录，以及
-`/v4/authenticate` 与 `/v4/acl/check` 的 allow/deny 路径。升级或迁移前应停止 Control 写入，并备份
+签名 ACL 的允许与拒绝，以及入队后的 RulesForge 输出。升级或迁移前应停止 Control 写入，并备份
 `flowie-postgres-data`；恢复时必须保持 Broker V2、Control V7、配置和证书版本的一致性。应用容器升级会
 同时中断 MQTT 与 Control。V6 及更早 Control Repository 不会被隐式迁移；切换到本版本前必须执行显式
 离线迁移或在确认可丢弃旧 Control 数据后重建数据库。回滚必须使用与备份 schema 匹配的旧镜像。
 
 ## 验证与运维
 
-Control 管理 RPC 的最小相关回归为：
+使用以下 Slate 预设验证 Control、RulesForge 和 SQLite 队列。验证 Redis 时使用
+`rulesforge-redis` 与独立 Redis。联调变量见 [Control 指南](../../docs/CONTROL_GUIDE.md#选择处理队列的存储)。
 
 ```sh
-cmake --preset gcc-release-user -DBUILD_TESTS=ON -DFLOWIE_BUILD_TESTS=ON
-cmake --build --preset gcc-release-user
-ctest --preset gcc-release-user --no-tests=error --output-on-failure \
-  -R '^test_flowie_control_(acl|store|management_service|management_rpc)$'
+slate test --preset tests --label flowie/control-plane
+slate test --preset rulesforge-live --target test_flowie_server_runtime
 ```
 
-`test_flowie_control_management_rpc` 会在真实 Salts coroutine 内提交包含四个 topic entry 的
-`control.policy.subject_rule.put`，用于约束 Control 请求路径的 stack budget。该测试必须与普通同步 RPC 测试
-同时保留；只在进程主栈上调用 repository 不能覆盖容器内的 coroutine stack 回归。
-
-PostgreSQL live 验收应在不输出密码、Bearer token 或 credential 的前提下完成以下检查：
-
-1. 记录 Flowie 应用容器的 `RestartCount`。
-2. 使用已认证的 Management 客户端提交一条业务期望的 `control.policy.subject_rule.put`；要求 HTTP 200、
-   JSON-RPC 返回 command result，并能按 request ID 查询到对应审计记录。
-3. 再次读取 `RestartCount`，要求与步骤 1 相同；随后冷启动调用方两次，每次都要求 principal reconcile、
-   `/v4/authenticate`、`/v4/acl/check` 和 MQTT CONNECT 成功，且计数不变。
-4. 失败时先保存 core、容器时间戳日志与 request ID；未满足重启计数不变时不得把健康检查恢复视为通过。
+部署验收使用设备和下游接收端，核对签名 ACL、QoS 确认、RulesForge 输出和容器重启计数。
 
 重启计数只需读取，不应为了测试而重置容器：
 
@@ -306,7 +293,7 @@ docker compose --env-file deploy/server/.env -f deploy/server/compose.yml \
 docker inspect --format '{{.State.Health.Status}}' flowie-server
 ```
 
-`flowie_server --check --require-security --config <flowie.yml> --profile <name>` 校验 YAML、远程 Auth/ACL
+`flowie_server --check --config <flowie.yml> --profile <name>` 校验 YAML、签名发布、身份认证
 provider、共享 Salts executor、endpoint，并打开 flowie/protocol store 创建或校验 schema 后退出；它不会启动 MQTT
 listener，也不会向 flowie-control 发出认证/授权请求。可配合内存 SQLite 做无持久化预检。TLS/WSS listener
 投入生产前仍需完成服务端证书路径和握手验收；`flowie.yml` 中的 flowie/transport 才是最终有效值。

@@ -1,4 +1,4 @@
-#include "flowie_session_internal.h"
+#include "session.h"
 
 #include "tinytest.h"
 #include <core/clock.h>

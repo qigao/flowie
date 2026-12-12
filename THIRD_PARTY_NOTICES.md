@@ -4,7 +4,7 @@ Flowie first-party code is licensed under the Apache License 2.0.
 
 | Component | Repository path | Upstream license | Notes |
 | --- | --- | --- | --- |
-| cjwt / JOSE provider | Installed `CHttp::JWT` target | Apache-2.0 and provider notices | Supplied by the Chttp SDK; see its installed licenses under `share/licenses/Chttp/`. |
+| cjwt / JOSE provider | CHttp SDK, `chttp_jwt` | Apache-2.0 and provider notices | The SDK includes the upstream notices under `share/licenses/Chttp/`. |
 | CRoaring | `vendor/croar/` | Apache-2.0 OR MIT | License notices are embedded in the amalgamated source. |
 | OpenWTL / OpenATL / WTL | Windows Workbench build dependency | Apache-2.0 / MS-PL | Unmodified OpenWTL archive selected and SHA-256 verified from `.env`; upstream licenses installed under `share/licenses/Flowie/OpenWTL/`. |
 | Monocypher | `vendor/monocypher/` | BSD-2-Clause OR CC0-1.0 | License notices are embedded in the upstream source. |

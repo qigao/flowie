@@ -1,5 +1,5 @@
-#include "flowie_mqtt_client.h"
-#include "flowie_mqtt_protocol.h"
+#include "mqtt_client.h"
+#include "mqtt_protocol.h"
 
 #include <core/platform.h>
 #include "tinytest.h"

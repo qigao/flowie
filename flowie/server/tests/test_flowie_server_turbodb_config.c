@@ -1,4 +1,4 @@
-#include "flowie_server_turbodb_config_internal.h"
+#include "server_turbodb_config.h"
 
 #include "tinytest.h"
 #include <core/error.h>

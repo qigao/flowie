@@ -1,22 +1,49 @@
 {
   "targets": {
-    "test_flowie_control_release_manifest": {
+    "test_flowie_control_release_redis": {
+      "when": {"config": "rulesforge-redis"},
       "kind": "executable",
-      "sources": {"files": ["test_flowie_control_release_manifest.c"]},
+      "sources": {"files": ["test_flowie_control_release_redis.c"]},
       "private": {
-        "deps": ["flowie_control_core", "flowie_control_release_http", "flowie", "chttp_client", "salts_cnet", "salts_core", "salts_crypto", "salts_tinytest", "gmssl"],
+        "deps": ["flowie_control_core", "tinytest", "salts", "salts_crypto", "flowie", "cnet"],
         "includeDirs": ["$root/tests/support"]
       },
-      "test": {"labels": ["flowie", "flowie/control-plane", "security-contract"]}
+      "test": {"labels": ["flowie", "rulesforge-redis"]}
+    },
+    "test_flowie_control_release_manifest": {
+      "when": {"os": ["windows", "linux", "macos"]},
+      "kind": "executable",
+      "sources": {
+        "files": ["test_flowie_control_release_manifest.c"]
+      },
+      "private": {
+        "deps": [
+          "flowie_control_core",
+          "flowie_control_release_http",
+          "flowie",
+          "chttp_client",
+          "cnet",
+          "salts",
+          "salts_crypto",
+          "tinytest",
+          "gmssl",
+          "zstd"
+        ],
+        "includeDirs": ["$root/tests/support"]
+      },
+      "test": {
+        "labels": ["flowie", "flowie/control-plane", "security-contract"]
+      }
     },
     "test_flowie_control_http_failure": {
+      "when": {"os": ["windows", "linux", "macos"]},
       "kind": "executable",
       "sources": {
         "files": ["test_flowie_control_http_failure.c"]
       },
       "private": {
-        "deps": ["chttp_client", "chttp_app", "cmeta_cmeta", "salts_core", "salts_tinytest"],
-        "includeDirs": ["../src", "$root/tests/support"]
+        "deps": ["chttp_client", "chttp_app", "cnet", "cmeta_cmeta", "salts", "tinytest"],
+        "includeDirs": ["../include", "$root/tests/support"]
       },
       "test": {
         "labels": ["flowie", "control-plane", "http", "ownership"],
@@ -24,47 +51,61 @@
       }
     },
     "test_flowie_control_http": {
+      "when": {"os": ["windows", "linux", "macos"]},
       "kind": "executable",
       "sources": {
         "files": ["test_flowie_control_http.c"]
       },
       "private": {
-        "deps": ["flowie_control_http", "chttp_client", "chttp_server", "salts_tinytest"],
-        "includeDirs": ["../src", "$root/tests/support"]
+        "deps": ["flowie_control_http", "chttp_client", "chttp_server", "tinytest"],
+        "includeDirs": ["../include", "$root/tests/support"]
       },
       "test": {
         "labels": ["flowie", "flowie/control-plane", "http"]
       }
     },
     "test_flowie_control_runtime": {
+      "when": {"os": ["windows", "linux", "macos"]},
       "kind": "executable",
       "sources": {
         "files": ["test_flowie_control_runtime.c"]
       },
       "private": {
-        "deps": ["flowie_control_runtime", "salts_cnet", "salts_tinytest"],
-        "includeDirs": ["../src", "$root/tests/support"],
-        "libs": ["ws2_32"]
+        "deps": ["flowie_control_runtime", "cnet", "tinytest"],
+        "includeDirs": ["../include", "$root/tests/support"]
       },
+      "variants": [
+        {
+          "when": {
+            "os": "windows"
+          },
+          "private": {
+            "libs": ["ws2_32"]
+          }
+        }
+      ],
       "test": {
         "labels": ["flowie", "flowie/control-plane", "security-contract"]
       }
     },
     "test_flowie_control_bootstrap_runtime": {
+      "when": {"os": ["windows", "linux", "macos"]},
       "kind": "executable",
       "sources": {
         "files": ["test_flowie_control_bootstrap_runtime.c"]
       },
       "private": {
-        "deps": ["flowie_control_runtime", "salts_tinytest"],
-        "includeDirs": ["../src", "$root/tests/support"]
+        "deps": ["flowie_control_runtime", "tinytest"],
+        "includeDirs": ["../include", "$root/tests/support"]
       },
       "test": {
         "labels": ["flowie", "flowie/control-plane", "security-contract"]
       }
     },
-    "test_flowie_control_https_integration": {
+    "flowie_control_https_integration_fixture": {
+      "when": {"os": ["windows", "linux", "macos"]},
       "kind": "executable",
+      "testOnly": true,
       "sources": {
         "files": ["test_flowie_control_https_integration.c"]
       },
@@ -74,72 +115,90 @@
           "flowie_control_core",
           "chttp_client",
           "chttp_server",
-          "salts_coroutine",
-          "salts_core",
-          "salts_json_parser",
-          "salts_tinytest",
+          "salts",
+          "json_parser",
+          "tinytest",
           "gmssl",
           "salts_crypto"
         ],
-        "includeDirs": ["../src", "$root/tests/support"],
+        "includeDirs": ["../include", "$root/tests/support"],
         "defines": {
-          "FLOWIE_CONTROL_EXECUTABLE": "\"$builddir/bin/flowie-control.exe\""
-        },
-        "libs": ["ws2_32"]
+          "FLOWIE_CONTROL_EXECUTABLE": "\"$builddir/bin/flowie-control${host:exe}\""
+        }
       },
+      "variants": [
+        {
+          "when": {
+            "os": "windows"
+          },
+          "private": {
+            "libs": ["ws2_32"]
+          }
+        }
+      ]
+    },
+    "test_flowie_control_https_integration": {
+      "when": {"os": ["windows", "linux", "macos"]},
+      "kind": "header_only",
+      "testOnly": true,
       "runtimeDeps": ["flowie-control"],
       "test": {
+        "program": "${artifact:flowie_control_https_integration_fixture}",
         "labels": ["flowie", "flowie/control-plane", "security-contract", "integration"],
         "timeout": 30
       }
     },
     "test_flowie_control_acl": {
+      "when": {"os": ["windows", "linux", "macos"]},
       "kind": "executable",
       "sources": {
         "files": ["test_flowie_control_acl.c"]
       },
       "private": {
-        "deps": ["flowie_control_core", "salts_tinytest"],
-        "includeDirs": ["../src"]
+        "deps": ["flowie_control_core", "tinytest"],
+        "includeDirs": ["../include"]
       },
       "test": {
         "labels": ["flowie", "flowie/control-plane", "security-contract", "parser"]
       }
     },
     "test_flowie_control_bootstrap": {
+      "when": {"os": ["windows", "linux", "macos"]},
       "kind": "executable",
       "sources": {
         "files": ["test_flowie_control_bootstrap.c"]
       },
       "private": {
-        "deps": ["flowie_control_core", "salts_tinytest"],
-        "includeDirs": ["../src"]
+        "deps": ["flowie_control_core", "tinytest"],
+        "includeDirs": ["../include"]
       },
       "test": {
         "labels": ["flowie", "flowie/control-plane", "security-contract"]
       }
     },
     "test_flowie_control_startup_options": {
+      "when": {"os": ["windows", "linux", "macos"]},
       "kind": "executable",
       "sources": {
         "files": ["test_flowie_control_startup_options.c"]
       },
       "private": {
-        "deps": ["flowie_control_startup", "salts_tinytest"],
-        "includeDirs": ["../src"]
+        "deps": ["flowie_control_startup", "tinytest"],
+        "includeDirs": ["../include"]
       },
       "test": {
         "labels": ["flowie", "flowie/control-plane", "security-contract"]
       }
     },
     "test_flowie_control_config": {
+      "when": {"os": ["windows", "linux", "macos"]},
       "kind": "executable",
       "sources": {
         "files": ["test_flowie_control_config.c"]
       },
       "private": {
-        "deps": ["flowie_control_startup", "salts_tinytest"],
-        "includeDirs": ["../src"],
+        "deps": ["flowie_control_startup", "tinytest"],
+        "includeDirs": ["../include"],
         "defines": {
           "FLOWIE_CONTROL_TEST_CONFIG_PATH": "\"$root/deploy/server/control.yml.example\""
         }
@@ -149,265 +208,327 @@
       }
     },
     "test_flowie_control_database": {
+      "when": {"os": ["windows", "linux", "macos"]},
       "kind": "executable",
       "sources": {
         "files": ["test_flowie_control_database.c"]
       },
       "private": {
-        "deps": ["flowie_control_core", "salts_tinytest"],
-        "includeDirs": ["../src"]
+        "deps": ["flowie_control_core", "tinytest"],
+        "includeDirs": ["../include"]
       },
       "test": {
         "labels": ["flowie", "flowie/control-plane", "storage-contract"]
       }
     },
     "test_flowie_control_data_schema": {
+      "when": {"os": ["windows", "linux", "macos"]},
       "kind": "executable",
       "sources": {
         "files": ["test_flowie_control_data_schema.c"]
       },
       "private": {
-        "deps": ["flowie_control_core", "salts_tinytest"],
-        "includeDirs": ["../src", "$moduledir"]
+        "deps": ["flowie_control_core", "tinytest"],
+        "includeDirs": ["../include", "$moduledir"]
       },
       "test": {
         "labels": ["flowie", "flowie/control-plane", "storage-contract", "data-transfer"]
       }
     },
     "test_flowie_control_store_schema": {
+      "when": {"os": ["windows", "linux", "macos"]},
       "kind": "executable",
       "sources": {
         "files": ["test_flowie_control_store_schema.c"]
       },
       "private": {
-        "deps": ["flowie_control_core", "salts_tinytest"],
-        "includeDirs": ["../src", "$moduledir"]
+        "deps": ["flowie_control_core", "tinytest"],
+        "includeDirs": ["../include", "$moduledir"]
       },
       "test": {
         "labels": ["flowie", "flowie/control-plane", "storage-contract"]
       }
     },
     "test_flowie_control_data_transfer": {
+      "when": {"os": ["windows", "linux", "macos"]},
       "kind": "executable",
       "sources": {
         "files": ["test_flowie_control_data_transfer.c"]
       },
       "private": {
-        "deps": ["flowie_control_core", "salts_tinytest"],
-        "includeDirs": ["../src", "$moduledir"]
+        "deps": ["flowie_control_core", "tinytest"],
+        "includeDirs": ["../include", "$moduledir"]
       },
       "test": {
         "labels": ["flowie", "flowie/control-plane", "storage-contract", "data-transfer"]
       }
     },
     "test_flowie_control_data_options": {
+      "when": {"os": ["windows", "linux", "macos"]},
       "kind": "executable",
       "sources": {
         "files": ["test_flowie_control_data_options.c"]
       },
       "private": {
-        "deps": ["flowie_control_startup", "salts_tinytest"],
-        "includeDirs": ["../src"]
+        "deps": ["flowie_control_startup", "tinytest"],
+        "includeDirs": ["../include"]
       },
       "test": {
         "labels": ["flowie", "flowie/control-plane", "data-transfer"]
       }
     },
     "test_flowie_control_store": {
+      "when": {"os": ["windows", "linux", "macos"]},
       "kind": "executable",
       "sources": {
         "files": ["test_flowie_control_store.c"]
       },
       "private": {
-        "deps": ["flowie_control_core", "salts_tinytest"],
-        "includeDirs": ["../src"]
+        "deps": ["flowie_control_core", "tinytest"],
+        "includeDirs": ["../include"]
       },
       "test": {
         "labels": ["flowie", "flowie/control-plane", "security-contract"]
       }
     },
     "test_flowie_control_repository": {
+      "when": {"os": ["windows", "linux", "macos"]},
       "kind": "executable",
       "sources": {
         "files": ["test_flowie_control_repository.c"]
       },
       "private": {
-        "deps": ["flowie_control_core", "salts_tinytest"],
-        "includeDirs": ["../src"]
+        "deps": ["flowie_control_core", "tinytest"],
+        "includeDirs": ["../include"]
       },
       "test": {
         "labels": ["flowie", "flowie/control-plane", "security-contract", "storage-contract"]
       }
     },
     "test_flowie_control_auth_cache": {
+      "when": {"os": ["windows", "linux", "macos"]},
       "kind": "executable",
       "sources": {
         "files": ["test_flowie_control_auth_cache.c"]
       },
       "private": {
-        "deps": ["flowie_control_core", "salts_tinytest"],
-        "includeDirs": ["../src"]
+        "deps": ["flowie_control_core", "tinytest"],
+        "includeDirs": ["../include"]
       },
       "test": {
         "labels": ["flowie", "flowie/control-plane", "security-contract", "mqtt-security"]
       }
     },
     "test_flowie_control_external_authenticator": {
+      "when": {"os": ["windows", "linux", "macos"]},
       "kind": "executable",
       "sources": {
         "files": ["test_flowie_control_external_authenticator.c"]
       },
       "private": {
-        "deps": ["flowie_control_core", "salts_tinytest"],
-        "includeDirs": ["../src"]
+        "deps": ["flowie_control_core", "tinytest"],
+        "includeDirs": ["../include"]
       },
       "test": {
         "labels": ["flowie", "flowie/control-plane", "security-contract", "external-auth"]
       }
     },
     "test_flowie_control_external_https_authenticator": {
+      "when": {"os": ["windows", "linux", "macos"]},
       "kind": "executable",
       "sources": {
         "files": ["test_flowie_control_external_https_authenticator.c"]
       },
       "private": {
-        "deps": ["flowie_control_external_https_authenticator", "salts_core", "salts_json_parser", "salts_tinytest", "gmssl"],
-        "includeDirs": ["../src", "$root/tests/support"],
-        "libs": ["ws2_32"]
+        "deps": ["flowie_control_external_https_authenticator", "salts", "json_parser", "tinytest", "gmssl"],
+        "includeDirs": ["../include", "$root/tests/support"]
       },
+      "variants": [
+        {
+          "when": {
+            "os": "windows"
+          },
+          "private": {
+            "libs": ["ws2_32"]
+          }
+        }
+      ],
       "test": {
         "labels": ["flowie", "flowie/control-plane", "security-contract", "external-auth", "https"]
       }
     },
     "test_flowie_control_jwt_jwks_authenticator": {
+      "when": {"os": ["windows", "linux", "macos"]},
       "kind": "executable",
       "sources": {
         "files": ["test_flowie_control_jwt_jwks_authenticator.c", "test_flowie_control_jws_backend.c"]
       },
       "private": {
-        "deps": ["flowie_control_jwt_jwks_authenticator", "chttp_jwt", "chttp_client", "salts_json_parser", "salts_tinytest", "gmssl"],
-        "includeDirs": ["../src", "$root/tests/support"],
-        "libs": ["ws2_32"]
+        "deps": [
+          "flowie_control_jwt_jwks_authenticator",
+          "chttp_cjwt",
+          "chttp_client",
+          "json_parser",
+          "tinytest",
+          "gmssl"
+        ],
+        "includeDirs": ["../include", "$root/tests/support"]
       },
+      "variants": [
+        {
+          "when": {
+            "os": "windows"
+          },
+          "private": {
+            "libs": ["ws2_32"]
+          }
+        }
+      ],
       "test": {
         "labels": ["flowie", "flowie/control-plane", "security-contract", "external-auth", "jwt", "jwks"]
       }
     },
     "test_flowie_control_principal_cache": {
+      "when": {"os": ["windows", "linux", "macos"]},
       "kind": "executable",
       "sources": {
         "files": ["test_flowie_control_principal_cache.c"]
       },
       "private": {
-        "deps": ["flowie_control_core", "salts_tinytest"],
-        "includeDirs": ["../src"]
+        "deps": ["flowie_control_core", "tinytest"],
+        "includeDirs": ["../include"]
       },
       "test": {
         "labels": ["flowie", "flowie/control-plane", "security-contract"]
       }
     },
     "test_flowie_control_auth_rate_limiter": {
+      "when": {"os": ["windows", "linux", "macos"]},
       "kind": "executable",
       "sources": {
         "files": ["test_flowie_control_auth_rate_limiter.c"]
       },
       "private": {
-        "deps": ["flowie_control_core", "salts_tinytest"],
-        "includeDirs": ["../src"]
+        "deps": ["flowie_control_core", "tinytest"],
+        "includeDirs": ["../include"]
       },
       "test": {
         "labels": ["flowie", "flowie/control-plane", "security-contract"]
       }
     },
     "test_flowie_control_auth_service": {
+      "when": {"os": ["windows", "linux", "macos"]},
       "kind": "executable",
       "sources": {
         "files": ["test_flowie_control_auth_service.c"]
       },
       "private": {
-        "deps": ["flowie_control_core", "salts_tinytest"],
-        "includeDirs": ["../src"]
+        "deps": ["flowie_control_core", "tinytest"],
+        "includeDirs": ["../include"]
       },
       "test": {
         "labels": ["flowie", "flowie/control-plane", "security-contract", "mqtt-security"]
       }
     },
     "test_flowie_control_management_session": {
+      "when": {"os": ["windows", "linux", "macos"]},
       "kind": "executable",
       "sources": {
         "files": ["test_flowie_control_management_session.c"]
       },
       "private": {
-        "deps": ["flowie_control_core", "salts_tinytest"],
-        "includeDirs": ["../src"]
+        "deps": ["flowie_control_core", "tinytest"],
+        "includeDirs": ["../include"]
       },
       "test": {
         "labels": ["flowie", "flowie/control-plane", "security-contract"]
       }
     },
     "test_flowie_control_service_credential": {
+      "when": {"os": ["windows", "linux", "macos"]},
       "kind": "executable",
       "sources": {
         "files": ["test_flowie_control_service_credential.c"]
       },
       "private": {
-        "deps": ["flowie_control_core", "salts_tinytest"],
-        "includeDirs": ["../src"]
+        "deps": ["flowie_control_core", "tinytest"],
+        "includeDirs": ["../include"]
       },
       "test": {
         "labels": ["flowie", "flowie/control-plane", "security-contract", "mqtt-security"]
       }
     },
     "test_flowie_control_management_service": {
+      "when": {"os": ["windows", "linux", "macos"]},
       "kind": "executable",
       "sources": {
         "files": ["test_flowie_control_management_service.c"]
       },
       "private": {
-        "deps": ["flowie_control_core", "salts_tinytest"],
-        "includeDirs": ["../src"]
+        "deps": ["flowie_control_core", "tinytest"],
+        "includeDirs": ["../include"]
       },
       "test": {
         "labels": ["flowie", "flowie/control-plane", "security-contract"]
       }
     },
     "test_flowie_control_auth_iris_adapter": {
+      "when": {"os": ["windows", "linux", "macos"]},
       "kind": "executable",
       "sources": {
         "files": ["test_flowie_control_auth_iris_adapter.c"]
       },
       "private": {
-        "deps": ["flowie_control_iris_adapter", "salts_coroutine", "salts_json_parser", "salts_tinytest"],
-        "includeDirs": ["../src"]
+        "deps": ["flowie_control_iris_adapter", "salts", "json_parser", "tinytest"],
+        "includeDirs": ["../include"]
       },
       "test": {
         "labels": ["flowie", "flowie/control-plane", "security-contract"]
       }
     },
     "test_flowie_control_management_rpc": {
+      "when": {"os": ["windows", "linux", "macos"]},
       "kind": "executable",
       "sources": {
         "files": ["test_flowie_control_management_rpc.c"]
       },
       "private": {
-        "deps": ["flowie_control_iris_adapter", "salts_coroutine", "salts_json_parser", "salts_tinytest"],
-        "includeDirs": ["../src"]
+        "deps": ["flowie_control_iris_adapter", "salts", "json_parser", "tinytest"],
+        "includeDirs": ["../include"]
       },
       "test": {
         "labels": ["flowie", "flowie/control-plane", "security-contract"]
       }
     },
     "test_flowie_control_dashboard": {
+      "when": {"os": ["windows", "linux", "macos"]},
       "kind": "executable",
       "sources": {
         "files": ["test_flowie_control_dashboard.c"]
       },
       "private": {
-        "deps": ["flowie_control_iris_adapter", "salts_coroutine", "salts_tinytest"],
-        "includeDirs": ["../src"]
+        "deps": ["flowie_control_iris_adapter", "salts", "tinytest"],
+        "includeDirs": ["../include"]
       },
       "test": {
         "labels": ["flowie", "flowie/control-plane", "security-contract"]
+      }
+    },
+    "test_flowie_control_turbodb_live": {
+      "kind": "executable",
+      "when": {
+        "config": "postgres-live"
+      },
+      "sources": {
+        "files": ["test_flowie_control_turbodb_live.c"]
+      },
+      "private": {
+        "deps": ["flowie_control_core", "tinytest"],
+        "includeDirs": ["../include"]
+      },
+      "test": {
+        "labels": ["flowie", "live", "turbodb", "postgresql", "storage-contract"],
+        "timeout": 120
       }
     }
   }

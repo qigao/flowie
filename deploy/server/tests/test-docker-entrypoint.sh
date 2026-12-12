@@ -28,7 +28,6 @@ PATH="$TEST_ROOT:$PATH" \
   sh "$ENTRYPOINT"
 
 cat >"$TEST_ROOT/expected.txt" <<EOF
---require-security
 --config
 $TEST_ROOT/flowie.yml
 --profile

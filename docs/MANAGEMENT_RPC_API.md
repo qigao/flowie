@@ -113,11 +113,11 @@ the session after expiry and after a Flowie restart. Disabling the principal or 
 effective management roles invalidates subsequent requests without waiting for session expiry.
 
 For example, a Domain-scoped read-only integration normally receives `viewer`; Group maintenance
-receives `viewer` plus `user_admin`; policy maintenance receives `viewer` plus `policy_admin`.
+receives `viewer` plus `user_admin`. Publish a signed Domain release to change the gateway ACL.
 Grant `security_admin` only when the platform owns all administration inside that Domain.
 
-Database-backed service principals with `flowie_auth_client` or `flowie_acl_client` protect Broker
-calls to `/v4/authenticate` and `/v4/acl/check`. Their generated credentials are not Management RPC
+Database-backed service principals with `flowie_auth_client` protect Broker
+calls to `/identity/authenticate`. Their generated credentials are not Management RPC
 bearer tokens. The current Management RPC has no durable client-credentials grant; an integration
 that requires one must not emulate it by reusing a service or MQTT credential. See
 [THIRD_PARTY_INTEGRATION.md](THIRD_PARTY_INTEGRATION.md) for the complete credential boundaries and
@@ -158,10 +158,7 @@ Success response:
 {
   "jsonrpc": "2.0",
   "result": {
-    "domain": "root-a",
-    "policy_version": 3,
-    "draft_rules": 5,
-    "published_rules": 5
+    "domain": "root-a"
   },
   "id": "status-1"
 }
@@ -189,7 +186,7 @@ Error response:
 | `new_password` | `16..4096` bytes after JSON string decoding. |
 | `limit` | Integer `1..100`; omitted value defaults to `25`. |
 | Cursors, ordinals, versions, and times | Unsigned JSON integers. Fractions and signed values are rejected. |
-| Time fields | Unix epoch seconds. `expires_at: 0` means no policy expiry. |
+| Time fields | Unix epoch seconds. |
 
 `principal_type` is an application-defined bounded label; existing deployments commonly use
 `human`, `device`, or `service`. The RPC layer does not restrict it to that set.
@@ -238,7 +235,6 @@ item in the current page:
 | --- | --- | --- |
 | Domain list | `after` | `domain_id` |
 | User, Group, Role lists | `after` | `id` |
-| Policy rule list | `after_ordinal` | `ordinal` |
 | Audit list | `after` | `cursor` |
 
 Do not use page numbers or reuse a cursor across Domains.
@@ -249,10 +245,9 @@ Reserved roles are exact, case-sensitive strings:
 
 | Role | Permission |
 | --- | --- |
-| `viewer` | Status and read/list/effective/validation methods. |
+| `viewer` | Status and read/list/effective methods. |
 | `user_admin` | User, Group, and Group membership writes. It does not imply `viewer`. |
-| `policy_admin` | Policy candidate dry-run, draft writes, and publish. It does not imply `viewer`. |
-| `security_admin` | All Domain-scoped management operations, including credential, password, role, audit, user, Group, and policy operations. |
+| `security_admin` | All Domain-scoped management operations, including credential, password, role, audit, user, and Group operations. |
 | `system_admin` | All operations when effective in the `system` Domain, plus Domain creation/listing and explicit cross-Domain administration. It is ignored outside `system`. |
 | `domain_admin` | Domain Packages read, upload, validation, and activation in the authenticated Domain. Grants a personal password change. |
 | `password_change_required` | Masks all other permissions until the caller changes its own password. |
@@ -318,7 +313,7 @@ In parameter signatures, `?` means optional. `domain_id?` follows the scope rule
 
 | Method | Permission | Params | Result / behavior |
 | --- | --- | --- | --- |
-| `control.system.status` | `viewer` | `domain_id?` | `{domain, policy_version, draft_rules, published_rules}`. |
+| `control.system.status` | `viewer` | `domain_id?` | `{domain}`. |
 | `control.auth.external_https.stats` | `security_admin` | none or `{}` | `{enabled:false}` when external HTTPS Auth is disabled; otherwise returns the counter object below. |
 | `control.domain.create` | `system_admin` in `system` | `domain_id`, `write` | Command result. `system` is reserved and cannot be created. |
 | `control.domain.list` | `system_admin` in `system` | `after?`, `limit?` | Page of `{domain_id}` items. Does not accept a target Domain. |
@@ -365,7 +360,7 @@ remote assertion request counters.
 | `control.user.get` | `viewer` | `domain_id?`, `principal_id` | User object; missing user returns `-32004`. |
 | `control.user.list` | `viewer` | `domain_id?`, `after?`, `limit?` | Page of User objects ordered by `id`. |
 | `control.user.create` | `user_admin` | `domain_id?`, `principal_id`, `principal_type`, `write` | Command result. It does not create a password or machine credential. |
-| `control.user.disable` | `user_admin` | `domain_id?`, `principal_id`, `write` | Command result. The row and audit history remain; current draft or published policy references block disabling. |
+| `control.user.disable` | `user_admin` | `domain_id?`, `principal_id`, `write` | Command result. Disables the identity and records the change in the audit log. |
 | `control.password.set` | `security_admin` | `domain_id?`, `principal_id`, `new_password`, `mode`, `write` | Command result. `mode` is exactly `create` or `replace`. |
 | `control.password.change` | `password_change_required`, `domain_admin`, `security_admin`, or `system_admin` | `new_password`, `request_id` | Changes the authenticated caller's own password and returns a command result. No target or Domain can be supplied. |
 | `control.credential.generate` | `security_admin` | `domain_id?`, `principal_id`, `write` | `{token}`; creates the first random machine credential. |
@@ -384,8 +379,7 @@ globally unique names.
 
 For a service principal, store the token in the secret provider and send it with
 `X-Flowie-Service-Domain` and `X-Flowie-Service-Id`. Exact Role `flowie_auth_client` permits
-`POST /v4/authenticate`; exact Role `flowie_acl_client` permits `POST /v4/acl/check`. These are
-Broker-facing endpoint Roles and grant no Management RPC permission. `service_domain` locates the
+`POST /identity/authenticate`. This role grants the Broker identity authentication permission. `service_domain` locates the
 service credential only; it does not constrain the business Domain returned for an MQTT principal.
 Provisioning examples are in [THIRD_PARTY_INTEGRATION.md](THIRD_PARTY_INTEGRATION.md).
 
@@ -398,7 +392,7 @@ replace modes.
 | --- | --- | --- | --- |
 | `control.group.list` | `viewer` | `domain_id?`, `after?`, `limit?` | Page of Group objects ordered by `id`. |
 | `control.group.create` | `user_admin` | `domain_id?`, `group_id`, `parent_group_id?`, `write` | Command result. Omit the parent for a top-level Group; otherwise the parent must exist, be enabled, and remain within maximum depth 15. |
-| `control.group.delete` | `user_admin` | `domain_id?`, `group_id`, `write` | Permanently deletes an enabled or disabled Group. Any child, direct membership, or policy reference blocks deletion. |
+| `control.group.delete` | `user_admin` | `domain_id?`, `group_id`, `write` | Permanently deletes a Group with no children or direct memberships. |
 | `control.group.member.add` | `user_admin` | `domain_id?`, `principal_id`, `group_id`, `write` | Command result. Adds direct membership; effective ancestors are derived. |
 | `control.group.member.remove` | `user_admin` | `domain_id?`, `principal_id`, `group_id`, `write` | Command result. Removes one direct assignment. |
 | `control.group.effective` | `viewer` | `domain_id?`, `principal_id` | Array of direct and inherited Group ID strings. The Domain is not a Group and is not included. |
@@ -411,125 +405,13 @@ The effective Group array is bounded to 16 entries.
 | --- | --- | --- | --- |
 | `control.role.list` | `viewer` | `domain_id?`, `after?`, `limit?` | Page of Role objects ordered by `id`. |
 | `control.role.create` | `security_admin` | `domain_id?`, `role_id`, `write` | Command result. |
-| `control.role.disable` | `security_admin` | `domain_id?`, `role_id`, `write` | Command result. Existing assignments remain but become ineffective; policy references block disabling. |
+| `control.role.disable` | `security_admin` | `domain_id?`, `role_id`, `write` | Command result. Existing assignments become ineffective. |
 | `control.role.assign` | `security_admin` | `domain_id?`, `principal_id`, `role_id`, `write` | Command result. Adds a direct role assignment. |
 | `control.role.remove` | `security_admin` | `domain_id?`, `principal_id`, `role_id`, `write` | Command result. Removes a direct assignment. |
 | `control.role.effective` | `viewer` | `domain_id?`, `principal_id` | Array of enabled direct Role ID strings. |
 
 The effective Role array is bounded to 8 entries. Only the reserved role names listed under
 Authorization Roles grant Management RPC permissions; other roles remain application roles.
-
-### Policy draft and publishing
-
-| Method | Permission | Params | Result / behavior |
-| --- | --- | --- | --- |
-| `control.policy.status` | `viewer` | `domain_id?` | `{policy_version, expires_at, draft_rules, published_rules}`. |
-| `control.policy.subject_rule.get` | `viewer` | `domain_id?`, `subject_kind`, `subject_id` | One structured subject rule. |
-| `control.policy.subject_rule.list` | `viewer` | `domain_id?`, `subject_kind?`, `after_ordinal?`, `limit?` | Page of structured subject rules ordered by ordinal. |
-| `control.policy.subject_rule.put` | `policy_admin` | `domain_id?`, `subject_kind`, `subject_id`, `ordinal`, `connection`, `entries`, `request_id` | Inserts or replaces the rule selected by its typed subject key. |
-| `control.policy.subject_rule.delete` | `policy_admin` | `domain_id?`, `subject_kind`, `subject_id`, `request_id` | Deletes exactly one typed subject rule. |
-| `control.policy.validate` | `viewer` | `domain_id?` | `{rule_count, deny_rule_count}` without modifying state. |
-| `control.policy.dry_run` | `policy_admin` | `domain_id?`, `changes` | Validates an in-memory candidate overlay and returns structured diagnostics without modifying state. |
-| `control.policy.publish` | `policy_admin` | `domain_id?`, `request_id`, `expires_at?` | `{policy_version, replayed}`. Publishes an immutable generation atomically. |
-
-`ordinal` is `0..4095` and is unique within the Domain, but lookup/replacement/deletion use
-`(domain_id, subject_kind, subject_id)`. `subject_kind` is `role`, `group`, or `user`.
-`connection` and each entry `effect` are `allow` or `deny`; entry `access` is `read`, `write`, or
-`readwrite`. A top-level `deny` rule must have an empty `entries` array. Example:
-
-```json
-{
-  "jsonrpc": "2.0",
-  "method": "control.policy.subject_rule.put",
-  "params": {
-    "subject_kind": "role",
-    "subject_id": "publisher",
-    "ordinal": 10,
-    "connection": "allow",
-    "entries": [
-      {"effect": "allow", "access": "write", "topic": "root-a/telemetry/%u/{event,heartbeat}"},
-      {"effect": "allow", "access": "read", "topic": "root-a/commands/%c/+"},
-      {"effect": "deny", "access": "readwrite", "topic": "root-a/telemetry/%u/private"}
-    ],
-    "request_id": "publisher-acl-v1"
-  },
-  "id": 1
-}
-```
-
-The referenced enabled subject must exist in the selected Domain. Each `(subject kind, subject ID)`
-has one draft rule, while the same ID may be reused by different kinds. Topic paths are bounded MQTT
-filters rather than Control Group references. `read` authorizes SUBSCRIBE, `write` authorizes
-PUBLISH, `%u` matches the MQTT username, and `%c` matches the MQTT client ID. See
-[ACL_GRAMMAR.md](ACL_GRAMMAR.md) for the complete grammar, inheritance/evaluation semantics, limits,
-deny precedence, and UI/RPC publishing workflow.
-
-`control.policy.dry_run` accepts between 1 and 256 ordered changes. A `put` change uses the same
-structured fields as `control.policy.subject_rule.put`, except that it has no `request_id`; a
-`delete` change contains only `operation`, `subject_kind`, and `subject_id`. Unknown fields are
-rejected with `-32602`.
-
-```json
-{
-  "jsonrpc": "2.0",
-  "method": "control.policy.dry_run",
-  "params": {
-    "changes": [
-      {
-        "operation": "put",
-        "subject_kind": "role",
-        "subject_id": "publisher",
-        "ordinal": 10,
-        "connection": "allow",
-        "entries": [
-          {"effect": "allow", "access": "write", "topic": "root-a/telemetry/%u/event"}
-        ]
-      },
-      {"operation": "delete", "subject_kind": "user", "subject_id": "retired-device"}
-    ]
-  },
-  "id": 2
-}
-```
-
-A syntactically valid request always returns a normal result for candidate-policy errors:
-
-```json
-{
-  "valid": false,
-  "store_revision": 42,
-  "rule_count": 0,
-  "deny_rule_count": 0,
-  "diagnostics": [
-    {
-      "code": "subject_not_found",
-      "message": "Policy subject does not exist",
-      "change_index": 0,
-      "subject_kind": "role",
-      "subject_id": "publisher",
-      "field": "subject_id"
-    }
-  ]
-}
-```
-
-Diagnostic codes are `invalid_document`, `subject_not_found`, `subject_disabled`,
-`ordinal_conflict`, `duplicate_change`, `delete_target_not_found`, `rule_limit`, and
-`empty_policy`. Optional `field` values are `changes`, `subject_id`, `ordinal`, and `entries`.
-`change_index` is zero-based and is omitted for a whole-policy diagnostic. When `valid` is false,
-the rule counts are zero.
-
-Dry-run reads one consistent draft snapshot, overlays the supplied typed-subject changes in memory,
-and applies the same parser, subject-state, ordinal, Domain-topic, expansion-limit, and empty-policy
-checks used by the authoritative store. It never writes the draft, advances the store revision,
-adds an audit record, or publishes a policy generation. Therefore it has no `request_id` and is safe
-to repeat. A later write can still race with the dry-run; clients that need to detect that race may
-compare the returned `store_revision` with a subsequent dry-run result before applying writes.
-
-Schema v6 is deliberately incompatible. Flowie does not migrate or read an older flowie/control store,
-including v5; schema validation fails at startup. The old `control.policy.rule.*` methods are not
-registered and return JSON-RPC method-not-found. Create a fresh v6 store, then submit and publish
-structured rules; until then authorization remains fail closed.
 
 ### Audit
 

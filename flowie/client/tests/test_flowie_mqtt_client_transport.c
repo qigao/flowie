@@ -1,9 +1,9 @@
-#include "flowie_mqtt_client.h"
-#include "flowie_mqtt_protocol.h"
+#include "mqtt_client.h"
+#include "mqtt_protocol.h"
 #if defined(FLOWIE_CLIENT_FAULT_TEST)
-#include "flowie_mqtt_client_fault_test.h"
+#include "mqtt_client_fault_test.h"
 #endif
-#include "flowie_connection.h"
+#include "connection.h"
 #include "tls_test_support.h"
 #include "mtls_test_server.h"
 #include "tinytest.h"
@@ -269,7 +269,7 @@ static void flowie_client_transport_case_ex(flowie_mqtt_client_transport_t clien
   flowie_client_transport_broker broker = {0};
   flowie_client_transport_probe probe = {0};
   flowie_server server = {0};
-  flowie_server_config server_config = TF_NET_SERVER_CONFIG_INIT;
+  flowie_server_config server_config = FLOWIE_NET_SERVER_CONFIG_INIT;
   flowie_mqtt_client_config_t client_config = FLOWIE_MQTT_CLIENT_CONFIG_INIT;
   flowie_mqtt_connect_packet_t connect = FLOWIE_MQTT_CONNECT_PACKET_INIT;
   cnet_tls_server_config tls_config = {0};
@@ -306,8 +306,8 @@ static void flowie_client_transport_case_ex(flowie_mqtt_client_transport_t clien
   server_config.host = "127.0.0.1";
   server_config.port = 0u;
   server_config.stream = flowie_client_transport_network();
-  if (server_transport == TF_NET_TRANSPORT_TLS ||
-      server_transport == TF_NET_TRANSPORT_WSS) {
+  if (server_transport == FLOWIE_NET_TRANSPORT_TLS ||
+      server_transport == FLOWIE_NET_TRANSPORT_WSS) {
     check_equal(tls_test_write_server_files(cert_path, sizeof(cert_path),
                                             key_path, sizeof(key_path)), 0);
     check_equal(tls_test_write_ca_file(ca_path, sizeof(ca_path)), 0);
@@ -327,7 +327,7 @@ static void flowie_client_transport_case_ex(flowie_mqtt_client_transport_t clien
   server_config.backlog = 4u;
   server_config.path = "/mqtt";
   server_config.websocket_subprotocol =
-      server_transport == TF_NET_TRANSPORT_WS ? "mqtt" : NULL;
+      server_transport == FLOWIE_NET_TRANSPORT_WS ? "mqtt" : NULL;
   server_config.command_capacity = 8u;
   server_config.command_bytes_capacity = 8192u;
   server_config.max_message_bytes = FLOWIE_CLIENT_TRANSPORT_TEST_BUFFER_BYTES;
@@ -576,7 +576,7 @@ static void flowie_client_transport_destroy_pending_connack(void) {
   flowie_client_transport_broker broker = {0};
   flowie_client_transport_probe probe = {0};
   flowie_server server = {0};
-  flowie_server_config server_config = TF_NET_SERVER_CONFIG_INIT;
+  flowie_server_config server_config = FLOWIE_NET_SERVER_CONFIG_INIT;
   flowie_mqtt_client_config_t client_config = FLOWIE_MQTT_CLIENT_CONFIG_INIT;
   flowie_mqtt_connect_packet_t connect = FLOWIE_MQTT_CONNECT_PACKET_INIT;
   flowie_mqtt_client_t *client = NULL;
@@ -599,7 +599,7 @@ static void flowie_client_transport_destroy_pending_connack(void) {
   atomic_init(&probe.reconnect_attempts, 0);
   broker.server = &server;
   broker.connack_mode = FLOWIE_CLIENT_TRANSPORT_CONNACK_SILENT;
-  server_config.transport = TF_NET_TRANSPORT_TCP;
+  server_config.transport = FLOWIE_NET_TRANSPORT_TCP;
   server_config.host = "127.0.0.1";
   server_config.port = 0u;
   server_config.backlog = 4u;
@@ -653,7 +653,7 @@ static void flowie_client_transport_self_stop_case(
   flowie_client_transport_broker broker = {0};
   flowie_client_transport_probe probe = {0};
   flowie_server server = {0};
-  flowie_server_config server_config = TF_NET_SERVER_CONFIG_INIT;
+  flowie_server_config server_config = FLOWIE_NET_SERVER_CONFIG_INIT;
   flowie_mqtt_client_config_t client_config = FLOWIE_MQTT_CLIENT_CONFIG_INIT;
   flowie_mqtt_connect_packet_t connect = FLOWIE_MQTT_CONNECT_PACKET_INIT;
   flowie_mqtt_client_t *client = NULL;
@@ -684,7 +684,7 @@ static void flowie_client_transport_self_stop_case(
   server_config.backlog = 4u;
   server_config.path = "/mqtt";
   server_config.websocket_subprotocol =
-      server_transport == TF_NET_TRANSPORT_WS ? "mqtt" : NULL;
+      server_transport == FLOWIE_NET_TRANSPORT_WS ? "mqtt" : NULL;
   server_config.stream = flowie_client_transport_network();
   server_config.command_capacity = 8u;
   server_config.command_bytes_capacity = 8192u;
@@ -784,7 +784,7 @@ static void flowie_client_transport_qos_shutdown_case(uint8_t qos) {
   flowie_client_transport_broker broker = {0};
   flowie_client_transport_qos_probe probe = {0};
   flowie_server server = {0};
-  flowie_server_config server_config = TF_NET_SERVER_CONFIG_INIT;
+  flowie_server_config server_config = FLOWIE_NET_SERVER_CONFIG_INIT;
   flowie_mqtt_client_config_t client_config = FLOWIE_MQTT_CLIENT_CONFIG_INIT;
   flowie_mqtt_connect_packet_t connect = FLOWIE_MQTT_CONNECT_PACKET_INIT;
   flowie_mqtt_client_publish_topic_t topic = {0};
@@ -807,7 +807,7 @@ static void flowie_client_transport_qos_shutdown_case(uint8_t qos) {
   broker.server = &server;
   broker.connack_mode = FLOWIE_CLIENT_TRANSPORT_CONNACK_VALID;
 
-  server_config.transport = TF_NET_TRANSPORT_TCP;
+  server_config.transport = FLOWIE_NET_TRANSPORT_TCP;
   server_config.host = "127.0.0.1";
   server_config.port = 0u;
   server_config.backlog = 4u;
@@ -881,7 +881,7 @@ static void flowie_client_transport_injected_full_close(void) {
   static const unsigned char id[] = "dial-seal-full-lifetime";
   flowie_client_transport_broker broker = {0};
   flowie_server server = {0};
-  flowie_server_config server_config = TF_NET_SERVER_CONFIG_INIT;
+  flowie_server_config server_config = FLOWIE_NET_SERVER_CONFIG_INIT;
   flowie_mqtt_client_config_t config = FLOWIE_MQTT_CLIENT_CONFIG_INIT;
   flowie_mqtt_connect_packet_t connect = FLOWIE_MQTT_CONNECT_PACKET_INIT;
   flowie_mqtt_client_t *client = NULL;
@@ -902,7 +902,7 @@ static void flowie_client_transport_injected_full_close(void) {
   broker.server = &server;
   broker.connack_mode = FLOWIE_CLIENT_TRANSPORT_CONNACK_SILENT;
 
-  server_config.transport = TF_NET_TRANSPORT_TCP;
+  server_config.transport = FLOWIE_NET_TRANSPORT_TCP;
   server_config.host = "127.0.0.1";
   server_config.port = 0u;
   server_config.backlog = 4u;
@@ -961,7 +961,7 @@ static void flowie_client_transport_ws_destroy_timeout_case(int use_tls) {
   flowie_client_transport_broker broker = {0};
   atomic_int connect_callbacks;
   flowie_server server = {0};
-  flowie_server_config server_config = TF_NET_SERVER_CONFIG_INIT;
+  flowie_server_config server_config = FLOWIE_NET_SERVER_CONFIG_INIT;
   flowie_mqtt_client_config_t config = FLOWIE_MQTT_CLIENT_CONFIG_INIT;
   flowie_mqtt_connect_packet_t connect = FLOWIE_MQTT_CONNECT_PACKET_INIT;
   flowie_mqtt_client_t *client = NULL;
@@ -994,7 +994,7 @@ static void flowie_client_transport_ws_destroy_timeout_case(int use_tls) {
     tls.key_file = key_file;
     tls.client_auth = CNET_TLS_CLIENT_AUTH_NONE;
   }
-  server_config.transport = use_tls ? TF_NET_TRANSPORT_WSS : TF_NET_TRANSPORT_WS;
+  server_config.transport = use_tls ? FLOWIE_NET_TRANSPORT_WSS : FLOWIE_NET_TRANSPORT_WS;
   server_config.host = "127.0.0.1";
   server_config.port = 0u;
   server_config.backlog = 4u;
@@ -1352,13 +1352,13 @@ static flowie_mqtt_connect_packet_t flowie_client_contract_connect_packet(void) 
 
 static void flowie_client_contract_start(flowie_client_contract_fixture *f,
     flowie_mqtt_client_transport_t transport, uint64_t timeout_ms) {
-  flowie_server_config server = TF_NET_SERVER_CONFIG_INIT;
+  flowie_server_config server = FLOWIE_NET_SERVER_CONFIG_INIT;
   flowie_mqtt_client_config_t config = FLOWIE_MQTT_CLIENT_CONFIG_INIT;
   flowie_mqtt_client_resilience_config_t resilience = FLOWIE_MQTT_CLIENT_RESILIENCE_CONFIG_INIT;
   flowie_mqtt_connect_packet_t connect = flowie_client_contract_connect_packet();
   uint16_t port = 0u;
   server.transport = transport == FLOWIE_MQTT_CLIENT_TRANSPORT_WS
-                         ? TF_NET_TRANSPORT_WS : TF_NET_TRANSPORT_TCP;
+                         ? FLOWIE_NET_TRANSPORT_WS : FLOWIE_NET_TRANSPORT_TCP;
   server.host = "127.0.0.1";
   server.port = 0u;
   server.backlog = 4u;
@@ -1597,7 +1597,7 @@ spec("Flowie MQTT client CNet and CHTTP transports") {
   }
 #endif
   it("selects an authorized physical MQTT broker through CNet Destination Policy") {
-    flowie_client_transport_case_ex(FLOWIE_MQTT_CLIENT_TRANSPORT_TCP, TF_NET_TRANSPORT_TCP,
+    flowie_client_transport_case_ex(FLOWIE_MQTT_CLIENT_TRANSPORT_TCP, FLOWIE_NET_TRANSPORT_TCP,
                                     FLOWIE_CLIENT_TRANSPORT_CONNACK_VALID,
                                     FLOWIE_CLIENT_TRANSPORT_TEST_TIMEOUT_MS, SALTS_OK, 1, 1);
   }
@@ -1634,25 +1634,25 @@ spec("Flowie MQTT client CNet and CHTTP transports") {
 
 
   it("pins the CNet Managed Dial destination across three MQTT session episodes") {
-    flowie_client_transport_case_ex(FLOWIE_MQTT_CLIENT_TRANSPORT_TCP, TF_NET_TRANSPORT_TCP,
+    flowie_client_transport_case_ex(FLOWIE_MQTT_CLIENT_TRANSPORT_TCP, FLOWIE_NET_TRANSPORT_TCP,
                                     FLOWIE_CLIENT_TRANSPORT_CONNACK_VALID,
                                     FLOWIE_CLIENT_TRANSPORT_TEST_TIMEOUT_MS, SALTS_OK, 1, 3);
   }
 
   it("recycles one bounded Owner-local CNet Manager record across three MQTT sessions") {
-    flowie_client_transport_case_ex(FLOWIE_MQTT_CLIENT_TRANSPORT_TCP, TF_NET_TRANSPORT_TCP,
+    flowie_client_transport_case_ex(FLOWIE_MQTT_CLIENT_TRANSPORT_TCP, FLOWIE_NET_TRANSPORT_TCP,
                                     FLOWIE_CLIENT_TRANSPORT_CONNACK_VALID,
                                     FLOWIE_CLIENT_TRANSPORT_TEST_TIMEOUT_MS, SALTS_OK, 0, 3);
   }
 
   it("fences MQTT TCP commands after callback-originated stop and drains externally") {
     flowie_client_transport_self_stop_case(FLOWIE_MQTT_CLIENT_TRANSPORT_TCP,
-                                           TF_NET_TRANSPORT_TCP);
+                                           FLOWIE_NET_TRANSPORT_TCP);
   }
 
   it("fences MQTT WebSocket commands after callback-originated stop and drains externally") {
     flowie_client_transport_self_stop_case(FLOWIE_MQTT_CLIENT_TRANSPORT_WS,
-                                           TF_NET_TRANSPORT_WS);
+                                           FLOWIE_NET_TRANSPORT_WS);
   }
 
   it("safely drains a pending MQTT CONNECT/CONNACK before releasing Client") {
@@ -1672,45 +1672,45 @@ spec("Flowie MQTT client CNet and CHTTP transports") {
   }
 
   it("runs CONNECT, PING, and DISCONNECT over CNet TCP") {
-    flowie_client_transport_case(FLOWIE_MQTT_CLIENT_TRANSPORT_TCP, TF_NET_TRANSPORT_TCP,
+    flowie_client_transport_case(FLOWIE_MQTT_CLIENT_TRANSPORT_TCP, FLOWIE_NET_TRANSPORT_TCP,
                                  FLOWIE_CLIENT_TRANSPORT_CONNACK_VALID,
                                  FLOWIE_CLIENT_TRANSPORT_TEST_TIMEOUT_MS, SALTS_OK);
   }
 
   it("recycles the same CHttp Owner over three sequential MQTT WS sessions") {
-    flowie_client_transport_case_ex(FLOWIE_MQTT_CLIENT_TRANSPORT_WS, TF_NET_TRANSPORT_WS,
+    flowie_client_transport_case_ex(FLOWIE_MQTT_CLIENT_TRANSPORT_WS, FLOWIE_NET_TRANSPORT_WS,
                                     FLOWIE_CLIENT_TRANSPORT_CONNACK_VALID,
                                     FLOWIE_CLIENT_TRANSPORT_TEST_TIMEOUT_MS, SALTS_OK, 0, 3);
   }
 
   it("runs MQTT over a CHTTP WebSocket with the mqtt subprotocol") {
-    flowie_client_transport_case(FLOWIE_MQTT_CLIENT_TRANSPORT_WS, TF_NET_TRANSPORT_WS,
+    flowie_client_transport_case(FLOWIE_MQTT_CLIENT_TRANSPORT_WS, FLOWIE_NET_TRANSPORT_WS,
                                  FLOWIE_CLIENT_TRANSPORT_CONNACK_VALID,
                                  FLOWIE_CLIENT_TRANSPORT_TEST_TIMEOUT_MS, SALTS_OK);
   }
 
   it("recovers Manager and Dial after three unsuccessful MQTT CONNACK deadlines") {
-    flowie_client_transport_case_ex(FLOWIE_MQTT_CLIENT_TRANSPORT_TCP, TF_NET_TRANSPORT_TCP,
+    flowie_client_transport_case_ex(FLOWIE_MQTT_CLIENT_TRANSPORT_TCP, FLOWIE_NET_TRANSPORT_TCP,
                                     FLOWIE_CLIENT_TRANSPORT_CONNACK_SILENT,
                                     FLOWIE_CLIENT_TRANSPORT_SHORT_TIMEOUT_MS,
                                     SALTS_ETIMEDOUT, 0, 3);
   }
 
   it("recovers Manager and Dial after three invalid pre-CONNACK responses") {
-    flowie_client_transport_case_ex(FLOWIE_MQTT_CLIENT_TRANSPORT_TCP, TF_NET_TRANSPORT_TCP,
+    flowie_client_transport_case_ex(FLOWIE_MQTT_CLIENT_TRANSPORT_TCP, FLOWIE_NET_TRANSPORT_TCP,
                                     FLOWIE_CLIENT_TRANSPORT_CONNACK_UNEXPECTED_PACKET,
                                     FLOWIE_CLIENT_TRANSPORT_SHORT_TIMEOUT_MS,
                                     SALTS_EPROTO, 0, 3);
   }
 
   it("reports a missing CONNACK as a timeout rather than a protocol error") {
-    flowie_client_transport_case(FLOWIE_MQTT_CLIENT_TRANSPORT_TCP, TF_NET_TRANSPORT_TCP,
+    flowie_client_transport_case(FLOWIE_MQTT_CLIENT_TRANSPORT_TCP, FLOWIE_NET_TRANSPORT_TCP,
                                  FLOWIE_CLIENT_TRANSPORT_CONNACK_SILENT,
                                  FLOWIE_CLIENT_TRANSPORT_SHORT_TIMEOUT_MS, SALTS_ETIMEDOUT);
   }
 
   it("reports an unexpected packet before CONNACK as a protocol error") {
-    flowie_client_transport_case(FLOWIE_MQTT_CLIENT_TRANSPORT_TCP, TF_NET_TRANSPORT_TCP,
+    flowie_client_transport_case(FLOWIE_MQTT_CLIENT_TRANSPORT_TCP, FLOWIE_NET_TRANSPORT_TCP,
                                  FLOWIE_CLIENT_TRANSPORT_CONNACK_UNEXPECTED_PACKET,
                                  FLOWIE_CLIENT_TRANSPORT_SHORT_TIMEOUT_MS, SALTS_EPROTO);
   }

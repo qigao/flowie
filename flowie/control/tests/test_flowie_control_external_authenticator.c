@@ -1,4 +1,4 @@
-#include "flowie_control_external_authenticator_internal.h"
+#include "control_external_authenticator.h"
 
 #include "tinytest.h"
 #include <core/error.h>

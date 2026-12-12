@@ -1,4 +1,4 @@
-#include "flowie_control_principal_cache_internal.h"
+#include "control_principal_cache.h"
 
 #include "tinytest.h"
 #include <core/error.h>
@@ -34,8 +34,7 @@ static void principal_cache_reader(void *arg) {
   for (size_t index = 0u; index < 100u; ++index) {
     flowie_control_principal_snapshot_t snapshot = FLOWIE_CONTROL_PRINCIPAL_SNAPSHOT_INIT;
     int hit = 0;
-    if (flowie_control_principal_cache_get(reader->cache, "root-a", "device-a", 1u, 2u, 3u,
-                                           7u, &snapshot, &hit) != SALTS_OK || !hit ||
+    if (flowie_control_principal_cache_get(reader->cache, "root-a", "device-a", 1u, 2u, 3u, &snapshot, &hit) != SALTS_OK || !hit ||
         strcmp(snapshot.principal_id, "device-a") != 0)
       atomic_fetch_add_explicit(&reader->failures, 1, memory_order_relaxed);
   }
@@ -62,38 +61,27 @@ spec("Flowie control principal snapshot cache") {
     config.clock_ms = principal_cache_test_clock;
     config.clock_ctx = &now_ms;
     check_equal(flowie_control_principal_cache_create(&config, &cache), SALTS_OK);
-    check_equal(flowie_control_principal_cache_put(cache, &first, 3u, 7u), SALTS_OK);
-    check_equal(flowie_control_principal_cache_get(cache, "root-a", "device-a", 1u, 2u, 3u,
-                                                     7u, &out, &hit), SALTS_OK);
+    check_equal(flowie_control_principal_cache_put(cache, &first, 3u), SALTS_OK);
+    check_equal(flowie_control_principal_cache_get(cache, "root-a", "device-a", 1u, 2u, 3u, &out, &hit), SALTS_OK);
     check_true(hit);
-    check_equal(flowie_control_principal_cache_get(cache, "root-a", "device-a", 2u, 2u, 3u,
-                                                     7u, &out, &hit), SALTS_ENOENT);
+    check_equal(flowie_control_principal_cache_get(cache, "root-a", "device-a", 2u, 2u, 3u, &out, &hit), SALTS_ENOENT);
     check_false(hit);
-    check_equal(flowie_control_principal_cache_put(cache, &first, 3u, 7u), SALTS_OK);
-    check_equal(flowie_control_principal_cache_get(cache, "root-a", "device-a", 1u, 2u, 3u,
-                                                     8u, &out, &hit), SALTS_ENOENT);
+    check_equal(flowie_control_principal_cache_put(cache, &first, 3u), SALTS_OK);
+    check_equal(flowie_control_principal_cache_get(cache, "root-a", "device-a", 1u, 2u, 4u, &out, &hit), SALTS_ENOENT);
     check_false(hit);
-    check_equal(flowie_control_principal_cache_put(cache, &first, 3u, 7u), SALTS_OK);
-    check_equal(flowie_control_principal_cache_get(cache, "root-a", "device-a", 1u, 2u, 4u,
-                                                     7u, &out, &hit), SALTS_ENOENT);
-    check_false(hit);
-    check_equal(flowie_control_principal_cache_put(cache, &first, 3u, 7u), SALTS_OK);
-    check_equal(flowie_control_principal_cache_put(cache, &second, 3u, 7u), SALTS_OK);
-    check_equal(flowie_control_principal_cache_get(cache, "root-a", "device-a", 1u, 2u, 3u,
-                                                     7u, &out, &hit), SALTS_OK);
+    check_equal(flowie_control_principal_cache_put(cache, &first, 3u), SALTS_OK);
+    check_equal(flowie_control_principal_cache_put(cache, &second, 3u), SALTS_OK);
+    check_equal(flowie_control_principal_cache_get(cache, "root-a", "device-a", 1u, 2u, 3u, &out, &hit), SALTS_OK);
     check_true(hit);
-    check_equal(flowie_control_principal_cache_put(cache, &third, 3u, 7u), SALTS_OK);
-    check_equal(flowie_control_principal_cache_get(cache, "root-a", "device-b", 3u, 4u, 3u,
-                                                     7u, &out, &hit), SALTS_ENOENT);
-    check_equal(flowie_control_principal_cache_get(cache, "root-a", "device-a", 1u, 2u, 3u,
-                                                     7u, &out, &hit), SALTS_OK);
+    check_equal(flowie_control_principal_cache_put(cache, &third, 3u), SALTS_OK);
+    check_equal(flowie_control_principal_cache_get(cache, "root-a", "device-b", 3u, 4u, 3u, &out, &hit), SALTS_ENOENT);
+    check_equal(flowie_control_principal_cache_get(cache, "root-a", "device-a", 1u, 2u, 3u, &out, &hit), SALTS_OK);
     check_true(hit);
     now_ms = 110u;
-    check_equal(flowie_control_principal_cache_get(cache, "root-a", "device-a", 1u, 2u, 3u,
-                                                     7u, &out, &hit), SALTS_ENOENT);
+    check_equal(flowie_control_principal_cache_get(cache, "root-a", "device-a", 1u, 2u, 3u, &out, &hit), SALTS_ENOENT);
     check_false(hit);
     now_ms = 100u;
-    check_equal(flowie_control_principal_cache_put(cache, &first, 3u, 7u), SALTS_OK);
+    check_equal(flowie_control_principal_cache_put(cache, &first, 3u), SALTS_OK);
     reader.cache = cache;
     atomic_init(&reader.failures, 0);
     for (size_t index = 0u; index < 4u; ++index)

@@ -14,8 +14,8 @@ Control UI 或 Management JSON-RPC 发布规则的方法。
 
 - lexer：[flowie/control/parser/acl_lexer.re](../flowie/control/parser/acl_lexer.re)
 - Lemon grammar：[flowie/control/parser/acl_grammar.y](../flowie/control/parser/acl_grammar.y)
-- parser、canonical formatter 和 compiler：[flowie/control/src/flowie_control_acl.c](../flowie/control/src/flowie_control_acl.c)
-- Repository 主体与 Domain 校验：[flowie/control/src/flowie_control_store.c](../flowie/control/src/flowie_control_store.c)
+- parser、canonical formatter 和 compiler：[flowie/control/src/control_acl.c](../flowie/control/src/control_acl.c)
+- Repository 主体与 Domain 校验：[flowie/control/src/control_store.c](../flowie/control/src/control_store.c)
 
 ## 完整示例
 
@@ -53,7 +53,7 @@ user <principal-id> allow|deny
 
 - `role` 主体匹配用户的有效 Role；`group` 主体匹配用户的有效 Group；`user` 主体精确匹配用户。
 - 保存和发布时，所引用的主体必须存在于当前 Domain 且 enabled。
-- 同一 Domain 内，`(主体类型, 主体 ID)` 最多有一份 draft ACL；相同 ID 可分别用于 Role、Group、User。
+- 同一 Domain 内，`(主体类型, 主体 ID)` 最多有一份 ACL 文档；相同 ID 可分别用于 Role、Group、User。
 - 一个用户先继承适用的 Role/Group 规则，再叠加自身 User 规则。所有适用规则共同求值，不按层级短路。
 - 任一适用规则显式 deny 即拒绝；否则任一适用规则 allow 即允许；均未匹配则默认拒绝。
 - `ordinal` 只提供稳定存储和输出顺序，不改变 deny 优先语义。
@@ -130,7 +130,6 @@ Control UI 会从类型化主体表单生成 canonical 文档，并在提交前�
 
 | 项目 | 限制 |
 | --- | ---: |
-| 一个 Domain 中的 draft ordinal | `0..4095` |
 | 同一 `(主体类型, 主体 ID)` 的 ACL 文档 | 1 |
 | 一个 ACL 文档的 topic 语句 | 64 |
 | 终端 alternatives | 16 |
@@ -145,59 +144,17 @@ Control UI 会从类型化主体表单生成 canonical 文档，并在提交前�
 每份文档固定产生 1 条 CONNECT 规则；普通 topic 语句产生 1 条规则，alternatives 产生候选值数量的
 规则。`control.policy.validate` 返回展开后的 `rule_count` 与 `deny_rule_count`。
 
-## 通过 Control UI 使用
+## 发布签名 ACL
 
-1. 使用具有 `policy_admin` 权限的 Domain 账号登录 Flowie Control。
-2. 打开 `ACLs` 并选择 `Add`。
-3. 选择 Subject type，再选择该类型下的 enabled User、Role 或 Group。
-4. 选择 Connection 行为和稳定的 Evaluation order。
-5. 在 Topic permissions 中每行输入一条 topic 语句，不输入外层主体与 `{}`。
-6. 添加到 draft；完整检查后选择 `Publish`。
-
-修改或删除 draft 不会立即改变 active policy。只有成功 Publish 后 Broker 才取得新版本；发布失败时旧
-版本继续有效。不要直接修改 PostgreSQL 或 SQLite 中的 ACL 表。
-
-## 通过 Management JSON-RPC 使用
-
-Management RPC 的 endpoint、登录与 bearer session 见
-[MANAGEMENT_RPC_API.md](MANAGEMENT_RPC_API.md)。RPC 接受结构化 subject 与 entry，不接受 ACL 文本。
-
-```json
-{
-  "jsonrpc": "2.0",
-  "id": "acl-put-1",
-  "method": "control.policy.subject_rule.put",
-  "params": {
-    "domain_id": "root-a",
-    "subject_kind": "role",
-    "subject_id": "publisher",
-    "ordinal": 10,
-    "connection": "allow",
-    "entries": [
-      {"effect": "allow", "access": "write", "topic": "root-a/telemetry/%u/{event,heartbeat}"},
-      {"effect": "allow", "access": "read", "topic": "root-a/commands/%c/+"}
-    ],
-    "request_id": "acl-publisher-v1"
-  }
-}
-```
-
-在写入前，可把一个或多个结构化 `put`/`delete` 候选放进 `control.policy.dry_run` 的 `changes`
-数组。它在当前 draft 的一致快照上应用内存 overlay，并复用 Control 的权威 ACL parser、主体状态、
-ordinal、Domain topic、展开数量与空策略检查；不会写 draft、revision、audit，也不会 publish。
-候选语义无效时返回 `valid: false` 与结构化 `diagnostics`，而不是 JSON-RPC error。
-
-dry-run 通过后，仍需调用 `control.policy.subject_rule.put/delete` 保存同一候选；随后调用
-`control.policy.validate` 校验整个 draft，再调用 `control.policy.publish` 原子发布新版本。同一次业务
-写入在传输结果不确定时必须复用原 `request_id`；不同写入不能复用。dry-run 不是写入锁，校验后其他
-管理方仍可能修改 draft。
+将一个或多个主体文档写入签名包的 ACL 入口。用 Domain Packages 上传、校验并激活；
+网关以激活代次应用 ACL。发布步骤见 [Control 指南](CONTROL_GUIDE.md#使用签名发布包管理独立-broker)。
 
 ## 常见拒绝原因
 
 - 主体类型不是 `user`、`role` 或 `group`。
-- 主体不存在、已 disabled，或同一 Domain 的其他 subject 已使用相同 ordinal。
+- 同一签名 ACL 按相同主体类型和 ID 声明了重复规则文档。
 - 提交了旧 `rule_line`、pipe 格式或 Mosquitto ACL 行。
-- topic 的 Domain 与请求 Domain 不一致。
+- topic 的 Domain 与签名包 Domain 不一致。
 - topic 包含空 segment、partial wildcard/placeholder，或非末尾 `#`/alternatives。
 - `deny` 顶层文档仍包含 topic block。
 - alternatives 重复、少于 2 个、超过 16 个或不在末尾。

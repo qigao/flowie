@@ -1,4 +1,4 @@
-#include "flowie_workflow_host_internal.h"
+#include "workflow_host.h"
 #include "tinytest.h"
 
 #include <core/error.h>

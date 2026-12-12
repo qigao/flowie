@@ -1,5 +1,5 @@
 #include "flowie.h"
-#include "flowie_endpoint_owner_lane_internal.h"
+#include "endpoint_owner_lane.h"
 
 #include "tinytest.h"
 #include <core/error.h>

@@ -1,6 +1,6 @@
-#include "flowie_control_repository_contract.h"
-#include "flowie_control_repository_internal.h"
-#include "flowie_control_test_turbodb.h"
+#include "control_repository_contract.h"
+#include "control_repository.h"
+#include "control_test_turbodb.h"
 
 #include "tinytest.h"
 #include <core/error.h>

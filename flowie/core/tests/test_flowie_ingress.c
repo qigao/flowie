@@ -1,4 +1,4 @@
-#include "flowie_ingress_internal.h"
+#include "ingress.h"
 
 #include "tinytest.h"
 #include <core/error.h>

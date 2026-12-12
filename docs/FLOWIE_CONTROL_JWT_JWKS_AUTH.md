@@ -8,7 +8,7 @@ Flowie 的 MQTT 数据面只负责协议收发，认证与 ACL 事实源归 Flow
 Domain，形成跨租户主体混淆。
 
 本设计先将 Domain 绑定纳入可信 assertion，再增加 JWT/JWKS provider。Flowie 仍通过现有
-`/v4/authenticate` 调用 Flowie-Control，成功认证后再独立调用 ACL；JWT 声明不能直接授予本地
+`/identity/authenticate` 调用 Flowie-Control，认证后在本地应用签名 ACL；JWT 声明不能直接授予本地
 角色或 ACL。
 
 ## 候选方案

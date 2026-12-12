@@ -1,4 +1,4 @@
-#include "flowie_supervisor_runtime_internal.h"
+#include "supervisor_runtime.h"
 
 #include "tinytest.h"
 #include <core/error.h>

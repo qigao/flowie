@@ -4,7 +4,6 @@ FROM debian:bookworm
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-ARG CMAKE_VERSION=3.31.0
 ARG VCPKG_REF=master
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -15,6 +14,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     flex \
     git \
+    clang \
+    llvm \
     libtool \
     liburing-dev \
     linux-libc-dev \
@@ -28,11 +29,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     zip \
     && rm -rf /var/lib/apt/lists/*
 
-RUN curl -fsSL "https://github.com/Kitware/CMake/releases/download/v${CMAKE_VERSION}/cmake-${CMAKE_VERSION}-linux-x86_64.sh" \
-    -o /tmp/cmake-install.sh \
-    && chmod +x /tmp/cmake-install.sh \
-    && /tmp/cmake-install.sh --skip-license --prefix=/usr/local \
-    && rm -f /tmp/cmake-install.sh
+COPY slates/ci/install_slate.py slates/ci/slate.sha256 /tmp/slate-bootstrap/
+RUN python3 /tmp/slate-bootstrap/install_slate.py /opt/tools > /tmp/slate-bin \
+    && ln -s "$(cat /tmp/slate-bin)/slate" /usr/local/bin/slate
 
 RUN git clone https://github.com/microsoft/vcpkg /opt/vcpkg \
     && cd /opt/vcpkg \

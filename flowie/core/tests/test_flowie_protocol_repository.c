@@ -1,6 +1,6 @@
 #include "flowie.h"
-#include "flowie_orm_flow_internal.h"
-#include "flowie_test_cnet.h"
+#include "orm_flow.h"
+#include "test_cnet.h"
 
 #include <shared/orm/orm.h>
 #include "tinytest.h"
@@ -299,7 +299,7 @@ spec("flowie typed protocol repository") {
   }
 
   it("keeps storage on one owner across caller threads and rejects callback reentry") {
-    const threadpool_config_t worker = {1, 1u};
+    const threadpool_lf_config_t worker = {sizeof(worker), SALTS_THREADPOOL_LF_VERSION, 1, 1u, 1u};
     flowie_protocol_repository_config_t config = repository_config(1);
     flowie_protocol_retained_row_t row = FLOWIE_PROTOCOL_RETAINED_ROW_INIT;
     repository_owner_visit_t visit = {0};
@@ -318,9 +318,9 @@ spec("flowie typed protocol repository") {
     check_equal(flowie_protocol_repository_retained_visit(
         repository, visit_on_storage_owner, &visit), SALTS_OK);
     check_equal(visit.reentry_status, SALTS_EBUSY);
-    caller = threadpool_create_with_config(&worker);
-    check_not_null(caller);
-    check_equal(threadpool_submit(caller, visit_from_another_caller, &visit), SALTS_OK);
+    check_equal(threadpool_create_leader_followers(&worker, &caller), SALTS_OK);
+    const threadpool_task_t task = {.run = visit_from_another_caller, .arg = &visit};
+    check_equal(threadpool_submit_task(caller, &task), SALTS_OK);
     check_equal(threadpool_wait_status(caller), SALTS_OK);
     check_equal(visit.status, SALTS_OK);
     check_equal(visit.visits, 2u);

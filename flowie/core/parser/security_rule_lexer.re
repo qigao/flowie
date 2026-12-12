@@ -1,5 +1,5 @@
 // re2c $INPUT -o $OUTPUT
-#include "flowie_security.h"
+#include "flowie/security.h"
 
 #include <core/error.h>
 

@@ -2,7 +2,7 @@
 
 ## 状态
 
-已实施。
+本 ADR 记录早期 Control ACL 存储和发布契约。当前网关加载 [签名 Domain 发布](ADR_DOMAIN_RELEASE.md)。
 
 本文记录 Flowie Control ACL 当前的控制面语义；用户可见语法以
 [ACL_GRAMMAR.md](ACL_GRAMMAR.md) 为准。实现复用了既有 typed runtime rule 和 draft/publish 流程，

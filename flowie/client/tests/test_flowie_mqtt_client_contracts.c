@@ -1,6 +1,6 @@
-#include "flowie_mqtt_client.h"
-#include "flowie_mqtt_protocol.h"
-#include "flowie_connection.h"
+#include "mqtt_client.h"
+#include "mqtt_protocol.h"
+#include "connection.h"
 #include "mtls_test_server.h"
 #include "tls_test_support.h"
 #include "tinytest.h"
@@ -185,7 +185,7 @@ static void flowie_client_queue_error(flowie_mqtt_client_t *client, int status, 
 static int flowie_client_queue_start(flowie_client_queue_fixture *fixture,
                                      size_t queue_capacity, size_t queue_bytes) {
   static const unsigned char client_id[] = "queue-contract";
-  flowie_server_config server_config = TF_NET_SERVER_CONFIG_INIT;
+  flowie_server_config server_config = FLOWIE_NET_SERVER_CONFIG_INIT;
   flowie_mqtt_client_config_t client_config = FLOWIE_MQTT_CLIENT_CONFIG_INIT;
   flowie_mqtt_connect_packet_t connect = FLOWIE_MQTT_CONNECT_PACKET_INIT;
   uint16_t port = 0u;
@@ -203,7 +203,7 @@ static int flowie_client_queue_start(flowie_client_queue_fixture *fixture,
   atomic_init(&fixture->publish_status, SALTS_EBUSY);
   atomic_init(&fixture->errors, 0);
   fixture->broker.server = &fixture->server;
-  server_config.transport = TF_NET_TRANSPORT_TCP;
+  server_config.transport = FLOWIE_NET_TRANSPORT_TCP;
   server_config.host = "127.0.0.1";
   server_config.port = 0u;
   server_config.stream = flowie_client_contract_network();
@@ -525,7 +525,7 @@ static int flowie_client_auth_start(flowie_client_auth_fixture *fixture,
                                     int wrong_method, int install_callback,
                                     int fail_challenge_index) {
   static const unsigned char client_id[] = "auth-contract";
-  flowie_server_config server_config = TF_NET_SERVER_CONFIG_INIT;
+  flowie_server_config server_config = FLOWIE_NET_SERVER_CONFIG_INIT;
   flowie_mqtt_client_config_t client_config = FLOWIE_MQTT_CLIENT_CONFIG_INIT;
   flowie_mqtt_connect_packet_t connect = FLOWIE_MQTT_CONNECT_PACKET_INIT;
   uint16_t port = 0u;
@@ -551,7 +551,7 @@ static int flowie_client_auth_start(flowie_client_auth_fixture *fixture,
   atomic_init(&fixture->auth_response_reason, -1);
   atomic_init(&fixture->errors, 0);
 
-  server_config.transport = TF_NET_TRANSPORT_TCP;
+  server_config.transport = FLOWIE_NET_TRANSPORT_TCP;
   server_config.host = "127.0.0.1";
   server_config.port = 0u;
   server_config.stream = flowie_client_contract_network();
@@ -995,7 +995,7 @@ static int flowie_client_command_start(
   static const unsigned char client_id[] = "command-contract";
   static const unsigned char exact_filter[] = "sensor/room/temp";
   static const unsigned char wildcard_filter[] = "sensor/+/temp";
-  flowie_server_config server_config = TF_NET_SERVER_CONFIG_INIT;
+  flowie_server_config server_config = FLOWIE_NET_SERVER_CONFIG_INIT;
   flowie_mqtt_client_config_t client_config = FLOWIE_MQTT_CLIENT_CONFIG_INIT;
   flowie_mqtt_connect_packet_t connect = FLOWIE_MQTT_CONNECT_PACKET_INIT;
   uint16_t port = 0u;
@@ -1031,7 +1031,7 @@ static int flowie_client_command_start(
                                                      sizeof(wildcard_filter) - 1u};
   fixture->handlers[1].on_message = flowie_client_command_second_handler;
 
-  server_config.transport = TF_NET_TRANSPORT_TCP;
+  server_config.transport = FLOWIE_NET_TRANSPORT_TCP;
   server_config.host = "127.0.0.1";
   server_config.port = 0u;
   server_config.stream = flowie_client_contract_network();

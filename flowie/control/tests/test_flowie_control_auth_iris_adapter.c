@@ -1,10 +1,10 @@
-#include "flowie_control_auth_iris_adapter_internal.h"
-#include "flowie_control_auth_iris_endpoint_internal.h"
-#include "flowie_control_credential_internal.h"
-#include "flowie_control_store_internal.h"
-#include "flowie_control_test_turbodb.h"
+#include "control_auth_iris_adapter.h"
+#include "control_auth_iris_endpoint.h"
+#include "control_credential.h"
+#include "control_store.h"
+#include "control_test_turbodb.h"
 
-#include <salts/coro.h>
+#include <coro/coro.h>
 #include "tinytest.h"
 #include <core/error.h>
 #include <json_parser.h>
@@ -161,14 +161,6 @@ static uint64_t auth_executor_clock(void *ctx) {
   return 10000u;
 }
 
-static int auth_executor_policy_version(void *ctx, const char *domain_id,
-                                        uint64_t *policy_version_out) {
-  (void)ctx;
-  if (policy_version_out) *policy_version_out = 0u;
-  if (!domain_id || strcmp(domain_id, "root-a") != 0 || !policy_version_out) return SALTS_EINVAL;
-  *policy_version_out = 1u;
-  return SALTS_OK;
-}
 
 static void auth_executor_fixture_open(auth_executor_fixture_t *fixture, uint32_t workers,
                                        size_t queue_capacity, uint32_t deadline_ms) {
@@ -226,7 +218,6 @@ static void auth_executor_fixture_open(auth_executor_fixture_t *fixture, uint32_
                                      &fixture->service_credential);
 
   service_config.repository = flowie_control_store_repository(fixture->store);
-  service_config.policy_version.current = auth_executor_policy_version;
   service_config.clock_seconds = auth_executor_clock;
   check_equal(flowie_control_auth_service_create(&service_config, &fixture->service), SALTS_OK);
   check_not_null(fixture->service);
@@ -402,8 +393,7 @@ spec("flowie control auth iris adapter") {
     principal_json = json_object_get(document, "principal");
     check_not_null(principal_json);
     check_equal(json_get_string(principal_json, "domain"), "root-a");
-    check_within(json_number(json_object_get(principal_json, "policy_version")), 7.0,
-                 0.001);
+    check_null(json_object_get(principal_json, "policy_version"));
     json_free(document);
     json_serialize_free(body);
   }

@@ -8,7 +8,6 @@ ARG SALTS_UTILS_VERSION
 ARG SALTS_CORE_VERSION
 ARG CHTTP_VERSION
 ARG TURBODB_VERSION
-ARG BUILD_PARALLEL=3
 ENV DEBIAN_FRONTEND=noninteractive \
     VCPKG_CACHE_VERSION=${VCPKG_CACHE_VERSION} \
     SALTS_BASE_VERSION=${SALTS_BASE_VERSION} \
@@ -17,22 +16,14 @@ ENV DEBIAN_FRONTEND=noninteractive \
     SALTS_CORE_VERSION=${SALTS_CORE_VERSION} \
     CHTTP_VERSION=${CHTTP_VERSION} \
     TURBODB_VERSION=${TURBODB_VERSION} \
-    VCPKG_CACHE_REPOSITORY_ROOT=/opt/vcpkg-cache \
-    CMAKE_BUILD_PARALLEL_LEVEL=${BUILD_PARALLEL}
+    VCPKG_CACHE_REPOSITORY_ROOT=/opt/vcpkg-cache
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates clang cmake curl g++ gh git ninja-build pkg-config python3 \
+      ca-certificates clang llvm curl g++ gh git ninja-build pkg-config python3 \
     && rm -rf /var/lib/apt/lists/*
-ARG CMAKE_VERSION=3.31.0
-ARG CMAKE_SHA256=7cfdf4a411c71d13c027199952fd25e8245d85c932ff452e2b9a9e0f6dfe368a
-# The published package configs rely on prefix preservation across dependencies.
-RUN curl --fail --location --silent --show-error --proto '=https' \
-      "https://github.com/Kitware/CMake/releases/download/v${CMAKE_VERSION}/cmake-${CMAKE_VERSION}-linux-x86_64.sh" \
-      -o /tmp/cmake-install.sh \
-    && echo "${CMAKE_SHA256}  /tmp/cmake-install.sh" | sha256sum -c - \
-    && sh /tmp/cmake-install.sh --skip-license --prefix=/usr/local \
-    && rm /tmp/cmake-install.sh \
-    && cmake --version
+COPY slates/ci/install_slate.py slates/ci/slate.sha256 /tmp/slate-bootstrap/
+RUN python3 /tmp/slate-bootstrap/install_slate.py /opt/tools > /tmp/slate-bin \
+    && ln -s "$(cat /tmp/slate-bin)/slate" /usr/local/bin/slate
 RUN git clone --depth 1 --branch "v${VCPKG_CACHE_VERSION}" \
       https://github.com/qigao/vcpkg-cache.git "$VCPKG_CACHE_REPOSITORY_ROOT"
 
@@ -53,13 +44,12 @@ fields = ('VCPKG_CACHE_VERSION', 'SALTS_BASE_VERSION', 'CMETA_VERSION',
 values = {name: os.environ[name] for name in fields}
 values.update(VCPKG_TARGET_TRIPLET='x64-linux',
               SHARED_DEPENDENCY_ROOT='/opt/shared-native',
-              VCPKG_BINARY_SOURCES='clear;files,/var/cache/vcpkg,readwrite',
-              CMAKE_BUILD_PARALLEL_LEVEL=os.environ['CMAKE_BUILD_PARALLEL_LEVEL'])
+              VCPKG_BINARY_SOURCES='clear;files,/var/cache/vcpkg,readwrite')
 Path('.env').write_text(''.join(name + '=' + value + '\n' for name, value in values.items()),
                        encoding='utf-8')
 PY
-python3 -B cmake/ci/setup_native_ci.py
-python3 -B cmake/ci/restore-native-sdks.py --rid linux-x64 --profile linux-clang-x64 \
+slate exec prepare-shared
+slate exec restore-sdks -- --rid linux-x64 --profile linux-clang-x64 \
   > build-restored-environment.json
 python3 -B - <<'PY'
 import json
@@ -72,14 +62,8 @@ Path('build/docker-sdk-environment.sh').write_text(''.join(
     for key, value in environment.items()), encoding='utf-8')
 PY
 source build/docker-sdk-environment.sh
-cmake --fresh --preset llvm-native-release-user \
-  -DCMAKE_INSTALL_PREFIX=/opt/flowie/release \
-  -DBUILD_TESTS=OFF -DBUILD_TESTING=OFF -DBUILD_BENCHMARKS=OFF \
-  -DFLOWIE_BUILD_CLUSTER=OFF -DFLOWIE_BUILD_SERVER=ON -DFLOWIE_BUILD_CONTROL=ON \
-  -DFLOWIE_RELEASE_REVISION="$SOURCE_REVISION" \
-  -DFLOWIE_CONTROL_DASHBOARD_RESOURCE_DIR=/opt/flowie/share/control/dashboard-resources
-cmake --build --preset llvm-native-release-user
-cmake --build --preset install-llvm-native-release-user
+slate build --preset container
+slate install --preset container --prefix /opt/flowie/release --components runtime,dev
 
 install -d /runtime/usr/local/bin /runtime/usr/local/lib /runtime/opt/flowie \
   /runtime/usr/share/doc/flowie
@@ -87,7 +71,7 @@ for executable in flowie_server flowie-control flowie-control-data; do
   install -m 0755 "/opt/flowie/release/bin/$executable" /runtime/usr/local/bin/
 done
 install -d /runtime/opt/flowie/share /runtime/opt/flowie/release/share
-cp -a /opt/flowie/share/. /runtime/opt/flowie/share/
+cp -a /opt/flowie/release/share/. /runtime/opt/flowie/share/
 cp -a /opt/flowie/release/share/. /runtime/opt/flowie/release/share/
 install -m 0644 LICENSE NOTICE THIRD_PARTY_NOTICES.md /runtime/usr/share/doc/flowie/
 for sdk in "$SALTS_BASE_ROOT" "$CMETA_ROOT" "$SALTS_UTILS_ROOT" "$SALTS_CORE_ROOT" \
@@ -133,7 +117,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && groupadd --gid 10001 flowie \
     && useradd --uid 10001 --gid flowie --no-create-home --home-dir /var/lib/flowie \
          --shell /usr/sbin/nologin flowie \
-    && install -d -o flowie -g flowie /var/lib/flowie/control /etc/flowie/certs /opt/flowie/plugins
+    && install -d -o flowie -g flowie /var/lib/flowie/control /etc/flowie/certs /opt/flowie/plugins \
+    && install -d -m 0700 -o flowie -g flowie /var/lib/flowie/rules
 COPY --from=builder /runtime/ /
 COPY --chmod=0755 deploy/server/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 COPY --chmod=0755 deploy/server/flowie-control-entrypoint.sh /usr/local/bin/flowie-control-entrypoint

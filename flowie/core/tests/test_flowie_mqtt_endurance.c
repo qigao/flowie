@@ -1,6 +1,6 @@
 #include "flowie.h"
-#include "flowie_endpoint_internal.h"
-#include "flowie_test_cnet.h"
+#include "endpoint.h"
+#include "test_cnet.h"
 
 #include "tinytest.h"
 #include <core/error.h>

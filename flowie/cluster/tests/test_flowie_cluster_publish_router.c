@@ -1,4 +1,4 @@
-#include "flowie_cluster_publish_router_internal.h"
+#include "cluster_publish_router.h"
 
 #include "tinytest.h"
 #include <core/error.h>

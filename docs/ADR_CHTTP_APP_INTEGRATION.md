@@ -66,16 +66,15 @@ TurboDB SDK 也必须与所选编译器匹配。
 最小验证覆盖控制面 TLS 实际响应和响应头、复制/分配失败后的服务复用、
 MQTT WS/WSS 消息与关闭、JWT/JWKS 认证。Chttp 增加 H1/H2 子协议协商、
 未提供协议、保留头限制、非法 token 和 sealed draft 测试。
-迁移时的本地回归使用 Windows LLVM-MinGW。当前验证使用各模块正式 CTest
+迁移时的本地回归使用 Windows LLVM-MinGW。当前验证使用各模块正式 Slate 测试
 与正常安装入口，平台范围见 [SDK 资格与产品发布要求](RELEASE_GATE.md)。
 
 按根 README 恢复环境并选择兼容 SDK 后，可重复运行：
 
 ```powershell
-cmake --preset native-release-user -DBUILD_TESTS=ON -DFLOWIE_BUILD_TESTS=ON
-cmake --build --preset native-release-user
-ctest --preset native-release-user --no-tests=error --output-on-failure -j 1
-python -B -m unittest discover -s cmake/ci -p 'test_*.py'
+slate build --preset windows-llvm-mingw-x64
+slate test --preset windows-llvm-mingw-x64
+python -B -m unittest discover -s slates/ci -p 'test_*.py'
 ```
 
 ## 2026-11-16 迁移与部署记录

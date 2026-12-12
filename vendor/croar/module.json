@@ -1,5 +1,6 @@
 {
   "name": "roaring",
+  "when": {"os": ["windows", "linux", "macos"]},
   "kind": "static",
   "sources": {
     "files": [

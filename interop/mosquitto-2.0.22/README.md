@@ -20,17 +20,14 @@ $env:FLOWIE_MQTT_INTEROP_CERT_DIR = $certDir
 docker compose -f interop/mosquitto-2.0.22/compose.yml up -d --wait
 ```
 
-配置时必须把同一个 CA 传给固定 broker suite：
+在项目 `.env` 中填写 `.env.example` 的 `FLOWIE_MQTT_FIXED_*` 字段，
+将 `FLOWIE_MQTT_FIXED_CA_FILE` 指向同一个 CA，然后运行固定 broker 套件。
 
-```text
--DFLOWIE_MQTT_FIXED_INTEROP_TESTS=ON
--DFLOWIE_MQTT_FIXED_BROKER_NAME=Mosquitto-2.0.22
--DFLOWIE_MQTT_FIXED_CA_FILE=<cert-dir>/ca.pem
--DFLOWIE_MQTT_FIXED_SUPPORT_31=ON
--DFLOWIE_MQTT_FIXED_SUPPORT_31_WS=ON
+```sh
+slate test --preset fixed-interop --label mqtt-fixed-interop
 ```
 
-CTest 会分别验证 level 4/5 的 TCP/TLS/WS/WSS 核心 trace、显式声明支持的 level 3
+Slate 会分别验证 level 4/5 的 TCP/TLS/WS/WSS 核心 trace、显式声明支持的 level 3
 TCP/TLS/WS/WSS trace、MQTT 5 request/response
 properties、Topic Alias 与 Subscription Identifier，以及 Mosquitto CLI 到 Flowie 的 retained、
 persistent/offline、Will 和 Message Expiry trace。环境或可执行文件缺失会在 configure/gate 阶段

@@ -1,5 +1,5 @@
-#include "flowie_control_acl_internal.h"
-#include "flowie_control_validation_internal.h"
+#include "control_acl.h"
+#include "control_validation.h"
 
 #include <stdlib.h>
 #include "flowie.h"

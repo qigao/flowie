@@ -1,5 +1,5 @@
-#include "flowie_protocol_repository.h"
-#include "flowie_orm_flow_internal.h"
+#include "flowie/protocol_repository.h"
+#include "orm_flow.h"
 
 #include <shared/orm/orm.h>
 #include "tinytest.h"
@@ -98,8 +98,9 @@ spec("flowie TurboDB live protocol repository") {
     live_visit_t visit = {0};
     live_save_t save = {0};
     const void *main_thread = sync_thread_current_token();
-    const threadpool_config_t caller_config = {1, 1u};
-    threadpool_t *caller;
+    const threadpool_lf_config_t caller_config = {
+        sizeof(caller_config), SALTS_THREADPOOL_LF_VERSION, 1, 1u, 1u};
+    threadpool_t *caller = NULL;
     const char *transport = getenv("FLOWIE_TURBODB_TEST_TRANSPORT");
 
     if (!conninfo || !conninfo[0]) {
@@ -168,13 +169,13 @@ spec("flowie TurboDB live protocol repository") {
     session.inflight_count = 1u;
     session.deliveries = &delivery;
     session.delivery_count = 1u;
-    caller = threadpool_create_with_config(&caller_config);
-    check_not_null(caller);
+    check_equal(threadpool_create_leader_followers(&caller_config, &caller), SALTS_OK);
     save.repository = repository;
     save.session = &session;
     save.status = SALTS_EIO;
     if (caller) {
-      check_equal(threadpool_submit(caller, live_save_from_caller, &save), SALTS_OK);
+      const threadpool_task_t task = {.run = live_save_from_caller, .arg = &save};
+      check_equal(threadpool_submit_task(caller, &task), SALTS_OK);
       check_equal(threadpool_wait_status(caller), SALTS_OK);
     }
     check_equal(save.status, SALTS_OK);

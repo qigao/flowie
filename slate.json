@@ -1,7 +1,5 @@
 {
-  "include": [
-    "presets/SlateWindows.json"
-  ],
+  "include": ["slates/Platforms.json"],
   "modules": [
     "vendor/croar",
     "vendor/monocypher",
@@ -13,8 +11,29 @@
     "flowie/control",
     "flowie/cluster"
   ],
-  "moduleFiles": [
-    "presets/SlateDependencies.json"
+  "moduleFiles": ["slates/Dependencies.json"],
+  "libraries": [
+    "${envPath:SALTS_BASE_ROOT}/share/slate/asn1/pkg.json",
+    "${envPath:SALTS_BASE_ROOT}/share/slate/cserde/pkg.json",
+    "${envPath:SALTS_BASE_ROOT}/share/slate/csv_parser/pkg.json",
+    "${envPath:SALTS_BASE_ROOT}/share/slate/cyaml_json_adapter/pkg.json",
+    "${envPath:SALTS_BASE_ROOT}/share/slate/datetime_parser/pkg.json",
+    "${envPath:SALTS_BASE_ROOT}/share/slate/json_cserde_adapter/pkg.json",
+    "${envPath:SALTS_BASE_ROOT}/share/slate/json_parser/pkg.json",
+    "${envPath:SALTS_BASE_ROOT}/share/slate/native_io/pkg.json",
+    "${envPath:SALTS_BASE_ROOT}/share/slate/query_vm/pkg.json",
+    "${envPath:SALTS_BASE_ROOT}/share/slate/salts/pkg.json",
+    "${envPath:SALTS_BASE_ROOT}/share/slate/salts_parser_regex/pkg.json",
+    "${envPath:SALTS_BASE_ROOT}/share/slate/simd/pkg.json",
+    "${envPath:SALTS_BASE_ROOT}/share/slate/uri_parser/pkg.json",
+    "${envPath:SALTS_BASE_ROOT}/share/slate/xml_parser/pkg.json",
+    "${envPath:CMETA_ROOT}/share/slate/cmeta_cflow/pkg.json",
+    "${envPath:CMETA_ROOT}/share/slate/cmeta_cmeta/pkg.json",
+    "${envPath:CMETA_ROOT}/share/slate/cmeta_cstl/pkg.json",
+    "${envPath:SALTS_UTILS_ROOT}/share/slate/data_bind/pkg.json",
+    "${envPath:SALTS_CORE_ROOT}/share/slate/cnet/pkg.json",
+    "${envPath:SALTS_CORE_ROOT}/share/slate/salts_crypto/pkg.json",
+    "${envPath:CHTTP_ROOT}/share/slate/chttp_client/pkg.json"
   ],
   "defaultPreset": "release",
   "env": [
@@ -27,39 +46,100 @@
     "SALTS_CORE_ROOT",
     "CHTTP_ROOT",
     "TURBODB_ROOT",
-    "TURBORAFT_ROOT"
+    "TURBORAFT_ROOT",
+    "SALTS_IDLC_ROOT",
+    "SALTS_IDLC_BASE_ROOT",
+    "LLVM_MINGW_ROOT",
+    "VCPKG_INSTALLED_DIR",
+    "ANDROID_NDK_TOOLCHAIN_DIR",
+    "FLOWIE_MQTT_FIXED_BROKER_NAME",
+    "FLOWIE_MQTT_FIXED_HOST",
+    "FLOWIE_MQTT_FIXED_TCP_PORT",
+    "FLOWIE_MQTT_FIXED_TLS_PORT",
+    "FLOWIE_MQTT_FIXED_WS_PORT",
+    "FLOWIE_MQTT_FIXED_WSS_PORT",
+    "FLOWIE_MQTT_FIXED_WS_PATH",
+    "FLOWIE_MQTT_FIXED_SUPPORT_31",
+    "FLOWIE_MQTT_FIXED_SUPPORT_31_WS",
+    "FLOWIE_MQTT_FIXED_CA_FILE",
+    "TURBORAFT_VERSION"
   ],
   "tools": {
-    "cmake": {"program": "cmake"},
     "windres": {
-      "program": "${envPath:LLVM_MINGW_ROOT}/bin/x86_64-w64-mingw32-windres${host:exe}"
+      "program": "${envPath:LLVM_MINGW_ROOT}/bin/x86_64-w64-mingw32-windres${host:exe}",
+      "variants": [
+        {
+          "when": {
+            "arch": "arm64"
+          },
+          "program": "${envPath:LLVM_MINGW_ROOT}/bin/aarch64-w64-mingw32-windres${host:exe}"
+        }
+      ]
     },
     "re2c": {
-      "program": "${envPath:FLOWIE_RE2C_ROOT}/bin/re2c.exe"
+      "program": "${envPath:FLOWIE_RE2C_ROOT}/bin/re2c${host:exe}"
     },
     "lemon": {
-      "program": "${envPath:LEMON_ROOT}/bin/lemon.exe",
-      "args": [
-        "-T${envPath:LEMON_ROOT}/share/lemon/lempar.c"
-      ]
+      "program": "${envPath:LEMON_ROOT}/bin/lemon${host:exe}",
+      "args": ["-T${envPath:LEMON_ROOT}/share/lemon/lempar.c"]
     },
     "salts_idlc": {
-      "program": "cmake",
-      "args": [
-        "-E",
-        "env",
-        "--modify",
-        "PATH=path_list_prepend:${envPath:SALTS_BASE_ROOT}/bin",
-        "${envPath:SALTS_UTILS_ROOT}/bin/salts-idlc.exe"
+      "program": "${envPath:SALTS_IDLC_ROOT}/bin/salts-idlc${host:exe}",
+      "variants": [
+        {
+          "when": {
+            "os": "windows"
+          },
+          "envPrepend": {
+            "PATH": ["${envPath:SALTS_IDLC_BASE_ROOT}/bin"]
+          }
+        },
+        {
+          "when": {
+            "os": "linux"
+          },
+          "envPrepend": {
+            "LD_LIBRARY_PATH": ["${envPath:SALTS_IDLC_BASE_ROOT}/lib"]
+          }
+        },
+        {
+          "when": {
+            "os": "macos"
+          },
+          "envPrepend": {
+            "DYLD_LIBRARY_PATH": ["${envPath:SALTS_IDLC_BASE_ROOT}/lib"]
+          }
+        }
       ]
+    },
+    "python": {
+      "program": "python3",
+      "variants": [
+        {
+          "when": {
+            "os": "windows"
+          },
+          "program": "python"
+        }
+      ]
+    },
+    "embed-text": {
+      "tool": "python",
+      "args": ["$root/slates/embed_text.py"]
+    },
+    "prepare-shared": {
+      "tool": "python",
+      "args": ["-B", "$root/slates/ci/setup_native_ci.py"]
+    },
+    "restore-sdks": {
+      "tool": "python",
+      "args": ["-B", "$root/slates/ci/restore-native-sdks.py"]
     }
   },
   "presets": {
     "release": {
       "config": "release",
-      "toolchain": "llvm-mingw-x64",
-      "buildDir": "build/slate-release",
-      "cStd": "c11",
+      "cStd": "gnu11",
       "cxxStd": "c++17",
       "defines": {
         "NDEBUG": null
@@ -67,17 +147,158 @@
       "options": {
         "optimization": "speed"
       },
-      "tests": false
+      "tests": false,
+      "compilePoolDepth": 8,
+      "linkPoolDepth": 3,
+      "templateDir": "slates/templates"
     },
     "cluster": {
       "inherits": "release",
       "config": "cluster",
-      "buildDir": "build/slate-cluster"
+      "tests": true
     },
     "workbench": {
       "inherits": "release",
-      "config": "workbench",
-      "buildDir": "build/slate-workbench"
+      "config": "workbench"
+    },
+    "tests": {
+      "inherits": "release",
+      "tests": true
+    },
+    "debug": {
+      "config": "debug",
+      "tests": true,
+      "cStd": "gnu11",
+      "cxxStd": "c++17",
+      "options": {
+        "optimization": "none",
+        "debugInfo": "full"
+      },
+      "templateDir": "slates/templates"
+    },
+    "benchmark": {
+      "inherits": "tests",
+      "config": "benchmark"
+    },
+    "soak": {
+      "inherits": "tests",
+      "config": "soak"
+    },
+    "postgres-live": {
+      "inherits": "tests",
+      "config": "postgres-live"
+    },
+    "rulesforge-live": {
+      "inherits": "tests",
+      "config": "rulesforge-live"
+    },
+    "rulesforge-redis": {
+      "inherits": "tests",
+      "config": "rulesforge-redis"
+    },
+    "mqtt-live": {
+      "inherits": "tests",
+      "config": "mqtt-live"
+    },
+    "fixed-interop": {
+      "inherits": "tests",
+      "config": "fixed-interop"
+    },
+    "asan-ubsan": {
+      "inherits": "tests",
+      "config": "asan-ubsan",
+      "options": {
+        "debugInfo": "full",
+        "sanitizers": "address,undefined"
+      }
+    },
+    "fuzz": {
+      "inherits": "asan-ubsan",
+      "config": "fuzz",
+      "toolchain": "clang-linux-x64",
+      "targetPlatform": "linux-x64"
+    },
+    "windows-llvm-mingw-x64": {
+      "inherits": "tests",
+      "targetPlatform": "windows-x64",
+      "toolchain": "llvm-mingw-x64"
+    },
+    "windows-msvc-x64": {
+      "inherits": "tests",
+      "targetPlatform": "windows-x64",
+      "toolchain": "msvc-win64",
+      "styles": ["msvc"]
+    },
+    "windows-llvm-mingw-arm64": {
+      "inherits": "tests",
+      "targetPlatform": "windows-arm64",
+      "toolchain": "llvm-mingw-arm64"
+    },
+    "windows-msvc-arm64": {
+      "inherits": "tests",
+      "targetPlatform": "windows-arm64",
+      "toolchain": "msvc-arm64",
+      "styles": ["msvc"]
+    },
+    "linux-clang-x64": {
+      "inherits": "tests",
+      "targetPlatform": "linux-x64",
+      "toolchain": "clang-linux-x64"
+    },
+    "linux-gcc-x64": {
+      "inherits": "tests",
+      "targetPlatform": "linux-x64",
+      "toolchain": "gcc-linux-x64"
+    },
+    "android-x64": {
+      "inherits": "release",
+      "targetPlatform": "android-x64",
+      "toolchain": "ndk-x64"
+    },
+    "linux-clang-arm64": {
+      "inherits": "tests",
+      "targetPlatform": "linux-arm64",
+      "toolchain": "clang-linux-arm64"
+    },
+    "linux-gcc-arm64": {
+      "inherits": "tests",
+      "targetPlatform": "linux-arm64",
+      "toolchain": "gcc-linux-arm64"
+    },
+    "macos-clang-arm64": {
+      "inherits": "tests",
+      "targetPlatform": "macos-arm64",
+      "toolchain": "apple-clang-arm64"
+    },
+    "android-arm64": {
+      "inherits": "release",
+      "targetPlatform": "android-arm64",
+      "toolchain": "ndk-arm64"
+    },
+    "container": {
+      "inherits": "release",
+      "targetPlatform": "linux-x64",
+      "toolchain": "clang-linux-x64",
+      "config": "container"
+    },
+    "tsan": {
+      "inherits": "debug",
+      "toolchain": "clang-linux-x64",
+      "targetPlatform": "linux-x64",
+      "config": "tsan",
+      "options": {
+        "sanitizers": "thread"
+      }
+    }
+  },
+  "version": "1.0.8",
+  "styles": {
+    "msvc": {
+      "options": {
+        "cStd": "c11",
+        "cFlags": ["/experimental:c11atomics"],
+        "cxxFlags": ["/Zc:preprocessor", "/Zc:__cplusplus"]
+      }
     }
   }
 }

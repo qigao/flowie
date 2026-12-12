@@ -1,4 +1,4 @@
-#include "flowie_control_auth_rate_limiter_internal.h"
+#include "control_auth_rate_limiter.h"
 
 #include "tinytest.h"
 #include <core/error.h>

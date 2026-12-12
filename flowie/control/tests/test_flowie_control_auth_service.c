@@ -1,7 +1,7 @@
-#include "flowie_control_auth_repository_contract.h"
-#include "flowie_control_auth_service_internal.h"
-#include "flowie_control_credential_internal.h"
-#include "flowie_control_test_turbodb.h"
+#include "control_auth_repository_contract.h"
+#include "control_auth_service.h"
+#include "control_credential.h"
+#include "control_test_turbodb.h"
 
 #include "tinytest.h"
 #include <core/error.h>
@@ -32,12 +32,6 @@
   "cccccccccccccccc"                                                                               \
   "cccccccccccccccc"
 
-typedef struct auth_service_policy_fixture_s {
-  uint64_t root_a_version;
-  uint64_t root_b_version;
-  int result;
-} auth_service_policy_fixture_t;
-
 typedef struct auth_service_external_fixture_s {
   int verify_result;
   int map_result;
@@ -48,17 +42,6 @@ typedef struct auth_service_external_fixture_s {
   int saw_mapping_context;
 } auth_service_external_fixture_t;
 
-static int auth_service_policy_version(void *ctx, const char *domain_id,
-                                       uint64_t *policy_version_out) {
-  auth_service_policy_fixture_t *fixture = (auth_service_policy_fixture_t *)ctx;
-  if (policy_version_out) *policy_version_out = 0u;
-  if (!fixture || !domain_id || !policy_version_out) return SALTS_EINVAL;
-  if (fixture->result != SALTS_OK) return fixture->result;
-  if (strcmp(domain_id, "root-a") == 0) *policy_version_out = fixture->root_a_version;
-  else if (strcmp(domain_id, "root-b") == 0) *policy_version_out = fixture->root_b_version;
-  else return SALTS_EPERM;
-  return SALTS_OK;
-}
 
 static uint64_t auth_service_clock(void *ctx) { return *(const uint64_t *)ctx; }
 
@@ -282,13 +265,10 @@ static int auth_service_user_disable(flowie_control_store_t *store, uint64_t exp
 }
 
 static flowie_control_auth_service_t *auth_service_create(flowie_control_store_t *store,
-                                                          auth_service_policy_fixture_t *policy,
                                                           uint64_t *now_seconds) {
   flowie_control_auth_service_config_t config = FLOWIE_CONTROL_AUTH_SERVICE_CONFIG_INIT;
   flowie_control_auth_service_t *service = NULL;
   config.repository = flowie_control_store_repository(store);
-  config.policy_version.ctx = policy;
-  config.policy_version.current = auth_service_policy_version;
   config.clock_seconds = auth_service_clock;
   config.clock_ctx = now_seconds;
   check_equal(flowie_control_auth_service_create(&config, &service), SALTS_OK);
@@ -304,7 +284,7 @@ static int auth_service_group_present(const flowie_security_principal_t *princip
 }
 
 spec("Flowie control trusted authentication service") {
-  it("uses the provider-neutral Repository for local Auth and ACL generation") {
+  it("authenticates against the provider-neutral identity repository") {
     char *path = NULL;
     flowie_control_store_t *store = auth_service_store_open(&path);
     flowie_control_auth_repository_contract_run(flowie_control_store_repository(store));
@@ -316,7 +296,6 @@ spec("Flowie control trusted authentication service") {
     flowie_control_store_t *store = auth_service_store_open(&path);
     flowie_control_generated_credential_t root_a = FLOWIE_CONTROL_GENERATED_CREDENTIAL_INIT;
     flowie_control_generated_credential_t root_b = FLOWIE_CONTROL_GENERATED_CREDENTIAL_INIT;
-    auth_service_policy_fixture_t policy = {11u, 12u, SALTS_OK};
     uint64_t now_seconds = 10000u;
     flowie_control_auth_service_t *service;
     flowie_control_verified_caller_t caller = {sizeof(flowie_control_verified_caller_t),
@@ -336,7 +315,7 @@ spec("Flowie control trusted authentication service") {
     check_equal(
         auth_service_credential_generate(store, "root-a", "request-credential-a", 3u, &root_a),
         SALTS_OK);
-    service = auth_service_create(store, &policy, &now_seconds);
+    service = auth_service_create(store, &now_seconds);
 
     request.caller = &caller;
     request.identity = "device-a";
@@ -348,7 +327,7 @@ spec("Flowie control trusted authentication service") {
     check_false(cache_hit);
     check_equal(principal.principal_id, "device-a");
     check_equal(principal.domain_id, "root-a");
-    check_equal(principal.policy_version, 11u);
+    check_equal(principal.policy_version, 0u);
 
     check_equal(auth_service_user_create(store, "root-b", "request-user-b", 4u), SALTS_OK);
     check_equal(
@@ -385,58 +364,10 @@ spec("Flowie control trusted authentication service") {
     auth_service_store_close(store, path);
   }
 
-  it("MQTT-SEC-006/007 fails closed on policy outage and revoked credentials") {
-    char *path = NULL;
-    flowie_control_store_t *store = auth_service_store_open(&path);
-    flowie_control_generated_credential_t generated = FLOWIE_CONTROL_GENERATED_CREDENTIAL_INIT;
-    auth_service_policy_fixture_t policy = {21u, 0u, SALTS_EIO};
-    uint64_t now_seconds = 9000u;
-    flowie_control_auth_service_t *service;
-    flowie_control_verified_caller_t caller = {sizeof(flowie_control_verified_caller_t),
-                                               "listener-a",
-                                               "broker-a",
-                                               "root-a",
-                                               AUTH_SERVICE_CERT_A,
-                                               FLOWIE_CONTROL_SERVICE_AUTHENTICATE,
-                                               1};
-    flowie_control_authenticate_request_t request = FLOWIE_CONTROL_AUTHENTICATE_REQUEST_INIT;
-    flowie_security_principal_t principal = FLOWIE_SECURITY_PRINCIPAL_INIT;
-
-    check_equal(auth_service_domain_create(store, "root-a", "request-root-a", 0u), SALTS_OK);
-    check_equal(auth_service_user_create(store, "root-a", "request-user-a", 1u), SALTS_OK);
-    check_equal(
-        auth_service_credential_generate(store, "root-a", "request-credential-a", 2u, &generated),
-        SALTS_OK);
-    service = auth_service_create(store, &policy, &now_seconds);
-    request.caller = &caller;
-    request.identity = "device-a";
-    request.method = "password";
-    request.secret = (const uint8_t *)generated.token;
-    request.secret_size = generated.token_size;
-
-    check_equal(flowie_control_auth_service_authenticate(service, &request, &principal, NULL),
-                SALTS_EIO);
-    check_equal(principal.policy_version, 0u);
-    policy.result = SALTS_OK;
-    policy.root_a_version = 0u;
-    check_equal(flowie_control_auth_service_authenticate(service, &request, &principal, NULL),
-                SALTS_EPROTO);
-    policy.root_a_version = 21u;
-    check_equal(flowie_control_auth_service_authenticate(service, &request, &principal, NULL),
-                SALTS_OK);
-    check_equal(auth_service_credential_revoke(store, 3u), SALTS_OK);
-    check_equal(flowie_control_auth_service_authenticate(service, &request, &principal, NULL),
-                SALTS_EPERM);
-
-    flowie_control_auth_service_destroy(service);
-    flowie_control_generated_credential_wipe(&generated);
-    auth_service_store_close(store, path);
-  }
 
   it("uses the signed assertion Domain instead of the Broker service Domain") {
     char *path = NULL;
     flowie_control_store_t *store = auth_service_store_open(&path);
-    auth_service_policy_fixture_t policy = {31u, 32u, SALTS_OK};
     auth_service_external_fixture_t external = {SALTS_OK, SALTS_OK, 10120u, 1, "root-a", 0, 0};
     flowie_control_external_authenticator_t authenticator =
         FLOWIE_CONTROL_EXTERNAL_AUTHENTICATOR_INIT;
@@ -469,8 +400,6 @@ spec("Flowie control trusted authentication service") {
     mapper.map = auth_service_external_map;
     config.repository = flowie_control_store_repository(store);
     config.method = "oidc-token";
-    config.policy_version.ctx = &policy;
-    config.policy_version.current = auth_service_policy_version;
     config.external_authenticator = &authenticator;
     config.clock_seconds = auth_service_clock;
     config.clock_ctx = &now_seconds;
@@ -512,7 +441,6 @@ spec("Flowie control trusted authentication service") {
     char *path = NULL;
     flowie_control_store_t *store = auth_service_store_open(&path);
     flowie_control_generated_credential_t generated = FLOWIE_CONTROL_GENERATED_CREDENTIAL_INIT;
-    auth_service_policy_fixture_t policy = {1u, 0u, SALTS_OK};
     flowie_control_auth_service_config_t config = FLOWIE_CONTROL_AUTH_SERVICE_CONFIG_INIT;
     flowie_control_auth_service_t *service = NULL;
     flowie_control_verified_caller_t caller = {sizeof(flowie_control_verified_caller_t),
@@ -533,8 +461,6 @@ spec("Flowie control trusted authentication service") {
                                                  &generated),
                 SALTS_OK);
     config.repository = flowie_control_store_repository(store);
-    config.policy_version.ctx = &policy;
-    config.policy_version.current = auth_service_policy_version;
     config.rate_limiter.caller_capacity = 1u;
     config.rate_limiter.identity_capacity = 1u;
     config.rate_limiter.caller_per_second = 100u;

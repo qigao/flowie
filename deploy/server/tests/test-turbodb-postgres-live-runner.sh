@@ -10,10 +10,10 @@ trap 'rm -rf -- "$TEST_ROOT"' EXIT HUP INT TERM
 FAKE_BIN="$TEST_ROOT/bin"
 BUILD_DIR="$TEST_ROOT/build"
 DOCKER_LOG="$TEST_ROOT/docker.log"
-CTEST_LOG="$TEST_ROOT/ctest.log"
+SLATE_LOG="$TEST_ROOT/slate.log"
 mkdir -p -- "$FAKE_BIN" "$BUILD_DIR"
 : > "$DOCKER_LOG"
-: > "$CTEST_LOG"
+: > "$SLATE_LOG"
 
 cat > "$FAKE_BIN/docker" <<'EOF'
 #!/usr/bin/env bash
@@ -55,20 +55,20 @@ case "${1:-}" in
 esac
 EOF
 
-cat > "$FAKE_BIN/ctest" <<'EOF'
+cat > "$FAKE_BIN/slate" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 printf 'FLOWIE_TURBODB_TEST_CONNINFO=%s\n' "${FLOWIE_TURBODB_TEST_CONNINFO:-}" \
-  >> "$FLOWIE_TEST_CTEST_LOG"
-printf '%s\n' "$*" >> "$FLOWIE_TEST_CTEST_LOG"
+  >> "$FLOWIE_TEST_SLATE_LOG"
+printf '%s\n' "$*" >> "$FLOWIE_TEST_SLATE_LOG"
 previous=
 for argument in "$@"; do
-  if [[ "$previous" == '--output-junit' ]]; then
-    : > "$argument"
+  if [[ "$previous" == '--junit' ]]; then
+    printf '<testsuites><testsuite name="test"/></testsuites>\n' > "$argument"
   fi
   previous=$argument
 done
-exit "${FLOWIE_TEST_CTEST_STATUS:-0}"
+exit "${FLOWIE_TEST_SLATE_STATUS:-0}"
 EOF
 
 cat > "$FAKE_BIN/od" <<'EOF'
@@ -82,10 +82,10 @@ fi
 printf '%s\n' ' 01 23 45 67 89 ab cd ef 01 23 45 67 89 ab cd ef' ' 01 23 45 67 89 ab cd ef'
 EOF
 
-chmod +x "$FAKE_BIN/docker" "$FAKE_BIN/ctest" "$FAKE_BIN/od"
+chmod +x "$FAKE_BIN/docker" "$FAKE_BIN/slate" "$FAKE_BIN/od"
 
 export FLOWIE_TEST_DOCKER_LOG="$DOCKER_LOG"
-export FLOWIE_TEST_CTEST_LOG="$CTEST_LOG"
+export FLOWIE_TEST_SLATE_LOG="$SLATE_LOG"
 export PATH="$FAKE_BIN:$PATH"
 
 SUCCESS_ARTIFACTS="$TEST_ROOT/success-artifacts"
@@ -105,17 +105,17 @@ if grep -F '0123456789abcdef0123456789abcdef0123456789abcdef' "$DOCKER_LOG"; the
 fi
 grep -Fq \
   'FLOWIE_TURBODB_TEST_CONNINFO=host=127.0.0.1 port=35432 dbname=flowie_test user=flowie_test password=0123456789abcdef0123456789abcdef0123456789abcdef sslmode=disable' \
-  "$CTEST_LOG"
-grep -Fq -- '--no-tests=error' "$CTEST_LOG"
-grep -Fq -- 'test_flowie_protocol_repository_turbodb_live|test_flowie_control_turbodb_live' \
-  "$CTEST_LOG"
+  "$SLATE_LOG"
+grep -Fq -- '--preset postgres-live' "$SLATE_LOG"
+grep -Fq -- '--target test_flowie_protocol_repository_turbodb_live' \
+  "$SLATE_LOG"
 test -f "$SUCCESS_ARTIFACTS/turbodb-postgres-live.xml"
 test -f "$SUCCESS_ARTIFACTS/postgres.log"
 grep -Fq -- 'rm -f' "$DOCKER_LOG"
 
 FAILURE_ARTIFACTS="$TEST_ROOT/failure-artifacts"
 set +e
-FLOWIE_TEST_CTEST_STATUS=7 bash "$RUNNER" \
+FLOWIE_TEST_SLATE_STATUS=7 bash "$RUNNER" \
   --build-dir "$BUILD_DIR" \
   --artifacts "$FAILURE_ARTIFACTS" \
   --image postgres:test \
@@ -123,7 +123,7 @@ FLOWIE_TEST_CTEST_STATUS=7 bash "$RUNNER" \
 STATUS=$?
 set -e
 if ((STATUS != 7)); then
-  printf 'runner did not preserve the CTest failure status: %d\n' "$STATUS" >&2
+  printf 'runner did not preserve the Slate failure status: %d\n' "$STATUS" >&2
   exit 1
 fi
 test -f "$FAILURE_ARTIFACTS/postgres.log"
@@ -166,9 +166,9 @@ if ((STATUS == 0)); then
 fi
 grep -Fq 'database crashed before readiness' "$CRASH_ARTIFACTS/postgres.log"
 
-# A short random read must fail before starting Docker or invoking CTest.
+# A short random read must fail before starting Docker or invoking Slate.
 : > "$DOCKER_LOG"
-: > "$CTEST_LOG"
+: > "$SLATE_LOG"
 if FLOWIE_TEST_RANDOM_SHORT=1 bash "$RUNNER" \
   --build-dir "$BUILD_DIR" --artifacts "$TEST_ROOT/short-random-artifacts" \
   > "$TEST_ROOT/short-random.log" 2>&1; then
@@ -176,7 +176,7 @@ if FLOWIE_TEST_RANDOM_SHORT=1 bash "$RUNNER" \
   exit 1
 fi
 test ! -s "$DOCKER_LOG"
-test ! -s "$CTEST_LOG"
+test ! -s "$SLATE_LOG"
 grep -Fq 'OS random source returned an invalid password' "$TEST_ROOT/short-random.log"
 
 printf 'TurboDB PostgreSQL live runner contract: PASS\n'

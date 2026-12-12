@@ -4,12 +4,13 @@
   ],
   "targets": {
     "flowie_connection": {
+      "when": {"os": ["windows", "linux", "macos"]},
       "kind": "static",
       "sources": {
         "files": [
-          "src/flowie_connection.c",
-          "src/flowie_send_batch.c",
-          "src/flowie_affinity.c"
+          "src/connection.c",
+          "src/send_batch.c",
+          "src/affinity.c"
         ]
       },
       "public": {
@@ -17,31 +18,34 @@
           "src"
         ],
         "deps": [
-          "salts_core",
-          "salts_cnet",
-          "chttp_app"
+          "salts",
+          "cnet",
+          "chttp_app",
+          "chttp_server"
         ]
       },
+      "private": {"deps": ["cmeta_cmeta"]},
       "options": {
         "symbolVisibility": "hidden"
       }
     },
     "flowie_transport": {
+      "when": {"os": ["windows", "linux", "macos"]},
       "kind": "static",
       "sources": {
         "files": [
-          "src/flow_connection.c",
-          "src/flow_execution.c",
-          "src/flow_io_policy.c"
+          "src/connection_status.c",
+          "src/execution.c",
+          "src/io_policy.c"
         ]
       },
       "public": {
         "includeDirs": [
-          "include"
+          "include",
+          "src"
         ],
         "deps": [
-          "salts_core",
-          "salts_coroutine"
+          "salts"
         ]
       },
       "options": {

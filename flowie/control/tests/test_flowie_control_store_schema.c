@@ -1,5 +1,5 @@
-#include "flowie_control_store_schema_internal.h"
-#include "flowie_control_test_turbodb.h"
+#include "control_store_schema.h"
+#include "control_test_turbodb.h"
 
 #include "tinytest.h"
 

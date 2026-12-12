@@ -1,13 +1,13 @@
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
 #endif
-#include "flowie_connection.h"
+#include "connection.h"
 #include <cnet/websocket.h>
 
 #include <http_client/http.h>
 #include <cnet/owner_placement.h>
 
-#include "flowie_test_cnet.h"
+#include "test_cnet.h"
 #include "tinytest.h"
 
 #include <core/clock.h>
@@ -155,7 +155,7 @@ static cnet_packet_endpoint_config flow_net_packet_config(cnet_packet_protocol p
 
 static flowie_server_config flowie_connection_test_config(flowie_connection_test_probe *probe,
                                                     flowie_transport transport) {
-  flowie_server_config config = TF_NET_SERVER_CONFIG_INIT;
+  flowie_server_config config = FLOWIE_NET_SERVER_CONFIG_INIT;
   config.transport = transport;
   config.host = "127.0.0.1";
   config.port = 0u;
@@ -163,7 +163,7 @@ static flowie_server_config flowie_connection_test_config(flowie_connection_test
   config.path = "/mqtt";
   config.stream = flowie_connection_test_stream_config();
   config.packet = flow_net_packet_config(
-      transport == TF_NET_TRANSPORT_UDP ? CNET_PACKET_UDP : CNET_PACKET_KCP, NULL);
+      transport == FLOWIE_NET_TRANSPORT_UDP ? CNET_PACKET_UDP : CNET_PACKET_KCP, NULL);
   config.command_capacity = 8u;
   config.command_bytes_capacity = 8192u;
   config.max_message_bytes = 4096u;
@@ -397,7 +397,7 @@ spec("Flowie multiple network owners") {
 
   it("recycles bounded manager records and handoff credits across repeated generations") {
     for (uint32_t owners = 1u; owners <= 2u; ++owners) {
-      flowie_server_config config = flowie_connection_test_config(NULL, TF_NET_TRANSPORT_TCP);
+      flowie_server_config config = flowie_connection_test_config(NULL, FLOWIE_NET_TRANSPORT_TCP);
       flowie_connection stale[2] = {{0}};
       uint16_t port = 0u;
       unsigned char received[4];
@@ -442,7 +442,7 @@ spec("Flowie multiple network owners") {
 
   it("keeps four fixed CNet Owners distinct and drains all live connections") {
     for (uint32_t cycle = 0u; cycle < 4u; ++cycle) {
-      flowie_server_config config = flowie_connection_test_config(NULL, TF_NET_TRANSPORT_TCP);
+      flowie_server_config config = flowie_connection_test_config(NULL, FLOWIE_NET_TRANSPORT_TCP);
       uint16_t port = 0u;
       unsigned char received[4] = {0};
       memset(&probe, 0, sizeof(probe));
@@ -484,7 +484,7 @@ spec("Flowie multiple network owners") {
 
   it("quiesces an idle four-Owner acceptor before native worker destruction") {
     for (uint32_t cycle = 0u; cycle < 8u; ++cycle) {
-      flowie_server_config config = flowie_connection_test_config(NULL, TF_NET_TRANSPORT_TCP);
+      flowie_server_config config = flowie_connection_test_config(NULL, FLOWIE_NET_TRANSPORT_TCP);
       memset(&probe, 0, sizeof(probe));
       config.network_workers = 4u;
       config.stream.connection_capacity = 4u;
@@ -502,13 +502,13 @@ spec("Flowie multiple network owners") {
   }
 
   it("places new connections on the least occupied owner without migrating live connections") {
-    flowie_server_config config = flowie_connection_test_config(NULL, TF_NET_TRANSPORT_TCP);
+    flowie_server_config config = flowie_connection_test_config(NULL, FLOWIE_NET_TRANSPORT_TCP);
     flowie_connection closed;
     uintptr_t first_thread;
     uint16_t port = 0u;
     unsigned char received[4];
     config.network_workers = 2u;
-    config.network_policy = TF_NET_OWNER_LEAST_CONNECTIONS;
+    config.network_policy = FLOWIE_NET_OWNER_LEAST_CONNECTIONS;
     config.stream.connection_capacity = 3u;
     config.observer = (flowie_observer){flowie_multi_open, flowie_multi_receive,
                                        flowie_multi_close, NULL, &probe};
@@ -540,7 +540,7 @@ spec("Flowie multiple network owners") {
 
 #if defined(_WIN32) || defined(__linux__)
   it("binds each owner before callbacks and copies the configured CPU list") {
-    flowie_server_config config = flowie_connection_test_config(NULL, TF_NET_TRANSPORT_TCP);
+    flowie_server_config config = flowie_connection_test_config(NULL, FLOWIE_NET_TRANSPORT_TCP);
     uint16_t port = 0u;
     const uint32_t cpu = flowie_test_allowed_cpu(0, 0u);
     const uint32_t second_cpu = flowie_test_allowed_cpu(0, 1u);
@@ -576,7 +576,7 @@ spec("Flowie multiple network owners") {
   }
 
   it("joins started owners when a later owner cannot bind its CPU") {
-    flowie_server_config config = flowie_connection_test_config(NULL, TF_NET_TRANSPORT_TCP);
+    flowie_server_config config = flowie_connection_test_config(NULL, FLOWIE_NET_TRANSPORT_TCP);
     config.network_workers = 2u;
     config.network_cpu_count = 2u;
     config.network_cpus[0] = flowie_test_allowed_cpu(0, 0u);
@@ -599,7 +599,7 @@ spec("Flowie multiple network owners") {
 #endif
 
   it("validates owner policy and CPU list before allocating owners") {
-    flowie_server_config config = flowie_connection_test_config(NULL, TF_NET_TRANSPORT_TCP);
+    flowie_server_config config = flowie_connection_test_config(NULL, FLOWIE_NET_TRANSPORT_TCP);
     config.network_workers = 2u;
     config.network_cpu_count = 1u;
     check_equal(flowie_server_init(&probe.server, &config), SALTS_EINVAL);
@@ -611,17 +611,17 @@ spec("Flowie multiple network owners") {
     config.network_policy = (flowie_owner_policy)CNET_OWNER_PLACE_STRICT_KEY;
     check_equal(flowie_server_init(&probe.server, &config), SALTS_EINVAL);
     config.network_workers = 1u;
-    config.transport = TF_NET_TRANSPORT_UDP;
-    config.network_policy = TF_NET_OWNER_LEAST_CONNECTIONS;
+    config.transport = FLOWIE_NET_TRANSPORT_UDP;
+    config.network_policy = FLOWIE_NET_OWNER_LEAST_CONNECTIONS;
     check_equal(flowie_server_init(&probe.server, &config), SALTS_ENOTSUP);
-    config.network_policy = TF_NET_OWNER_ROUND_ROBIN;
+    config.network_policy = FLOWIE_NET_OWNER_ROUND_ROBIN;
     config.network_cpu_count = 1u;
     check_equal(flowie_server_init(&probe.server, &config), SALTS_ENOTSUP);
     check_null(probe.server.impl);
   }
 
   it("progresses another owner while one callback blocks and preserves timed-out stop ownership") {
-    flowie_server_config config = flowie_connection_test_config(NULL, TF_NET_TRANSPORT_TCP);
+    flowie_server_config config = flowie_connection_test_config(NULL, FLOWIE_NET_TRANSPORT_TCP);
     uint16_t port = 0u;
     unsigned char received[8];
     config.network_workers = 2u;
@@ -662,7 +662,7 @@ spec("Flowie multiple network owners") {
   }
 
   it("routes retained SG and copied sends to fixed owners and fences recycled generations") {
-    flowie_server_config config = flowie_connection_test_config(NULL, TF_NET_TRANSPORT_TCP);
+    flowie_server_config config = flowie_connection_test_config(NULL, FLOWIE_NET_TRANSPORT_TCP);
     flowie_connection old;
     uint16_t port = 0u;
     unsigned char received[8];
@@ -717,10 +717,10 @@ spec("Flowie multiple network owners") {
   }
 
   it("rejects unsupported transports and undersized aggregate partitions") {
-    flowie_server_config config = flowie_connection_test_config(NULL, TF_NET_TRANSPORT_UDP);
+    flowie_server_config config = flowie_connection_test_config(NULL, FLOWIE_NET_TRANSPORT_UDP);
     config.network_workers = 2u;
     check_equal(flowie_server_init(&probe.server, &config), SALTS_ENOTSUP);
-    config.transport = TF_NET_TRANSPORT_TCP;
+    config.transport = FLOWIE_NET_TRANSPORT_TCP;
     config.command_bytes_capacity = config.max_message_bytes;
     check_equal(flowie_server_init(&probe.server, &config), SALTS_ERANGE);
     config.command_bytes_capacity *= 2u;
@@ -816,7 +816,7 @@ static void flowie_final_write_closed(void *user, flowie_connection connection, 
 spec("Flowie CNet and CHTTP transport connection") {
   it("formats copied IPv4 peer metadata without transport-owned pointers") {
     flowie_peer_info peer = {0};
-    char text[TF_NET_PEER_TEXT_CAPACITY];
+    char text[FLOWIE_NET_PEER_TEXT_CAPACITY];
     peer.peer.family = CNET_DATAGRAM_ADDRESS_IPV4;
     peer.peer.port = 1883u;
     peer.peer.address[0] = 127u;
@@ -828,7 +828,7 @@ spec("Flowie CNet and CHTTP transport connection") {
   it("starts the TCP close grace period after the terminal write completes") {
     flowie_server server = {0};
     flowie_final_write_probe probe = {.server = &server};
-    flowie_server_config config = flowie_connection_test_config(NULL, TF_NET_TRANSPORT_TCP);
+    flowie_server_config config = flowie_connection_test_config(NULL, FLOWIE_NET_TRANSPORT_TCP);
     flowie_test_cnet_client_t *client;
     uint8_t received[sizeof(flowie_test_earlier_write)];
     uint8_t terminal[sizeof(flowie_test_final_write)];
@@ -862,7 +862,7 @@ spec("Flowie CNet and CHTTP transport connection") {
     unsigned char send_payload[sizeof(outbound)];
     flowie_connection_test_probe probe = {0};
     flowie_server server = {0};
-    flowie_server_config config = flowie_connection_test_config(&probe, TF_NET_TRANSPORT_TCP);
+    flowie_server_config config = flowie_connection_test_config(&probe, FLOWIE_NET_TRANSPORT_TCP);
     flowie_connection connection;
     flowie_test_cnet_client_t * client = FLOWIE_TEST_INVALID_CNET_CLIENT;
     unsigned char received[sizeof(outbound)] = {0};
@@ -921,7 +921,7 @@ spec("Flowie CNet and CHTTP transport connection") {
     flowie_connection_test_probe probe = {0};
     flowie_server server = {0};
     flowie_server_config config =
-        flowie_connection_test_config(&probe, TF_NET_TRANSPORT_TCP);
+        flowie_connection_test_config(&probe, FLOWIE_NET_TRANSPORT_TCP);
     flowie_connection first = {0};
     flowie_connection second = {0};
     flowie_test_cnet_client_t *first_client = FLOWIE_TEST_INVALID_CNET_CLIENT;
@@ -1024,7 +1024,7 @@ spec("Flowie CNet and CHTTP transport connection") {
     static const unsigned char second[] = "sg-second";
     flowie_connection_test_probe probe = {0};
     flowie_server server = {0};
-    flowie_server_config config = flowie_connection_test_config(&probe, TF_NET_TRANSPORT_TCP);
+    flowie_server_config config = flowie_connection_test_config(&probe, FLOWIE_NET_TRANSPORT_TCP);
     flowie_connection connection;
     flowie_test_cnet_client_t *client = FLOWIE_TEST_INVALID_CNET_CLIENT;
     mem_buffer_t *first_buffer = NULL;
@@ -1081,11 +1081,11 @@ spec("Flowie CNet and CHTTP transport connection") {
 
 
   it("uses the same Flowie connection contract for UDP") {
-    flowie_connection_test_packet_round_trip(TF_NET_TRANSPORT_UDP, CNET_PACKET_UDP, 0u);
+    flowie_connection_test_packet_round_trip(FLOWIE_NET_TRANSPORT_UDP, CNET_PACKET_UDP, 0u);
   }
 
   it("uses the same Flowie connection contract for KCP") {
-    flowie_connection_test_packet_round_trip(TF_NET_TRANSPORT_KCP, CNET_PACKET_KCP,
+    flowie_connection_test_packet_round_trip(FLOWIE_NET_TRANSPORT_KCP, CNET_PACKET_KCP,
                                        UINT32_C(0x12345678));
   }
 
@@ -1093,7 +1093,7 @@ spec("Flowie CNet and CHTTP transport connection") {
   it("uses CHttp 2.1 fixed Owners and CNet placement for WS connections") {
     flowie_server server = {0};
     flowie_ws_multi_owner_probe probe = {0};
-    flowie_server_config config = flowie_connection_test_config(NULL, TF_NET_TRANSPORT_WS);
+    flowie_server_config config = flowie_connection_test_config(NULL, FLOWIE_NET_TRANSPORT_WS);
     chttp_websocket_client clients[2] = {{0}};
     chttp_websocket_client_config client_config =
         flowie_connection_test_websocket_client_config();
@@ -1105,7 +1105,7 @@ spec("Flowie CNet and CHTTP transport connection") {
     static const unsigned char payload[] = "two-owner-websocket";
     probe.server = &server;
     config.network_workers = 2u;
-    config.network_policy = TF_NET_OWNER_LEAST_CONNECTIONS;
+    config.network_policy = FLOWIE_NET_OWNER_LEAST_CONNECTIONS;
     config.stream.connection_capacity = 2u;
     config.websocket_subprotocol = "mqtt";
     config.observer = (flowie_observer){flowie_ws_multi_open, flowie_ws_multi_receive,
@@ -1146,7 +1146,7 @@ spec("Flowie CNet and CHTTP transport connection") {
     static const unsigned char payload[] = {1u, 2u};
     flowie_connection_test_probe probe = {0};
     flowie_server server = {0};
-    flowie_server_config config = flowie_connection_test_config(&probe, TF_NET_TRANSPORT_WS);
+    flowie_server_config config = flowie_connection_test_config(&probe, FLOWIE_NET_TRANSPORT_WS);
     chttp_websocket_client client = {0};
     chttp_websocket_client_config client_config = flowie_connection_test_websocket_client_config();
     chttp_websocket_connect_options options = {.size = sizeof(options),
@@ -1180,7 +1180,7 @@ spec("Flowie CNet and CHTTP transport connection") {
     flowie_connection_test_probe probe = {0};
     flowie_server server = {0};
     flowie_server_config server_config =
-        flowie_connection_test_config(&probe, TF_NET_TRANSPORT_WS);
+        flowie_connection_test_config(&probe, FLOWIE_NET_TRANSPORT_WS);
     chttp_websocket_client client = {0};
     chttp_websocket_client_config client_config =
         flowie_connection_test_websocket_client_config();

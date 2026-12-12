@@ -1,36 +1,38 @@
 {
   "name": "flowie_server",
+  "when": {"os": ["windows", "linux", "macos"]},
   "kind": "executable",
   "include": [
     "tests/module.json"
   ],
   "sources": {
     "files": [
-      "src/flowie_server.c",
-      "src/flowie_rulesforge_package.c",
-      "src/flowie_rulesforge_pipeline.c",
-      "src/flowie_rulesforge_worker.c",
-      "src/flowie_server_config.c",
-      "src/flowie_server_http_security.c",
-      "src/flowie_server_release.c",
-      "src/flowie_server_runtime.c",
-      "src/flowie_server_turbodb_config.c",
-      "src/flowie_workflow_host.c",
-      "src/flowie_workflow_https_sink.c"
+      "src/server.c",
+      "src/rulesforge_package.c",
+      "src/rulesforge_pipeline.c",
+      "src/rulesforge_worker.c",
+      "src/server_config.c",
+      "src/server_http_security.c",
+      "src/server_release.c",
+      "src/server_runtime.c",
+      "src/server_turbodb_config.c",
+      "src/workflow_host.c",
+      "src/workflow_https_sink.c"
     ]
   },
   "private": {
+    "includeDirs": ["include"],
     "deps": [
       "flowie",
       "flowie_control_release_http",
-      "turbodb_orm",
+      "turbo_orm",
       "chttp_client",
-      "salts_cmd_parser",
-      "salts_core",
+      "cmd_parser",
+      "salts",
       "salts_crypto",
-      "salts_cyaml",
-      "salts_json_parser",
-      "salts_uri",
+      "cyaml",
+      "json_parser",
+      "uri_parser",
       "cmeta_ace",
       "cmeta_cmeta"
     ]

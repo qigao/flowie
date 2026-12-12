@@ -31,7 +31,7 @@ Repository 本地 Auth 或第三方 HTTPS Auth。第三方 credential、OIDC、L
 
 ### 2. 架构决策记录 (Architectural Decision Records - ADRs)
 
-- [项目结构与构建归属](ADR_PROJECT_LAYOUT.md)：源码模块、内部边界、CMake 组装与目录迁移兼容性
+- [项目结构与构建归属](ADR_PROJECT_LAYOUT.md)：源码模块、内部边界、Slate 组装与目录迁移兼容性
 - [Chttp App 与共享 JWT](ADR_CHTTP_APP_INTEGRATION.md)记录 HTTP/WebSocket 迁移、回调所有权与配额
 - [ACE 与 CNet 集成](ADR_ACE_CNET_23_SERVER_CLIENT.md)记录 TCP/TLS owner、handoff 和静态组件装配
 - [Control 与 Domain 归属](ADR_AUTH_DOMAIN_SERVICE.md)记录权限模型和 Broker/Control 部署边界

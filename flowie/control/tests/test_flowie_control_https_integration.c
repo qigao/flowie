@@ -1,10 +1,10 @@
-#include "flowie_control_bootstrap_internal.h"
-#include "flowie_control_dashboard_internal.h"
-#include "flowie_control_management_session_internal.h"
-#include "flowie_control_runtime_internal.h"
-#include "flowie_control_service_credential_internal.h"
-#include "flowie_control_release_access_internal.h"
-#include "flowie_control_test_turbodb.h"
+#include "control_bootstrap.h"
+#include "control_dashboard.h"
+#include "control_management_session.h"
+#include "control_runtime.h"
+#include "control_service_credential.h"
+#include "control_release_access.h"
+#include "control_test_turbodb.h"
 
 #include <core/platform.h>
 #include <core/base64.h>
@@ -50,7 +50,6 @@
 #define CONTROL_INTEGRATION_SERVICE_TOKEN_ENV "FLOWIE_AUTH_SERVICE_TOKEN"
 #define CONTROL_INTEGRATION_ADMIN_PASSWORD "integration-admin-password"
 #define CONTROL_INTEGRATION_ROTATED_ADMIN_PASSWORD "integration-rotated-admin-password"
-#define CONTROL_INTEGRATION_POLICY_EXPIRES_AT UINT64_C(4102444800)
 #define CONTROL_INTEGRATION_SECRET_BASE64_CAPACITY 64u
 #define CONTROL_INTEGRATION_FORM_CAPACITY 1024u
 #define CONTROL_INTEGRATION_HTTP_HEADER_CAPACITY 8u
@@ -394,10 +393,7 @@ typedef struct control_http_state_s {
   int bootstrap_logout_revoked;
   int local_auth_ok;
   int local_auth_bad_secret_forbidden;
-  int acl_decision_allowed;
-  int acl_subscription_filter_allowed;
-  int acl_version_mismatch_denied;
-  int acl_bad_token_forbidden;
+  int retired_routes_rejected;
   int client_certificate_does_not_authenticate_rpc;
 } control_http_state_t;
 
@@ -561,11 +557,6 @@ static int control_test_seed_store(const char *database_path, char *secret_base6
   flowie_control_generated_credential_t generated = FLOWIE_CONTROL_GENERATED_CREDENTIAL_INIT;
   flowie_control_role_create_command_t role = FLOWIE_CONTROL_ROLE_CREATE_COMMAND_INIT;
   flowie_control_user_role_add_command_t assignment = FLOWIE_CONTROL_USER_ROLE_ADD_COMMAND_INIT;
-  flowie_control_acl_document_t rule_document = FLOWIE_CONTROL_ACL_DOCUMENT_INIT;
-  flowie_control_policy_subject_rule_put_command_t rule =
-      FLOWIE_CONTROL_POLICY_SUBJECT_RULE_PUT_COMMAND_INIT;
-  flowie_control_policy_publish_command_t publish = FLOWIE_CONTROL_POLICY_PUBLISH_COMMAND_INIT;
-  flowie_control_policy_publish_result_t published = FLOWIE_CONTROL_POLICY_PUBLISH_RESULT_INIT;
   flowie_control_config_t config = FLOWIE_CONTROL_CONFIG_INIT;
   uint64_t revision = 0u;
   int rc;
@@ -653,32 +644,6 @@ static int control_test_seed_store(const char *database_path, char *secret_base6
     revision = result.revision;
   }
   if (rc == SALTS_OK) {
-    static const char rule_text[] = "user admin-a allow {\n"
-                                    "  read topic root-a/groups/operators/devices/+/heartbeat\n"
-                                    "}";
-    rc = flowie_control_acl_parse(rule_text, sizeof(rule_text) - 1u, &rule_document);
-    rule.domain_id = "root-a";
-    rule.ordinal = 10u;
-    rule.document = &rule_document;
-    rule.actor = "bootstrap";
-    rule.request_id = "integration-policy-rule";
-    rule.expected_revision = revision;
-    rule.occurred_at = 6u;
-    result = (flowie_control_command_result_t)FLOWIE_CONTROL_COMMAND_RESULT_INIT;
-    if (rc == SALTS_OK) rc = flowie_control_store_policy_subject_rule_put(store, &rule, &result);
-    revision = result.revision;
-  }
-  if (rc == SALTS_OK) {
-    publish.domain_id = "root-a";
-    publish.actor = "bootstrap";
-    publish.request_id = "integration-policy-publish";
-    publish.expected_revision = revision;
-    publish.occurred_at = 7u;
-    publish.expires_at = CONTROL_INTEGRATION_POLICY_EXPIRES_AT;
-    rc = flowie_control_store_policy_publish(store, &publish, &published);
-    revision = published.revision;
-  }
-  if (rc == SALTS_OK) {
     user = (flowie_control_user_create_command_t)FLOWIE_CONTROL_USER_CREATE_COMMAND_INIT;
     user.domain_id = "root-a";
     user.principal_id = "integration-broker";
@@ -719,18 +684,6 @@ static int control_test_seed_store(const char *database_path, char *secret_base6
     revision = result.revision;
   }
   if (rc == SALTS_OK) {
-    role = (flowie_control_role_create_command_t)FLOWIE_CONTROL_ROLE_CREATE_COMMAND_INIT;
-    role.domain_id = "root-a";
-    role.role_id = FLOWIE_CONTROL_SERVICE_ROLE_ACL_CLIENT;
-    role.actor = "bootstrap";
-    role.request_id = "integration-acl-role";
-    role.expected_revision = revision;
-    role.occurred_at = 11u;
-    result = (flowie_control_command_result_t)FLOWIE_CONTROL_COMMAND_RESULT_INIT;
-    rc = flowie_control_store_role_create(store, &role, &result);
-    revision = result.revision;
-  }
-  if (rc == SALTS_OK) {
     assignment = (flowie_control_user_role_add_command_t)FLOWIE_CONTROL_USER_ROLE_ADD_COMMAND_INIT;
     assignment.domain_id = "root-a";
     assignment.principal_id = "integration-broker";
@@ -742,18 +695,6 @@ static int control_test_seed_store(const char *database_path, char *secret_base6
     result = (flowie_control_command_result_t)FLOWIE_CONTROL_COMMAND_RESULT_INIT;
     rc = flowie_control_store_user_role_add(store, &assignment, &result);
     revision = result.revision;
-  }
-  if (rc == SALTS_OK) {
-    assignment = (flowie_control_user_role_add_command_t)FLOWIE_CONTROL_USER_ROLE_ADD_COMMAND_INIT;
-    assignment.domain_id = "root-a";
-    assignment.principal_id = "integration-broker";
-    assignment.role_id = FLOWIE_CONTROL_SERVICE_ROLE_ACL_CLIENT;
-    assignment.actor = "bootstrap";
-    assignment.request_id = "integration-acl-assignment";
-    assignment.expected_revision = revision;
-    assignment.occurred_at = 13u;
-    result = (flowie_control_command_result_t)FLOWIE_CONTROL_COMMAND_RESULT_INIT;
-    rc = flowie_control_store_user_role_add(store, &assignment, &result);
   }
   flowie_control_store_destroy(store);
   return rc;
@@ -819,48 +760,6 @@ done:
   return response;
 }
 
-static http_response_t *control_test_acl_request(const control_http_state_t *state,
-                                                 const char *cert_path, const char *key_path,
-                                                 const char *token, uint64_t policy_version,
-                                                 const char *access, const char *topic) {
-  http_client_t *client = NULL;
-  http_response_t *response = NULL;
-  cnet_tls_client_config tls = {0};
-  const char *headers[4];
-  char authorization[128];
-  char body[2048];
-  int body_size;
-  if (!state || !state->base_url || !token || !access || !topic ||
-      snprintf(authorization, sizeof(authorization), "Authorization: Bearer %s", token) <= 0)
-    return NULL;
-  body_size = snprintf(body, sizeof(body),
-                       "{\"version\":4,\"access\":\"%s\",\"topic\":\"%s\","
-                       "\"username\":\"admin-a\",\"client_id\":\"integration-client\","
-                       "\"principal\":{\"id\":\"admin-a\",\"type\":\"operator\","
-                       "\"domain\":\"root-a\",\"expires_at\":%llu,\"policy_version\":%llu,"
-                       "\"roles\":[],\"groups\":[]}}",
-                       access, topic, (unsigned long long)CONTROL_INTEGRATION_POLICY_EXPIRES_AT,
-                       (unsigned long long)policy_version);
-  if (body_size <= 0 || (size_t)body_size >= sizeof(body)) return NULL;
-  headers[0] = "Content-Type: application/json";
-  headers[1] = authorization;
-  headers[2] = "X-Flowie-Service-Id: integration-broker";
-  headers[3] = "X-Flowie-Service-Domain: root-a";
-  client = http_client_create(state->base_url);
-  if (!client) return NULL;
-  http_client_set_timeout(client, CONTROL_INTEGRATION_REQUEST_TIMEOUT_MS);
-  tls.size = sizeof(tls);
-  tls.ca_file = state->ca_path;
-  tls.cert_file = cert_path;
-  tls.key_file = key_path;
-  if (http_client_set_tls_client_config(client, &tls) != SALTS_OK) goto done;
-  response = http_request(client, HTTP_POST, "/v4/acl/check", headers, 4, body, (size_t)body_size);
-done:
-  memset(body, 0, sizeof(body));
-  http_client_destroy(client);
-  return response;
-}
-
 static http_response_t *control_test_auth_request(const control_http_state_t *state,
                                                   const char *secret_base64) {
   const char *headers[] = {
@@ -885,7 +784,7 @@ static http_response_t *control_test_auth_request(const control_http_state_t *st
   tls.size = sizeof(tls);
   tls.ca_file = state->ca_path;
   if (http_client_set_tls_client_config(client, &tls) != SALTS_OK) goto done;
-  response = http_request(client, HTTP_POST, "/v4/authenticate", headers,
+  response = http_request(client, HTTP_POST, "/identity/authenticate", headers,
                           (int)(sizeof(headers) / sizeof(headers[0])), body, (size_t)body_size);
 done:
   memset(body, 0, sizeof(body));
@@ -1404,7 +1303,7 @@ static void control_test_http_task(void *arg) {
         response->body && strstr(response->body, "\"authenticated\":true") != NULL) {
       state->ready = 1;
       state->local_auth_ok = strstr(response->body, "\"domain\":\"root-a\"") != NULL &&
-                             strstr(response->body, "\"policy_version\":1") != NULL;
+                             strstr(response->body, "\"policy_version\"") == NULL;
       http_response_free(response);
       response = NULL;
       break;
@@ -1429,38 +1328,23 @@ static void control_test_http_task(void *arg) {
       response && response->status_code == 403 && response->error_code == HTTP_ERROR_NONE;
   http_response_free(response);
 
-  response = control_test_acl_request(state, NULL, NULL, CONTROL_INTEGRATION_SERVICE_TOKEN, 1u,
-                                      "connect", "root-a");
-  state->acl_decision_allowed = response && response->status_code == 200 &&
-                                response->error_code == HTTP_ERROR_NONE && response->body &&
-                                strstr(response->body, "\"version\":4") != NULL &&
-                                strstr(response->body, "\"allowed\":true") != NULL &&
-                                strstr(response->body, "\"reason\":\"allow_rule\"") != NULL &&
-                                strstr(response->body, "\"policy_version\":1") != NULL &&
-                                strstr(response->body, "\"principal\"") == NULL;
-  http_response_free(response);
-
-  response = control_test_acl_request(state, NULL, NULL, CONTROL_INTEGRATION_SERVICE_TOKEN, 1u,
-                                      "read", "root-a/groups/operators/devices/+/heartbeat");
-  state->acl_subscription_filter_allowed =
-      response && response->status_code == 200 && response->error_code == HTTP_ERROR_NONE &&
-      response->body && strstr(response->body, "\"allowed\":true") != NULL &&
-      strstr(response->body, "\"reason\":\"allow_rule\"") != NULL;
-  http_response_free(response);
-
-  response = control_test_acl_request(state, NULL, NULL, CONTROL_INTEGRATION_SERVICE_TOKEN, 2u,
-                                      "connect", "root-a");
-  state->acl_version_mismatch_denied =
-      response && response->status_code == 200 && response->error_code == HTTP_ERROR_NONE &&
-      response->body && strstr(response->body, "\"allowed\":false") != NULL &&
-      strstr(response->body, "\"reason\":\"policy_version_mismatch\"") != NULL &&
-      strstr(response->body, "\"policy_version\":2") != NULL;
-  http_response_free(response);
-
-  response = control_test_acl_request(state, NULL, NULL, "wrong", 1u, "connect", "root-a");
-  state->acl_bad_token_forbidden =
-      response && response->status_code == 403 && response->error_code == HTTP_ERROR_NONE;
-  http_response_free(response);
+  http_client_t *client = http_client_create(state->base_url);
+  if (client) {
+    cnet_tls_client_config tls = {.size = sizeof(tls), .ca_file = state->ca_path};
+    if (http_client_set_tls_client_config(client, &tls) == SALTS_OK) {
+      static const char *const retired_routes[] = {"/v4/authenticate", "/v4/acl/check"};
+      state->retired_routes_rejected = 1;
+      for (size_t i = 0; i < sizeof(retired_routes) / sizeof(retired_routes[0]); ++i) {
+        response = http_post_json(client, retired_routes[i], "{}");
+        state->retired_routes_rejected &= response && response->status_code == 404;
+        http_response_free(response);
+      }
+      response = http_request(client, HTTP_GET, "/v2/control/dashboard/acls", NULL, 0, NULL, 0);
+      state->retired_routes_rejected &= response && response->status_code == 404;
+      http_response_free(response);
+    }
+    http_client_destroy(client);
+  }
 
   response = control_test_request(state, state->unknown_cert_path, state->unknown_key_path,
                                   CONTROL_INTEGRATION_STATUS_RPC_BODY);
@@ -1520,7 +1404,7 @@ static int control_test_run_network_gate(void) {
   http_state.unknown_cert_path = material.unknown_cert_path;
   http_state.unknown_key_path = material.unknown_key_path;
   http_state.secret_base64 = secret_base64;
-  failure_stage = "complete HTTPS ACL requests";
+  failure_stage = "complete Control identity and management requests";
   control_test_http_task(&http_state);
   if (http_state.ready && http_state.unauthenticated_rpc_forbidden && http_state.session_rpc_ok &&
       http_state.dashboard_htmx_ok && http_state.dashboard_csrf_rejected &&
@@ -1529,9 +1413,8 @@ static int control_test_run_network_gate(void) {
       http_state.bootstrap_password_change_ok && http_state.bootstrap_session_revoked &&
       http_state.bootstrap_old_password_rejected && http_state.bootstrap_new_password_ok &&
       http_state.bootstrap_logout_revoked && http_state.local_auth_ok &&
-      http_state.local_auth_bad_secret_forbidden && http_state.acl_decision_allowed &&
-      http_state.acl_subscription_filter_allowed && http_state.acl_version_mismatch_denied &&
-      http_state.acl_bad_token_forbidden && http_state.client_certificate_does_not_authenticate_rpc)
+      http_state.local_auth_bad_secret_forbidden && http_state.retired_routes_rejected &&
+      http_state.client_certificate_does_not_authenticate_rpc)
     rc = SALTS_OK;
 
 cleanup:
@@ -1544,7 +1427,7 @@ cleanup:
                   "bootstrap-session-revoke=%d bootstrap-old-password=%d "
                   "bootstrap-new-password=%d bootstrap-logout-revoke=%d "
                   "local-auth=%d local-auth-bad=%d "
-                  "acl=%d acl-filter=%d acl-miss=%d acl-token=%d client-cert-rpc=%d\n",
+                  "retired-routes=%d client-cert-rpc=%d\n",
                   failure_stage, http_state.ready, http_state.unauthenticated_rpc_forbidden,
                   http_state.session_rpc_ok, http_state.dashboard_htmx_ok,
                   http_state.dashboard_csrf_rejected, http_state.dashboard_write_ok,
@@ -1553,9 +1436,7 @@ cleanup:
                   http_state.bootstrap_session_revoked, http_state.bootstrap_old_password_rejected,
                   http_state.bootstrap_new_password_ok, http_state.bootstrap_logout_revoked,
                   http_state.local_auth_ok, http_state.local_auth_bad_secret_forbidden,
-                  http_state.acl_decision_allowed, http_state.acl_subscription_filter_allowed,
-                  http_state.acl_version_mismatch_denied, http_state.acl_bad_token_forbidden,
-                  http_state.client_certificate_does_not_authenticate_rpc);
+                  http_state.retired_routes_rejected, http_state.client_certificate_does_not_authenticate_rpc);
   }
   if (process) {
     if (process_poll(process, &process_result) == SALTS_EBUSY) {

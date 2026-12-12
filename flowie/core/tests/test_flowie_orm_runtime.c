@@ -1,4 +1,4 @@
-#include "flowie_orm_flow_internal.h"
+#include "orm_flow.h"
 #include "tinytest.h"
 
 #include <string.h>

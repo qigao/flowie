@@ -1,4 +1,4 @@
-#include "flowie_cluster_internal.h"
+#include "cluster.h"
 
 #include "tinytest.h"
 #include <core/error.h>

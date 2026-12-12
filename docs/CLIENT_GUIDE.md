@@ -3,31 +3,18 @@
 Flowie Client 是回调驱动的 C MQTT client。它支持 MQTT 3.1、3.1.1、5，以及 TCP、TLS、WS、WSS。
 client 自己拥有 worker thread、有界 command queue，以及 TCP/TLS 所需的 CNet client 或 WS/WSS 所需的 CHTTP WebSocket client；调用方不需要驱动 event loop。
 
-## 1. CMake 接入
+## 1. Slate 接入
 
-安装 Flowie 后：
-
-```cmake
-cmake_minimum_required(VERSION 3.25)
-project(flowie_client_example C)
-
-find_package(Flowie CONFIG REQUIRED)
-
-add_executable(flowie_client_example main.c)
-target_link_libraries(flowie_client_example PRIVATE
-    Flowie::Client
-)
-```
-
-仓库内构建目标：
+从安装目录的 `share/slate/flowie_client/pkg.json` 导入客户端包，并在应用的 `private.deps`
+中声明 `flowie_client`。完整配置见[根 README](../README.md#consume-the-installed-sdk)。
 
 ```powershell
-cmake --build --preset native-release-user --target flowie_client
+slate build --preset release --target flowie_client
 ```
 
-公开头文件是 `flowie_mqtt_client.h`。所有配置结构必须从对应 `*_INIT` 宏初始化。
+公开头文件是 `mqtt_client.h`。所有配置结构必须从对应 `*_INIT` 宏初始化。
 
-`flowie_mqtt_publish` 是 CMake 构建中的单次 MQTT 5 mTLS 发布工具。按顺序传入主机、端口、CA 路径、客户端证书路径、私钥路径、认证主体、Client ID 和 Topic，通过标准输入传入最多 4096 字节的命令。工具使用 QoS 1，打印 `PUBACK` 及 MQTT 原因码，或打印 `ERROR` 及 Flowie 状态。发布被拒绝或 I/O 失败时以非零状态退出。PUBACK 表示 Broker 的协议回应，调用方需要通过自己的设备回执确认业务结果。
+`flowie_mqtt_publish` 是 Slate 构建中的单次 MQTT 5 mTLS 发布工具。按顺序传入主机、端口、CA 路径、客户端证书路径、私钥路径、认证主体、Client ID 和 Topic，通过标准输入传入最多 4096 字节的命令。工具使用 QoS 1，打印 `PUBACK` 及 MQTT 原因码，或打印 `ERROR` 及 Flowie 状态。发布被拒绝或 I/O 失败时以非零状态退出。PUBACK 表示 Broker 的协议回应，调用方需要通过自己的设备回执确认业务结果。
 `stream_recv_buffer_bytes`、`socket_recv_buffer_bytes` 和 `socket_send_buffer_bytes` 的层次、
 默认值与内存预算见 [Flowie 架构说明](ARCHITECTURE.md)。
 其中 `stream_recv_buffer_bytes` 是 MQTT 解码缓存硬上限；两个 `socket_*_buffer_bytes` 会经
@@ -39,7 +26,7 @@ CNet 应用于 TCP/TLS，或经 CHTTP WebSocket 配置应用于 WS/WSS。socket 
 下面程序连接 MQTT 5 broker，订阅 `demo/#`，发布一条 QoS 1 消息，并在主线程等待用户退出。
 
 ```c
-#include "flowie_mqtt_client.h"
+#include "mqtt_client.h"
 #include <core/error.h>
 
 #include <stdio.h>
@@ -146,7 +133,7 @@ MQTT 5 示例不需要逐包填写版本。
 只在兼容旧 broker 时选择 MQTT 3.1：
 
 ```c
-#include "flowie_mqtt_client.h"
+#include "mqtt_client.h"
 #include <core/error.h>
 
 int flowie_create_mqtt311(const flowie_mqtt_client_config_t *config,
@@ -313,18 +300,16 @@ MQTT 5 成功 CONNACK 中的 Maximum Packet Size、Maximum QoS、Retain Availabl
 
 ## 10. 空闲 CPU 与独立入站测量
 
-Linux 可启用正式 CTest benchmark，使用与产品相同的 Release preset 和 SDK：
+Linux 的 `benchmark` 预设使用产品 Release 配置和 SDK。
 
 ```sh
-cmake --preset gcc-release-user -DBUILD_TESTS=OFF -DBUILD_TESTING=OFF -DFLOWIE_BUILD_TESTS=OFF -DBUILD_BENCHMARKS=ON -DFLOWIE_BUILD_BENCHMARKS=ON
-cmake --build --preset gcc-release-user --parallel 2
-ctest --preset gcc-release-user --no-tests=error -V -R '^benchmark_flowie_mqtt_progress$'
+slate test --preset benchmark --target benchmark_flowie_mqtt_progress
 ```
 
 `-LE '^$'` 覆盖普通测试预设对 `benchmark` label 的排除。测试入口为
 [benchmark_flowie_mqtt_progress.c](../flowie/client/tests/benchmark_flowie_mqtt_progress.c)，
 发送端为单独启动的
-[flowie_mqtt_progress_peer.c](../flowie/client/tests/flowie_mqtt_progress_peer.c)。
+[mqtt_progress_peer.c](../flowie/client/tests/mqtt_progress_peer.c)。
 不需要外部 broker，TLS/WSS 使用既有测试 CA 并保持证书及主机名验证。
 
 - TCP、TLS、WS、WSS 各执行 3 轮。每轮先记录 1 秒无 client 的进程 CPU 对照，

@@ -28,7 +28,7 @@ jobs:
         run: |
           import json, os, re, subprocess
           from pathlib import Path
-          version = json.loads(Path("vcpkg.json").read_text(encoding="utf-8"))["version-semver"]
+          version = json.loads(Path("slate.json").read_text(encoding="utf-8"))["version"]
           if not re.fullmatch(r"\d+\.\d+\.\d+", version):
               raise ValueError("Expected an exact Flowie version")
           tag = "v" + version

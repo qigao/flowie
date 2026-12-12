@@ -2,8 +2,7 @@
 
 ## 状态
 
-已被 [ADR_HTTPS_AUTH_SERVICE.md](ADR_HTTPS_AUTH_SERVICE.md) 取代。以下内容只记录旧 bundle
-方案，不是当前 Broker/Control 接口契约；现行实现使用 `POST /v4/acl/check` 返回逐请求 decision。
+历史方案。现行网关从激活的 [Domain Release](ADR_DOMAIN_RELEASE.md) 加载签名 ACL。
 
 ## 背景
 

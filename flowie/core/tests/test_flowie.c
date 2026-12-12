@@ -1,6 +1,6 @@
 #include "flowie.h"
-#include "flowie_security_internal.h"
-#include "flowie_session_internal.h"
+#include "security/security.h"
+#include "session.h"
 
 #include "tinytest.h"
 #include <core/error.h>

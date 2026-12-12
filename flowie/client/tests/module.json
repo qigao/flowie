@@ -1,40 +1,61 @@
 {
   "targets": {
     "test_flowie_mqtt_client": {
+      "when": {"os": ["windows", "linux", "macos"]},
       "kind": "executable",
       "sources": {
         "files": ["test_flowie_mqtt_client_transport.c"]
       },
       "private": {
-        "deps": ["flowie_client", "flowie_protocol", "flowie_connection", "salts_core", "salts_tinytest", "gmssl"],
-        "includeDirs": ["$root/tests/support"],
-        "libs": ["ws2_32"]
+        "deps": ["flowie_client", "flowie_protocol", "flowie_connection", "salts", "tinytest", "gmssl"],
+        "includeDirs": ["$root/tests/support"]
       },
+      "variants": [
+        {
+          "when": {
+            "os": "windows"
+          },
+          "private": {
+            "libs": ["ws2_32"]
+          }
+        }
+      ],
       "test": {
         "labels": ["flowie", "flowie-release", "mqtt", "client", "mqtt-security", "mqtt-negative"]
       }
     },
     "test_flowie_mqtt_client_contracts": {
+      "when": {"os": ["windows", "linux", "macos"]},
       "kind": "executable",
       "sources": {
         "files": ["test_flowie_mqtt_client_contracts.c"]
       },
       "private": {
-        "deps": ["flowie_client", "flowie_protocol", "flowie_connection", "salts_core", "salts_tinytest", "gmssl"],
-        "includeDirs": ["$root/tests/support"],
-        "libs": ["ws2_32"]
+        "deps": ["flowie_client", "flowie_protocol", "flowie_connection", "salts", "tinytest", "gmssl"],
+        "includeDirs": ["$root/tests/support"]
       },
+      "variants": [
+        {
+          "when": {
+            "os": "windows"
+          },
+          "private": {
+            "libs": ["ws2_32"]
+          }
+        }
+      ],
       "test": {
         "labels": ["flowie", "flowie-release", "mqtt", "client", "mqtt-security", "mqtt-negative", "lifetime"],
         "timeout": 60
       }
     },
     "flowie_client_close_fault": {
+      "when": {"os": ["windows", "linux", "macos"]},
       "kind": "shared",
       "outputPrefix": "lib",
       "testOnly": true,
       "sources": {
-        "files": ["../src/flowie_mqtt_client.c"]
+        "files": ["../src/mqtt_client.c"]
       },
       "public": {
         "includeDirs": ["../include", "../../protocol/include"]
@@ -45,26 +66,174 @@
           "FLOWIE_MQTT_CLIENT_BUILD": null,
           "FLOWIE_CLIENT_FAULT_TEST": null
         },
-        "deps": ["flowie_protocol", "salts_core", "cmeta_cstl", "salts_cnet", "chttp_client", "monocypher"]
+        "deps": ["flowie_protocol", "salts", "cmeta_cstl", "cnet", "chttp_client", "monocypher"]
       }
     },
     "test_flowie_mqtt_client_close_full": {
+      "when": {"os": ["windows", "linux", "macos"]},
       "kind": "executable",
       "sources": {
         "files": ["test_flowie_mqtt_client_transport.c"]
       },
       "private": {
-        "deps": ["flowie_client_close_fault", "flowie_protocol", "flowie_connection", "salts_core", "salts_tinytest", "gmssl"],
+        "deps": [
+          "flowie_client_close_fault",
+          "flowie_protocol",
+          "flowie_connection",
+          "salts",
+          "tinytest",
+          "gmssl"
+        ],
         "includeDirs": ["$root/tests/support"],
         "defines": {
           "FLOWIE_CLIENT_FAULT_TEST": null
-        },
-        "libs": ["ws2_32"]
+        }
       },
+      "variants": [
+        {
+          "when": {
+            "os": "windows"
+          },
+          "private": {
+            "libs": ["ws2_32"]
+          }
+        }
+      ],
       "test": {
         "labels": ["flowie", "flowie-release", "mqtt", "client", "fault-injection", "lifetime"],
         "timeout": 60
       }
+    },
+    "test_flowie_mqtt_client_live": {
+      "kind": "executable",
+      "when": {
+        "config": "mqtt-live"
+      },
+      "sources": {
+        "files": ["test_flowie_mqtt_client_live.c"]
+      },
+      "private": {
+        "deps": ["flowie_client", "flowie_protocol", "salts", "tinytest"]
+      },
+      "test": {
+        "labels": ["flowie", "mqtt", "client", "integration", "mqtt-public-live", "external-smoke"],
+        "timeout": 120
+      },
+      "variants": [
+        {
+          "when": {
+            "os": "windows"
+          },
+          "private": {
+            "libs": ["ws2_32"]
+          }
+        }
+      ]
+    },
+    "test_flowie_mqtt_client_fixed_interop": {
+      "kind": "executable",
+      "when": {
+        "config": "fixed-interop"
+      },
+      "sources": {
+        "files": ["test_flowie_mqtt_client_live.c"]
+      },
+      "private": {
+        "deps": ["flowie_client", "flowie_protocol", "salts", "tinytest"],
+        "defines": {
+          "FLOWIE_MQTT_FIXED_INTEROP": "1",
+          "FLOWIE_MQTT_FIXED_BROKER_NAME": "\"${env:FLOWIE_MQTT_FIXED_BROKER_NAME}\"",
+          "FLOWIE_MQTT_FIXED_HOST": "\"${env:FLOWIE_MQTT_FIXED_HOST}\"",
+          "FLOWIE_MQTT_FIXED_TCP_PORT": "${env:FLOWIE_MQTT_FIXED_TCP_PORT}",
+          "FLOWIE_MQTT_FIXED_TLS_PORT": "${env:FLOWIE_MQTT_FIXED_TLS_PORT}",
+          "FLOWIE_MQTT_FIXED_WS_PORT": "${env:FLOWIE_MQTT_FIXED_WS_PORT}",
+          "FLOWIE_MQTT_FIXED_WSS_PORT": "${env:FLOWIE_MQTT_FIXED_WSS_PORT}",
+          "FLOWIE_MQTT_FIXED_WS_PATH": "\"${env:FLOWIE_MQTT_FIXED_WS_PATH}\"",
+          "FLOWIE_MQTT_FIXED_SUPPORT_31": "${env:FLOWIE_MQTT_FIXED_SUPPORT_31}",
+          "FLOWIE_MQTT_FIXED_SUPPORT_31_WS": "${env:FLOWIE_MQTT_FIXED_SUPPORT_31_WS}",
+          "FLOWIE_MQTT_FIXED_CA_FILE": "\"${envPath:FLOWIE_MQTT_FIXED_CA_FILE}\""
+        }
+      },
+      "test": {
+        "labels": ["flowie", "flowie-release", "mqtt-interop", "mqtt-fixed-interop", "mqtt-persistence"],
+        "timeout": 300
+      },
+      "variants": [
+        {
+          "when": {
+            "os": "windows"
+          },
+          "private": {
+            "libs": ["ws2_32"]
+          }
+        }
+      ]
+    },
+    "flowie_mqtt_fixed_mqtt31_capability": {
+      "kind": "header_only",
+      "when": {
+        "config": "fixed-interop"
+      },
+      "test": {
+        "tool": "python",
+        "args": [
+          "-c",
+          "import sys; print((\"SUPPORTED\" if int(sys.argv[1]) else \"SKIP\") + \": MQTT 3.1 TCP/TLS\")",
+          "${env:FLOWIE_MQTT_FIXED_SUPPORT_31}"
+        ],
+        "labels": ["flowie", "flowie-release", "mqtt-interop", "mqtt-fixed-interop"]
+      }
+    },
+    "flowie_mqtt_fixed_mqtt31_ws_capability": {
+      "kind": "header_only",
+      "when": {
+        "config": "fixed-interop"
+      },
+      "test": {
+        "tool": "python",
+        "args": [
+          "-c",
+          "import sys; print((\"SUPPORTED\" if int(sys.argv[1]) else \"SKIP\") + \": MQTT 3.1 WS/WSS\")",
+          "${env:FLOWIE_MQTT_FIXED_SUPPORT_31_WS}"
+        ],
+        "labels": ["flowie", "flowie-release", "mqtt-interop", "mqtt-fixed-interop"]
+      }
+    },
+    "flowie_mqtt_progress_peer": {
+      "kind": "executable",
+      "when": {
+        "os": "linux",
+        "config": "benchmark"
+      },
+      "sources": {
+        "files": ["mqtt_progress_peer.c"]
+      },
+      "private": {
+        "includeDirs": ["$root/tests/support"],
+        "deps": ["flowie_connection", "flowie_protocol", "salts"]
+      }
+    },
+    "benchmark_flowie_mqtt_progress": {
+      "kind": "executable",
+      "when": {
+        "config": "benchmark",
+        "os": "linux"
+      },
+      "sources": {
+        "files": ["benchmark_flowie_mqtt_progress.c"]
+      },
+      "private": {
+        "deps": ["flowie_client", "flowie_protocol", "salts", "tinytest"],
+        "includeDirs": ["$root/tests/support"],
+        "defines": {
+          "FLOWIE_PROGRESS_PEER_PATH": "\"$builddir/bin/flowie_mqtt_progress_peer\""
+        }
+      },
+      "test": {
+        "labels": ["benchmark", "flowie", "mqtt", "client", "poll-wake"],
+        "timeout": 240
+      },
+      "runtimeDeps": ["flowie_mqtt_progress_peer"]
     }
   }
 }

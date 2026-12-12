@@ -4,12 +4,6 @@ on:
   push:
     branches: ['**']
     paths-ignore:
-      - "cmake/**"
-      - "CMakeLists.txt"
-      - "**/CMakeLists.txt"
-      - ".cmake-format"
-      - "**.cmake"
-      - "**.json"
       - "docs/**"
       - "**/docs/**"
       - "**.[mM][dD]"
@@ -19,7 +13,10 @@ on:
     branches: [master]
     paths:
       - "Dockerfile"
-      - "presets/**"
+      - ".dockerignore"
+      - "slate.json"
+      - ".env.example"
+      - "slates/**"
       - "tools/**"
       - "vendor/**"
       - "flowie/**"
@@ -27,9 +24,6 @@ on:
       - "deploy/**"
       - "interop/**"
       - ".github/workflows/**"
-      - "!**/CMakeLists.txt"
-      - "!**.cmake"
-      - "!**.json"
       - "!**/docs/**"
       - "!**.[mM][dD]"
       - "!**.[rR][sS][tT]"

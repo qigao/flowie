@@ -1,13 +1,14 @@
 #include <chttp_app/application.h>
 
-#include "flowie_server_runtime_internal.h"
-#include "flowie_server_turbodb_config_internal.h"
-#include "flowie_rulesforge_package_internal.h"
-#include "flowie_control_test_turbodb.h"
-#include "flowie_release_network_fixture.h"
+#include "server_runtime.h"
+#include "server_turbodb_config.h"
+#include "rulesforge_package.h"
+#include "control_test_turbodb.h"
+#include "release_network_fixture.h"
 #include "tinytest.h"
 #include "tls_test_support.h"
 #include <core/error_codes.h>
+#include <core/uuid.h>
 #include <crypto/sm2_x509.h>
 #include <file/fs.h>
 #include <json_parser.h>
@@ -96,7 +97,7 @@ int server_test_identity_authenticate(void *self, const chttp_invocation *invoca
   const int size = snprintf(response, sizeof(response),
       "{\"version\":3,\"authenticated\":true,\"principal\":{\"id\":\"writer\",\"type\":\"device\","
       "\"domain\":\"%s\",\"auth_method\":\"password\",\"scope\":\"self\",\"roles\":[],"
-      "\"groups\":[],\"expires_at\":0,\"policy_version\":42}}", mode ? "elsewhere" : "device-a");
+      "\"groups\":[],\"expires_at\":0}}", mode ? "elsewhere" : "device-a");
   return chttp_invocation_respond(invocation, 200u, "application/json", response, (size_t)size);
 }
 
@@ -135,7 +136,7 @@ static int server_test_identity_start(server_test_identity_t *auth, const test_r
   const cnet_tls_server_config tls = {.size = sizeof(tls),
       .cert_file = https->files[TEST_RELEASE_TLS_SERVER_CERT],
       .key_file = https->files[TEST_RELEASE_TLS_SERVER_KEY]};
-  const chttp_action actions[] = {CHTTP_POST("/v4/authenticate", server_test_identity_authenticate),
+  const chttp_action actions[] = {CHTTP_POST("/identity/authenticate", server_test_identity_authenticate),
       CHTTP_POST(FLOWIE_RELEASE_ACCESS_PATH, server_test_package_authorize)};
   const chttp_controller controller = {.component_id = "FlowieTestIdentity",
       .receiver = cmeta_reflected_data(server_test_identity_t), .actions = actions, .action_count = 2u};
@@ -163,7 +164,7 @@ static const char rulesforge_test_rfl[] =
     "rule \"Dispatch window amount\"\n"
     "when\n"
     "  $amount: WindowAmount(result > 0) from accumulate(\n"
-    "    $order: Order() over window:time(100) from entry-point \"orders\", sum($order.amount))\n"
+    "    $order: Order() over window:time(100ms) from entry-point \"orders\", sum($order.amount))\n"
     "then\n"
     "  call \"pricing.calculate\"($amount.result) into $price\n"
     "  if ($price.total > 30.0) { insert Delivery { sink = \"alerts\", body = \"high\" } }\n"
@@ -174,7 +175,7 @@ static const char rulesforge_test_schema[] =
     "message Order { double amount; double total; bool done; }\n"
     "message Price { double total; }\n";
 static const char rulesforge_test_toad[] =
-    "func calculate(amount) { return map {total: amount + 5}; };\nexport(\"calculate\");\n";
+    "function calculate(amount) { return map {total: amount + 5}; };\nexport(\"calculate\");\n";
 static const char rulesforge_test_acl[] = "user writer allow {\n  readwrite topic device-a/event\n}";
 
 static int rulesforge_test_pack(const char *descriptor, const test_release_asset_t *extra, const char *acl,
@@ -223,7 +224,7 @@ static int rulesforge_test_pack(const char *descriptor, const test_release_asset
     return SALTS_EIO;
   used = test_tar_manifest(tar, used, text, signature, signature_size);
   static uint8_t compressed[sizeof(tar) * 2u];
-  const int rc = zstd_compress(compressed, sizeof(compressed), size, tar, used, 0);
+  const int rc = test_release_compress(compressed, sizeof(compressed), size, tar, used);
   if (rc == SALTS_OK) *out = compressed;
   return rc;
 }
@@ -406,14 +407,14 @@ spec("Flowie signed RulesForge package preparation") {
   }
 
 #ifdef _WIN32
-#define TEST_RULESFORGE_PROVIDER "librulesforge_toad.dll"
+#define TEST_RULESFORGE_PROVIDER "rulesforge_toad.dll"
 #elif defined(__APPLE__)
 #define TEST_RULESFORGE_PROVIDER "librulesforge_toad.dylib"
 #else
 #define TEST_RULESFORGE_PROVIDER "librulesforge_toad.so"
 #endif
 #define TEST_RULESFORGE_PROGRAM_FIELDS \
-    "\"rules\":\"pricing.rfl\",\"signatures\":\"order.schema\",\"mode\":\"interpreter\"," \
+    "\"rules\":\"pricing.rfl\",\"signatures\":\"order.schema\"," \
     "\"modules\":[{\"name\":\"pricing\",\"path\":\"pricing.toad\"}]," \
     "\"bindings\":[{\"name\":\"pricing.calculate\",\"module\":\"pricing\",\"function\":\"calculate\"," \
     "\"parameters\":[\"double\"],\"result\":\"Price\"}]," \
@@ -431,7 +432,9 @@ spec("Flowie signed RulesForge package preparation") {
         {"{\"provider\":\"" TEST_RULESFORGE_PROVIDER "\",\"prov\\u0069der\":\"external.so\","
          TEST_RULESFORGE_PROGRAM_FIELDS "}", NULL},
         {"{\"provider\":\"" TEST_RULESFORGE_PROVIDER "\",\"mode\":\"interpreter\","
-        "\"rules\":\"pricing.rfl\",\"signatures\":\"order.schema\",\"modules\":["
+         TEST_RULESFORGE_PROGRAM_FIELDS "}", NULL},
+        {"{\"provider\":\"" TEST_RULESFORGE_PROVIDER "\","
+         "\"rules\":\"pricing.rfl\",\"signatures\":\"order.schema\",\"modules\":["
         "{\"name\":\"pricing\",\"path\":\"" TEST_RULESFORGE_PROVIDER "\",\"path\":\"pricing.toad\"}]}", NULL},
         {TEST_RULESFORGE_PROGRAM, "rules/" TEST_RULESFORGE_PROVIDER}};
     char missing[4096], provider[4096];
@@ -478,13 +481,19 @@ spec("Flowie signed RulesForge package preparation") {
       flowie_rulesforge_batch_t batch = {0};
       check_equal(flowie_rulesforge_worker_push(worker, 200, "later", "orders", "Order", event,
           sizeof(event) - 1u, &batch), SALTS_OK);
+      check_equal(batch.output_count, 0u);
+      check_equal(flowie_rulesforge_worker_ack(worker, batch.id), SALTS_OK);
+      check_equal(flowie_rulesforge_worker_push(worker, 110, "earlier", "orders", "Order", event,
+          sizeof(event) - 1u, &batch), SALTS_OK);
+      check_equal(batch.output_count, 0u);
+      check_equal(flowie_rulesforge_worker_ack(worker, batch.id), SALTS_OK);
+      check_equal(flowie_rulesforge_worker_watermark(worker, 110, &batch), SALTS_OK);
       rulesforge_check_batch(&batch, "normal");
       check_equal(flowie_rulesforge_worker_ack(worker, batch.id), SALTS_OK);
-      check_equal(flowie_rulesforge_worker_push(worker, 100, "earlier", "orders", "Order", event,
-          sizeof(event) - 1u, &batch), SALTS_OK);
+      check_equal(flowie_rulesforge_worker_watermark(worker, 200, &batch), SALTS_OK);
       rulesforge_check_batch(&batch, "high");
       check_equal(flowie_rulesforge_worker_ack(worker, batch.id), SALTS_OK);
-      check_equal(flowie_rulesforge_worker_watermark(worker, 201, &batch), SALTS_OK);
+      check_equal(flowie_rulesforge_worker_watermark(worker, 210, &batch), SALTS_OK);
       check_equal(batch.expired, 1u);
       rulesforge_check_batch(&batch, "normal");
       check_equal(flowie_rulesforge_worker_ack(worker, batch.id), SALTS_OK);
@@ -575,7 +584,7 @@ spec("Flowie signed RulesForge package preparation") {
     check_equal(https.response.status_code, 503u);
     flowie_control_release_active_t current;
     int ready = 0;
-    check_equal(flowie_control_release_mqtt_status(mqtt, &current, &ready), SALTS_OK);
+    check_equal(flowie_control_release_mqtt_status(mqtt, &current, &ready, NULL), SALTS_OK);
     check_equal(current.generation, 1u);
     check_equal(ready, 1);
     check_equal(atomic_load(&processing_state.live), 1u);
@@ -600,7 +609,7 @@ spec("Flowie signed RulesForge package preparation") {
     check_equal(flowie_control_release_store_open(&database.config, &limits, &store), SALTS_OK);
     deployment.store = store;
     check_equal(flowie_control_release_mqtt_open(&deployment, &mqtt), SALTS_OK);
-    check_equal(flowie_control_release_mqtt_status(mqtt, &current, &ready), SALTS_OK);
+    check_equal(flowie_control_release_mqtt_status(mqtt, &current, &ready, NULL), SALTS_OK);
     check_equal(ready, 1);
     check_equal(current.generation, 2u);
     check_equal(memcmp(current.digest, replacement_digest, sizeof(current.digest)), 0);
@@ -615,6 +624,7 @@ typedef struct server_test_praktor_s {
   atomic_uint accepted;
   atomic_uint outputs;
   atomic_uint rejected_outputs;
+  atomic_uint invalid_outputs;
   atomic_int reject_output;
   atomic_int hold_output;
   int rulesforge;
@@ -654,7 +664,7 @@ int server_test_praktor_receive(void *self, const chttp_invocation *invocation) 
     const char *generation = chttp_server_request_header(request, "Flowie-Generation");
     const char *sink = chttp_server_request_header(request, "Flowie-Sink");
     const unsigned ordinal = atomic_load(&receiver->outputs);
-    const char *expected = ordinal == 1u ? "high" : "normal";
+    const char *expected = ordinal == 1u || ordinal == 5u ? "high" : "normal";
     unsigned status = 422u;
     if (request->peer_certificate_sha256 && !strcmp(request->peer_certificate_sha256, receiver->pin) &&
         domain && !strcmp(domain, "device-a") && digest && !strcmp(digest, receiver->digest) &&
@@ -667,6 +677,7 @@ int server_test_praktor_receive(void *self, const chttp_invocation *invocation) 
       if (status == 202u) atomic_fetch_add(&receiver->outputs, 1u);
       else atomic_fetch_add(&receiver->rejected_outputs, 1u);
     }
+    if (status == 422u) atomic_fetch_add(&receiver->invalid_outputs, 1u);
     return chttp_invocation_respond(invocation, status, NULL, NULL, 0u);
   }
   const int tar_matches = type && digest && strcmp(type, "application/x-tar") == 0 &&
@@ -697,6 +708,7 @@ static int server_test_praktor_start(server_test_praktor_t *receiver, const test
   atomic_init(&receiver->accepted, 0u);
   atomic_init(&receiver->outputs, 0u);
   atomic_init(&receiver->rejected_outputs, 0u);
+  atomic_init(&receiver->invalid_outputs, 0u);
   atomic_init(&receiver->reject_output, 0);
   atomic_init(&receiver->hold_output, 0);
   receiver->provider = (salts_configurator_provider_binding){sizeof(receiver->provider),
@@ -753,7 +765,8 @@ static int server_test_release_sign(const char *anchor_file, const char *leaf_fi
 }
 
 static int server_test_signed_pipeline(const char *anchor_file, const char *leaf_file,
-    const void **bytes, size_t *size) {
+    const void **bytes, size_t *size, const void **invalid_bytes, size_t *invalid_size,
+    const void **replacement, size_t *replacement_size) {
   X509_KEY *root_key = test_release_generate_key();
   X509_KEY *leaf_key = test_release_generate_key();
   tls_test_certificate *root = root_key ? test_release_certificate(root_key, NULL, NULL, 0) : NULL;
@@ -767,11 +780,35 @@ static int server_test_signed_pipeline(const char *anchor_file, const char *leaf
     static const char flow[] = "{\"watermark_topic\":\"device-a/watermark\",\"sinks\":[\"alerts\"],"
         "\"sources\":[{\"topic\":\"device-a/event\",\"entry_point\":\"orders\",\"fact_type\":\"Order\"},"
         "{\"topic\":\"device-a/denied\",\"entry_point\":\"orders\",\"fact_type\":\"Order\"}]}";
+    static const char invalid_flow[] = "{\"watermark_topic\":\"device-a/watermark\",\"sinks\":[\"alerts\"],"
+        "\"sources\":[{\"topic\":\"device-a/event\",\"entry_point\":\"orders\",\"fact_type\":\"Order\"},"
+        "{\"topic\":\"device-a/denied\",\"entry_point\":\"missing\",\"fact_type\":\"Order\"}]}";
     const test_release_asset_t asset = {FLOWIE_RULESFORGE_FLOW_PATH, flow, sizeof(flow) - 1u};
+    const test_release_asset_t invalid = {FLOWIE_RULESFORGE_FLOW_PATH, invalid_flow, sizeof(invalid_flow) - 1u};
     const salts_crypto_sm2_cert_span signer = {leaf->der, leaf->size};
     uint8_t private_key[SALTS_CRYPTO_SM2_PRIVATE_KEY_SIZE];
     sm2_z256_to_bytes(leaf_key->u.sm2_key.private_key, private_key);
     rc = rulesforge_test_pack(TEST_RULESFORGE_PROGRAM, &asset, acl, NULL, &signer, private_key, bytes, size);
+    static uint8_t valid_bundle[TEST_TAR_CAPACITY * 4u];
+    if (rc == SALTS_OK && *size > sizeof(valid_bundle)) rc = SALTS_ENOSPC;
+    if (rc == SALTS_OK) {
+      memcpy(valid_bundle, *bytes, *size);
+      *bytes = valid_bundle;
+      uint8_t base[FLOWIE_RELEASE_DIGEST_BYTES];
+      if (salts_crypto_sha256(*bytes, *size, base) != SALTS_CRYPTO_OK) rc = SALTS_EIO;
+      if (rc == SALTS_OK)
+        rc = rulesforge_test_pack(TEST_RULESFORGE_PROGRAM, &asset, acl, base, &signer, private_key,
+            replacement, replacement_size);
+    }
+    /* The packer reuses its compressed buffer. Preserve both valid generations. */
+    static uint8_t replacement_bundle[TEST_TAR_CAPACITY * 4u];
+    if (rc == SALTS_OK && *replacement_size > sizeof(replacement_bundle)) rc = SALTS_ENOSPC;
+    if (rc == SALTS_OK) {
+      memcpy(replacement_bundle, *replacement, *replacement_size);
+      *replacement = replacement_bundle;
+      rc = rulesforge_test_pack(TEST_RULESFORGE_PROGRAM, &invalid, acl, NULL, &signer, private_key,
+          invalid_bytes, invalid_size);
+    }
     gmssl_secure_clear(private_key, sizeof(private_key));
   }
   free(leaf);
@@ -799,7 +836,7 @@ static int server_test_release_yaml(const char *path, const test_release_https_t
   if (auth_port) {
     size = snprintf(auth_channels, sizeof(auth_channels),
         "channels:\n  mqtt-users:\n    kind: auth_provider\n    config:\n"
-        "      backend: https\n      url: 'https://127.0.0.1:%u/v4/authenticate'\n"
+        "      backend: https\n      url: 'https://127.0.0.1:%u/identity/authenticate'\n"
         "      method: password\n      service_id: broker-main\n      service_domain: platform-services\n"
         "      service_token_ref: env://FLOWIE_TEST_RELEASE_AUTH_TOKEN\n"
         "      timeout_ms: 2000\n      max_secret_size: 4096\n      tls:\n        ca_file: '%s'\n",
@@ -914,7 +951,7 @@ static int server_test_wait_counter(const atomic_uint *counter, unsigned int cou
   return atomic_load(counter) == count ? SALTS_OK : SALTS_EIO;
 }
 
-static int server_test_rulesforge_journal(const char *path, int completed) {
+static int server_test_rulesforge_journal(const char *path, int completed, int delivered) {
   flowie_control_database_t *db = NULL;
   if (flowie_control_test_database_open(path, &db) != FLOWIE_CONTROL_DB_OK) return SALTS_EIO;
   static const char query[] = "SELECT "
@@ -934,7 +971,7 @@ static int server_test_rulesforge_journal(const char *path, int completed) {
     if (status == FLOWIE_CONTROL_DB_OK) status = flowie_control_database_step(stmt);
     if (status == FLOWIE_CONTROL_DB_ROW && flowie_control_database_column_int(stmt, 0) == completed &&
         flowie_control_database_column_int(stmt, 1) == 1 &&
-        flowie_control_database_column_int(stmt, 2) == completed &&
+        flowie_control_database_column_int(stmt, 2) == delivered &&
         flowie_control_database_column_int(stmt, 3) == 1 &&
         flowie_control_database_column_int(stmt, 4) == completed + 1 &&
         flowie_control_database_column_int(stmt, 5) == 0) result = SALTS_OK;
@@ -956,6 +993,17 @@ static int server_test_sql(const char *path, const char *sql) {
   flowie_control_database_finalize(stmt);
   const int closed = flowie_control_database_close(db);
   return status == FLOWIE_CONTROL_DB_DONE ? closed : status;
+}
+
+static int server_test_wait_sql_row(const char *path, const char *sql) {
+  const uint64_t deadline = monotonic_ms() + 4000u;
+  int status;
+  do {
+    status = server_test_sql(path, sql);
+    if (status == FLOWIE_CONTROL_DB_ROW) break;
+    sleep_ms(10u);
+  } while (monotonic_ms() < deadline);
+  return status;
 }
 
 spec("Flowie server Component Configurator") {
@@ -1055,8 +1103,10 @@ spec("Flowie server Component Configurator") {
     test_release_hex(digest, praktor.digest);
     check_equal(salts_crypto_sha256(yaml_only, yaml_only_size, digest), SALTS_CRYPTO_OK);
     test_release_hex(digest, praktor.yaml_digest);
-    check_equal(zstd_decompress(praktor.tar, sizeof(praktor.tar), &praktor.tar_size,
-        compressed, compressed_size), SALTS_OK);
+    const size_t tar_size = ZSTD_decompress(praktor.tar, sizeof(praktor.tar),
+        compressed, compressed_size);
+    check_false(ZSTD_isError(tar_size));
+    praktor.tar_size = tar_size;
     check_equal(server_test_praktor_start(&praktor, &release_https), SALTS_OK);
     uint16_t praktor_port;
     check_equal(chttp_application_port(&praktor.app, &praktor_port), SALTS_OK);
@@ -1328,11 +1378,17 @@ spec("Flowie server Component Configurator") {
     check_equal(release_https.response.status_code, 503u);
   }
 
+  #if defined(FLOWIE_TEST_RULESFORGE_REDIS)
+  it("delivers signed MQTT rule output in FIFO order through Redis") {
+  #elif defined(FLOWIE_TEST_RULESFORGE_REQUIRED)
   it("authenticates MQTT through HTTPS and delivers signed RulesForge output over mTLS") {
+  #else
+  xit("authenticates MQTT through HTTPS and delivers signed RulesForge output over mTLS") {
+  #endif
     const char *worker = getenv("FLOWIE_TEST_RULESFORGE_EXECUTABLE");
     const char *provider = getenv("FLOWIE_TEST_RULESFORGE_PROVIDER");
-    if (!provider) return; /* The separate SDK is selected by the integration test environment. */
     check_not_null(worker);
+    check_not_null(provider);
     check_equal(test_release_https_pki(&release_https), SALTS_OK);
     check_equal(tls_test_set_server_env(release_https.files[TEST_RELEASE_TLS_SERVER_CERT],
         release_https.files[TEST_RELEASE_TLS_SERVER_KEY]), 0);
@@ -1340,17 +1396,38 @@ spec("Flowie server Component Configurator") {
     release_anchor = tt_make_temp_file("flowie-rulesforge-anchor", ".der");
     release_leaf = tt_make_temp_file("flowie-rulesforge-signer", ".der");
     release_db = tt_make_temp_file("flowie-rulesforge-production", ".sqlite3");
+    unsigned long redis_port = 0;
+    char queue_yaml[1024];
+#if defined(FLOWIE_TEST_RULESFORGE_REDIS)
+    const char *port_text = getenv("FLOWIE_TEST_REDIS_PORT");
+    check_not_null(port_text);
+    char *port_end = NULL;
+    redis_port = strtoul(port_text, &port_end, 10);
+    check_true(!*port_end && redis_port > 0 && redis_port <= UINT16_MAX);
+    unsigned char namespace_id[SALTS_UUID_SIZE];
+    char namespace_name[SALTS_UUID_STRING_SIZE];
+    check_equal(uuid_v4_generate(namespace_id), SALTS_OK);
+    check_equal(uuid_format(namespace_id, namespace_name, sizeof(namespace_name)), SALTS_OK);
+    const int queue_size = snprintf(queue_yaml, sizeof(queue_yaml),
+        "      queue:\n        backend: redis\n        port: %lu\n        namespace: '%s'\n",
+        redis_port, namespace_name);
+#else
     rulesforge_journal = tt_make_temp_file("flowie-rulesforge-journal", ".sqlite3");
+    check_not_null(rulesforge_journal);
+    const int queue_size = snprintf(queue_yaml, sizeof(queue_yaml),
+        "      queue:\n        backend: db\n        journal_file: '%s'\n", rulesforge_journal);
+#endif
+    check_true(queue_size > 0 && (size_t)queue_size < sizeof(queue_yaml));
     rulesforge_root = tt_make_temp_dir("flowie-rulesforge-production");
     check_not_null(release_yaml);
     check_not_null(release_anchor);
     check_not_null(release_leaf);
     check_not_null(release_db);
-    check_not_null(rulesforge_journal);
     check_not_null(rulesforge_root);
-    const void *bytes = NULL;
-    size_t size = 0;
-    check_equal(server_test_signed_pipeline(release_anchor, release_leaf, &bytes, &size), SALTS_OK);
+    const void *bytes = NULL, *invalid_bytes = NULL, *replacement = NULL;
+    size_t size = 0, invalid_size = 0, replacement_size = 0;
+    check_equal(server_test_signed_pipeline(release_anchor, release_leaf, &bytes, &size,
+        &invalid_bytes, &invalid_size, &replacement, &replacement_size), SALTS_OK);
     uint8_t digest[FLOWIE_RELEASE_DIGEST_BYTES];
     check_equal(salts_crypto_sha256(bytes, size, digest), SALTS_CRYPTO_OK);
     test_release_hex(digest, praktor.digest);
@@ -1362,19 +1439,36 @@ spec("Flowie server Component Configurator") {
     check_equal(chttp_application_port(&praktor.app, &sink_port), SALTS_OK);
     const uint16_t mqtt_port = flowie_test_cnet_port();
     check_true(mqtt_port != 0u);
-    char processing_yaml[4096];
-    const int written = snprintf(processing_yaml, sizeof(processing_yaml),
-        "      rulesforge:\n        executable: '%s'\n        provider: '%s'\n        staging_root: '%s'\n"
-        "        journal_file: '%s'\n"
+    char rulesforge_yaml[3072];
+    const int rulesforge_size = snprintf(rulesforge_yaml, sizeof(rulesforge_yaml),
+        "        executable: '%s'\n        provider: '%s'\n        staging_root: '%s'\n"
         "        timeout_ms: 2000\n        sinks:\n          - name: alerts\n"
         "            url: 'https://127.0.0.1:%u/jobs'\n            ca_file: '%s'\n"
         "            cert_file: '%s'\n            key_file: '%s'\n",
-        worker, provider, rulesforge_root, rulesforge_journal, (unsigned)sink_port, release_https.files[TEST_RELEASE_TLS_CA],
+        worker, provider, rulesforge_root, (unsigned)sink_port, release_https.files[TEST_RELEASE_TLS_CA],
         release_https.files[TEST_RELEASE_TLS_OTHER_CERT], release_https.files[TEST_RELEASE_TLS_OTHER_KEY]);
+    check_true(rulesforge_size > 0 && (size_t)rulesforge_size < sizeof(rulesforge_yaml));
+    flowie_server_config_error_t error = FLOWIE_SERVER_CONFIG_ERROR_INIT;
+    const char *invalid_queues[] = {
+        "",
+        "        journal_file: '/var/lib/flowie/queue.sqlite3'\n",
+        "        queue:\n          backend: redis\n          port: 6379\n          namespace: 'test'\n"};
+    for (size_t i = 0; i < sizeof(invalid_queues) / sizeof(invalid_queues[0]); ++i) {
+      char invalid_yaml[4096];
+      const int size = snprintf(invalid_yaml, sizeof(invalid_yaml),
+          "      rulesforge:\n%s%s", invalid_queues[i], rulesforge_yaml);
+      check_true(size > 0 && (size_t)size < sizeof(invalid_yaml));
+      check_equal(server_test_release_yaml(release_yaml, &release_https, mqtt_port, 0, 0,
+          release_anchor, release_leaf, invalid_yaml, auth.port, 0), SALTS_OK);
+      check_equal(flowie_server_config_load(release_yaml, "flowie", 1, &config, &error), SALTS_EPROTO);
+      check_null(config);
+    }
+    char processing_yaml[4096];
+    const int written = snprintf(processing_yaml, sizeof(processing_yaml),
+        "%s      rulesforge:\n%s", queue_yaml, rulesforge_yaml);
     check_true(written > 0 && (size_t)written < sizeof(processing_yaml));
     check_equal(server_test_release_yaml(release_yaml, &release_https, mqtt_port, 0, 0,
         release_anchor, release_leaf, processing_yaml, auth.port, 0), SALTS_OK);
-    flowie_server_config_error_t error = FLOWIE_SERVER_CONFIG_ERROR_INIT;
     check_equal(flowie_server_config_load(release_yaml, "flowie", 1, &config, &error), SALTS_OK);
     endpoint = *flowie_server_config_endpoint(config);
     flowie_control_test_turbodb_t sqlite;
@@ -1384,6 +1478,18 @@ spec("Flowie server Component Configurator") {
     check_equal(flowie_server_runtime_management_port(runtime, &release_https.port), SALTS_OK);
     check_equal(test_release_https_client_init(&release_https), SALTS_OK);
     char validate[128], body[96];
+    uint8_t invalid_digest[FLOWIE_RELEASE_DIGEST_BYTES];
+    rulesforge_test_upload(&release_https, invalid_bytes, invalid_size, invalid_digest,
+        validate, sizeof(validate), body, sizeof(body));
+    check_equal(test_release_https_request(&release_https, CHTTP_METHOD_POST, validate,
+        NULL, 0, NULL, 0, 0), SALTS_OK);
+    check_equal(release_https.response.status_code, 422u);
+    static const chttp_header activate_invalid[] = {{"Content-Type", "application/json"},
+        {"If-None-Match", "*"}, {"Idempotency-Key", "rules-invalid-route"}};
+    check_equal(test_release_https_request(&release_https, CHTTP_METHOD_PUT, "/domains/device-a/active-release",
+        activate_invalid, 3u, body, strlen(body), 0), SALTS_OK);
+    check_equal(release_https.response.status_code, 409u);
+    check_not_null(strstr(release_https.response.body, "validation_required"));
     rulesforge_test_upload(&release_https, bytes, size, digest, validate, sizeof(validate), body, sizeof(body));
     check_equal(test_release_https_request(&release_https, CHTTP_METHOD_POST, validate,
         NULL, 0, NULL, 0, 0), SALTS_OK);
@@ -1407,65 +1513,79 @@ spec("Flowie server Component Configurator") {
     check_equal(reason, 0u);
     check_equal(session_present, 0u);
     static const char later[] = "{\"id\":\"later\",\"time_ms\":200,\"data\":{\"amount\":15,\"total\":0,\"done\":false}}";
-    static const char earlier[] = "{\"id\":\"earlier\",\"time_ms\":100,\"data\":{\"amount\":15,\"total\":0,\"done\":false}}";
+    static const char earlier[] = "{\"id\":\"earlier\",\"time_ms\":110,\"data\":{\"amount\":15,\"total\":0,\"done\":false}}";
     check_equal(server_test_rulesforge_publish(release_mqtt, 1, 1, "device-a/denied", later, &reason), SALTS_OK);
     check_equal(reason, 0x87u);
     check_equal(atomic_load(&praktor.outputs), 0u);
-    atomic_store(&praktor.hold_output, 1);
     check_equal(server_test_rulesforge_publish(release_mqtt, 2, 2, "device-a/event", later, &reason), SALTS_OK);
+    check_equal(reason, 0u);
+    check_equal(server_test_rulesforge_publish(release_mqtt, 3, 1, "device-a/event", earlier, &reason), SALTS_OK);
+    check_equal(reason, 0u);
+    atomic_store(&praktor.hold_output, 1);
+    check_equal(server_test_rulesforge_publish(release_mqtt, 4, 1, "device-a/watermark", "{\"time_ms\":110}",
+        &reason), SALTS_OK);
     check_equal(reason, 0u);
     check_equal(atomic_load(&praktor.outputs), 0u);
     atomic_store(&praktor.hold_output, 0);
     check_equal(server_test_wait_counter(&praktor.outputs, 1u), SALTS_OK);
-    check_equal(server_test_rulesforge_publish(release_mqtt, 3, 1, "device-a/event", earlier, &reason), SALTS_OK);
+    check_equal(server_test_rulesforge_publish(release_mqtt, 5, 1, "device-a/watermark", "{\"time_ms\":200}",
+        &reason), SALTS_OK);
     check_equal(reason, 0u);
     check_equal(server_test_wait_counter(&praktor.outputs, 2u), SALTS_OK);
-    check_equal(server_test_rulesforge_publish(release_mqtt, 4, 1, "device-a/watermark", "{\"time_ms\":201}",
+    check_equal(server_test_rulesforge_publish(release_mqtt, 6, 1, "device-a/watermark", "{\"time_ms\":210}",
         &reason), SALTS_OK);
     check_equal(reason, 0u);
     check_equal(server_test_wait_counter(&praktor.outputs, 3u), SALTS_OK);
     atomic_store(&praktor.reject_output, 1);
-    static const char rejected[] = "{\"id\":\"rejected\",\"time_ms\":202,\"data\":{\"amount\":1,\"total\":0,\"done\":false}}";
+    static const char rejected[] = "{\"id\":\"rejected\",\"time_ms\":210,\"data\":{\"amount\":1,\"total\":0,\"done\":false}}";
     reason = 0xff;
-    check_equal(server_test_rulesforge_publish(release_mqtt, 5, 1, "device-a/event", rejected, &reason), SALTS_OK);
+    check_equal(server_test_rulesforge_publish(release_mqtt, 7, 1, "device-a/event", rejected, &reason), SALTS_OK);
     check_equal(reason, 0u);
     check_equal(server_test_wait_counter(&praktor.rejected_outputs, 1u), SALTS_OK);
     check_equal(atomic_load(&praktor.outputs), 3u);
-    check_equal(server_test_rulesforge_journal(rulesforge_journal, 3), SALTS_OK);
+    if (!redis_port)
+      check_equal(server_test_rulesforge_journal(rulesforge_journal, 5, 3), SALTS_OK);
     check_equal(test_release_https_request(&release_https, CHTTP_METHOD_GET, "/domains/device-a/status",
         NULL, 0, NULL, 0, 0), SALTS_OK);
     check_not_null(strstr(release_https.response.body, "\"ready\":true"));
+    check_not_null(strstr(release_https.response.body, "\"processing_ready\":true"));
 
     atomic_store(&praktor.reject_output, 0);
-    static const char accepted[] = "{\"id\":\"accepted\",\"time_ms\":203,\"data\":{\"amount\":1,\"total\":0,\"done\":false}}";
-    check_equal(server_test_sql(rulesforge_journal, "CREATE TABLE test_finish_fault (seen INTEGER)"),
-        FLOWIE_CONTROL_DB_OK);
-    check_equal(server_test_sql(rulesforge_journal, "CREATE TRIGGER test_finish_fail BEFORE UPDATE OF finished_at "
-        "ON flowie_rule_event WHEN OLD.sequence=5 BEGIN INSERT INTO test_finish_fault VALUES(1); "
-        "SELECT RAISE(FAIL,'injected finish failure'); END"), FLOWIE_CONTROL_DB_OK);
-    check_equal(server_test_rulesforge_publish(release_mqtt, 6, 1, "device-a/event", accepted, &reason), SALTS_OK);
+    static const char accepted[] = "{\"id\":\"accepted\",\"time_ms\":210,\"data\":{\"amount\":1,\"total\":0,\"done\":false}}";
+    if (!redis_port) {
+      check_equal(server_test_sql(rulesforge_journal, "CREATE TABLE test_finish_fault (seen INTEGER)"),
+          FLOWIE_CONTROL_DB_OK);
+      check_equal(server_test_sql(rulesforge_journal, "CREATE TRIGGER test_output_finish_fail "
+          "BEFORE UPDATE OF finished_at ON flowie_rule_output WHEN OLD.sequence=7 "
+          "BEGIN INSERT INTO test_finish_fault VALUES(2); SELECT RAISE(FAIL,'injected output finish failure'); END"),
+          FLOWIE_CONTROL_DB_OK);
+      check_equal(server_test_sql(rulesforge_journal, "CREATE TRIGGER test_finish_fail BEFORE UPDATE OF finished_at "
+          "ON flowie_rule_event WHEN OLD.sequence=7 BEGIN INSERT INTO test_finish_fault VALUES(1); "
+          "SELECT RAISE(FAIL,'injected finish failure'); END"), FLOWIE_CONTROL_DB_OK);
+    }
+    check_equal(server_test_rulesforge_publish(release_mqtt, 8, 1, "device-a/event", accepted, &reason), SALTS_OK);
     check_equal(reason, 0u);
     check_equal(server_test_wait_counter(&praktor.outputs, 4u), SALTS_OK);
-    const uint64_t fault_deadline = monotonic_ms() + 2000u;
-    int fault_status;
-    do {
-      fault_status = server_test_sql(rulesforge_journal, "SELECT seen FROM test_finish_fault LIMIT 1");
-      if (fault_status == FLOWIE_CONTROL_DB_ROW) break;
-      sleep_ms(10u);
-    } while (monotonic_ms() < fault_deadline);
-    check_equal(fault_status, FLOWIE_CONTROL_DB_ROW);
-    check_equal(server_test_sql(rulesforge_journal, "DROP TRIGGER test_finish_fail"), FLOWIE_CONTROL_DB_OK);
-    check_equal(server_test_rulesforge_journal(rulesforge_journal, 4), SALTS_OK);
+    if (!redis_port) {
+      check_equal(server_test_wait_sql_row(rulesforge_journal, "SELECT seen FROM test_finish_fault WHERE seen=2 LIMIT 1"),
+          FLOWIE_CONTROL_DB_ROW);
+      check_equal(server_test_sql(rulesforge_journal, "DROP TRIGGER test_output_finish_fail"), FLOWIE_CONTROL_DB_OK);
+      check_equal(server_test_wait_sql_row(rulesforge_journal, "SELECT seen FROM test_finish_fault WHERE seen=1 LIMIT 1"),
+          FLOWIE_CONTROL_DB_ROW);
+      check_equal(server_test_sql(rulesforge_journal, "DROP TRIGGER test_finish_fail"), FLOWIE_CONTROL_DB_OK);
+      check_equal(server_test_rulesforge_journal(rulesforge_journal, 6, 4), SALTS_OK);
+    }
     check_equal(atomic_load(&praktor.outputs), 4u);
 
     /* Fail only the repository write that would commit PUBREC after journal admission. */
     check_equal(server_test_sql(release_db, "CREATE TRIGGER test_pubrec_fail BEFORE INSERT "
         "ON flowie_server_inflight WHEN NEW.packet_id=91 "
         "BEGIN SELECT RAISE(ABORT,'injected PUBREC failure'); END"), FLOWIE_CONTROL_DB_OK);
-    static const char replayed[] = "{\"id\":\"replayed\",\"time_ms\":204,\"data\":{\"amount\":1,\"total\":0,\"done\":false}}";
+    static const char replayed[] = "{\"id\":\"replayed\",\"time_ms\":210,\"data\":{\"amount\":1,\"total\":0,\"done\":false}}";
     check_not_equal(server_test_rulesforge_publish(release_mqtt, 91, 2, "device-a/event", replayed, &reason), SALTS_OK);
     check_equal(server_test_wait_counter(&praktor.outputs, 5u), SALTS_OK);
-    check_equal(server_test_rulesforge_journal(rulesforge_journal, 5), SALTS_OK);
+    if (!redis_port)
+      check_equal(server_test_rulesforge_journal(rulesforge_journal, 7, 5), SALTS_OK);
     check_equal(server_test_sql(release_db, "DROP TRIGGER test_pubrec_fail"), FLOWIE_CONTROL_DB_OK);
     flowie_test_cnet_close(release_mqtt);
     release_mqtt = NULL;
@@ -1482,12 +1602,62 @@ spec("Flowie server Component Configurator") {
     check_equal(server_test_rulesforge_publish_packet(release_mqtt, 91, 2, 1u,
         "device-a/event", replayed, &reason), SALTS_OK);
     check_equal(reason, 0u);
-    check_equal(server_test_rulesforge_journal(rulesforge_journal, 5), SALTS_OK);
-    static const char reused[] = "{\"id\":\"reused\",\"time_ms\":205,\"data\":{\"amount\":1,\"total\":0,\"done\":false}}";
+    if (!redis_port)
+      check_equal(server_test_rulesforge_journal(rulesforge_journal, 7, 5), SALTS_OK);
+    check_equal(server_test_rulesforge_publish(release_mqtt, 9, 1, "device-a/watermark", "{\"time_ms\":210}",
+        &reason), SALTS_OK);
+    check_equal(reason, 0u);
+    static const char reused[] = "{\"id\":\"reused\",\"time_ms\":210,\"data\":{\"amount\":100,\"total\":0,\"done\":false}}";
     check_equal(server_test_rulesforge_publish(release_mqtt, 91, 2, "device-a/event", reused, &reason), SALTS_OK);
     check_equal(reason, 0u);
     check_equal(server_test_wait_counter(&praktor.outputs, 6u), SALTS_OK);
-    check_equal(server_test_rulesforge_journal(rulesforge_journal, 6), SALTS_OK);
+    check_equal(atomic_load(&praktor.invalid_outputs), 0u);
+    if (!redis_port)
+      check_equal(server_test_rulesforge_journal(rulesforge_journal, 9, 6), SALTS_OK);
+
+    /* Journal completion does not imply the worker has seen a watermark
+     * covering this event. The release transaction owns its cancellation. */
+    static const char future[] =
+        "{\"id\":\"future\",\"time_ms\":310,\"data\":{\"amount\":15,\"total\":0,\"done\":false}}";
+    check_equal(server_test_rulesforge_publish(release_mqtt, 92, 1, "device-a/event", future,
+        &reason), SALTS_OK);
+    check_equal(reason, 0u);
+    if (!redis_port)
+      check_equal(server_test_rulesforge_journal(rulesforge_journal, 10, 6), SALTS_OK);
+    check_equal(flowie_server_runtime_management_port(runtime, &release_https.port), SALTS_OK);
+    test_release_https_set_origin(&release_https);
+    uint8_t next_digest[FLOWIE_RELEASE_DIGEST_BYTES];
+    rulesforge_test_upload(&release_https, replacement, replacement_size, next_digest,
+        validate, sizeof(validate), body, sizeof(body));
+    check_equal(test_release_https_request(&release_https, CHTTP_METHOD_POST, validate,
+        NULL, 0, NULL, 0, 0), SALTS_OK);
+    check_equal(release_https.response.status_code, 200u);
+    static const chttp_header switch_release[] = {{"Content-Type", "application/json"},
+        {"If-Match", "\"release-1\""}, {"Idempotency-Key", "cutover-with-open-window"}};
+    check_equal(server_test_sql(release_db, "CREATE TRIGGER reject_switch BEFORE INSERT "
+        "ON flowie_domain_release_activation WHEN NEW.generation=2 "
+        "BEGIN SELECT RAISE(ABORT,'injected activation failure'); END"), FLOWIE_CONTROL_DB_OK);
+    check_equal(test_release_https_request(&release_https, CHTTP_METHOD_PUT, "/domains/device-a/active-release",
+        switch_release, 3u, body, strlen(body), 0), SALTS_OK);
+    check_equal(release_https.response.status_code, 500u);
+    check_equal(server_test_sql(release_db, "SELECT 1 FROM flowie_domain_release_window_cancellation"),
+        FLOWIE_CONTROL_DB_OK);
+    check_equal(server_test_sql(release_db, "DROP TRIGGER reject_switch"), FLOWIE_CONTROL_DB_OK);
+    for (int attempt = 0; attempt < 2; ++attempt) {
+      check_equal(test_release_https_request(&release_https, CHTTP_METHOD_PUT, "/domains/device-a/active-release",
+          switch_release, 3u, body, strlen(body), 0), SALTS_OK);
+      check_equal(release_https.response.status_code, 200u);
+    }
+    check_equal(chttp_response_header(&release_https.response, "Idempotency-Replayed"), "true");
+    char cancellation[512];
+    snprintf(cancellation, sizeof(cancellation),
+        "SELECT 1 FROM flowie_domain_release_window_cancellation c "
+        "JOIN flowie_domain_release_activation a USING(environment,domain_id,generation,digest) "
+        "WHERE c.generation=1 AND c.watermark_ms=210 AND c.max_event_ms=310 AND c.status=%d",
+        SALTS_ECANCELED);
+    check_equal(server_test_sql(release_db, cancellation), FLOWIE_CONTROL_DB_ROW);
+    check_equal(atomic_load(&praktor.outputs), 6u);
+    if (redis_port) return;
 
     flowie_test_cnet_close(release_mqtt);
     release_mqtt = NULL;
@@ -1496,12 +1666,16 @@ spec("Flowie server Component Configurator") {
     check_equal(flowie_control_test_turbodb_init(&journal_database, rulesforge_journal), 0);
     flowie_control_release_store_t *journal = NULL;
     check_equal(flowie_control_release_journal_open(&journal_database.config, &journal), SALTS_OK);
-    const flowie_release_journal_scope_t scope = {"qa", "device-a", 1u, digest};
-    static const char queued[] = "{\"id\":\"queued\",\"time_ms\":206,\"data\":{\"amount\":1,\"total\":0,\"done\":false}}";
+    const flowie_release_journal_scope_t scope = {"qa", "device-a", 2u, next_digest};
+    static const char queued[] = "{\"id\":\"queued\",\"time_ms\":210,\"data\":{\"amount\":1,\"total\":0,\"done\":false}}";
     const int enqueued = flowie_control_release_enqueue(journal, &scope, "writer", "device-a/event",
         queued, sizeof(queued) - 1u, NULL);
+    static const char queued_watermark[] = "{\"time_ms\":210}";
+    const int watermark_enqueued = flowie_control_release_enqueue(journal, &scope, "writer", "device-a/watermark",
+        queued_watermark, sizeof(queued_watermark) - 1u, NULL);
     flowie_control_release_store_close(journal);
     check_equal(enqueued, SALTS_OK);
+    check_equal(watermark_enqueued, SALTS_OK);
 
     flowie_server_config_destroy(config);
     config = NULL;
@@ -1514,10 +1688,39 @@ spec("Flowie server Component Configurator") {
     check_equal(operation, "release-https-start");
     check_null(runtime);
     check_equal(server_test_sql(rulesforge_journal,
-        "SELECT sequence FROM flowie_rule_event WHERE sequence=8 AND started_at IS NULL"),
+        "SELECT sequence FROM flowie_rule_event WHERE generation=2 AND sequence=1 AND started_at IS NULL"),
         FLOWIE_CONTROL_DB_ROW);
     check_equal(atomic_load(&praktor.outputs), 6u);
     check_equal(atomic_load(&auth.calls), 2u);
+
+    flowie_server_config_destroy(config);
+    config = NULL;
+    check_equal(server_test_release_yaml(release_yaml, &release_https, mqtt_port, 0, 0,
+        release_anchor, release_leaf, processing_yaml, auth.port, 0), SALTS_OK);
+    check_equal(flowie_server_config_load(release_yaml, "flowie", 1, &config, &error), SALTS_OK);
+    endpoint = *flowie_server_config_endpoint(config);
+    check_equal(chttp_application_close(&praktor.app, 0u), SALTS_OK);
+    check_equal(flowie_server_runtime_create(config, &endpoint, &sqlite.config, &options,
+        0, &runtime, &operation), SALTS_OK);
+    check_equal(flowie_server_runtime_management_port(runtime, &release_https.port), SALTS_OK);
+    check_not_equal(release_https.port, sink_port);
+    check_equal(server_test_wait_sql_row(rulesforge_journal, "SELECT sequence FROM flowie_rule_event "
+        "WHERE generation=2 AND sequence=2 AND finished_at IS NOT NULL AND status<>0"), FLOWIE_CONTROL_DB_ROW);
+    test_release_https_set_origin(&release_https);
+    check_equal(test_release_https_request(&release_https, CHTTP_METHOD_GET, "/domains/device-a/status",
+        NULL, 0, NULL, 0, 0), SALTS_OK);
+    check_not_null(strstr(release_https.response.body, "\"ready\":true"));
+    check_not_null(strstr(release_https.response.body, "\"processing_ready\":false"));
+    release_mqtt = flowie_test_cnet_connect_configured(mqtt_port, 0u, &tls);
+    check_not_null(release_mqtt);
+    check_equal(test_release_mqtt_connect_session(release_mqtt, "registration-42", "motor", 0u,
+        &session_present, &reason), SALTS_OK);
+    check_equal(reason, 0u);
+    reason = 0;
+    const int refused = server_test_rulesforge_publish(release_mqtt, 92, 1, "device-a/event", queued, &reason);
+    check_true(refused != SALTS_OK || reason >= 0x80u);
+    check_equal(server_test_sql(rulesforge_journal,
+        "SELECT sequence FROM flowie_rule_event WHERE generation=2 AND sequence>2"), FLOWIE_CONTROL_DB_OK);
   }
 
   it("assembles check-only dependencies and releases the graph idempotently") {

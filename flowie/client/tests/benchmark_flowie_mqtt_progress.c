@@ -1,5 +1,5 @@
-#include "flowie_mqtt_progress_support.h"
-#include "flowie_mqtt_client.h"
+#include "mqtt_progress_support.h"
+#include "mqtt_client.h"
 #include "tinytest.h"
 #include "tls_test_support.h"
 #include <signal.h>

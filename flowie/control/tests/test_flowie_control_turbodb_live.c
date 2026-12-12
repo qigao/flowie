@@ -1,4 +1,4 @@
-#include "flowie_control_store_internal.h"
+#include "control_store.h"
 
 #include <shared/orm/orm.h>
 #include "tinytest.h"

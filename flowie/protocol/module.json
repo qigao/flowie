@@ -1,81 +1,115 @@
 {
   "name": "flowie_protocol",
   "kind": "static",
-  "include": [
-    "tests/module.json"
-  ],
+  "include": ["tests/module.json"],
   "sources": {
     "files": [
-      "src/flowie_mqtt_protocol.c",
-      "src/flowie_mqtt_packet_views.c",
-      "$builddir/generated/mqtt/flowie_mqtt_lexer_gen.c",
-      "$builddir/generated/mqtt/flowie_mqtt_grammar_gen.c"
+      "src/mqtt_protocol.c",
+      "src/mqtt_packet_views.c",
+      "$builddir/generated/mqtt/mqtt_lexer_gen.c",
+      "$builddir/generated/mqtt/mqtt_grammar_gen.c"
     ]
   },
   "public": {
-    "includeDirs": [
-      "include"
-    ],
-    "deps": [
-      "salts_core"
-    ]
+    "includeDirs": ["include"],
+    "deps": ["salts"]
   },
   "private": {
-    "includeDirs": [
-      "src",
-      "$builddir/generated/mqtt"
-    ]
+    "includeDirs": ["src", "$builddir/generated/mqtt"]
   },
   "preTasks": [
     {
       "name": "stage_grammar",
       "builtin": "copy",
-      "inputs": [
-        "parser/flowie_mqtt_parser.y"
-      ],
-      "outputs": [
-        "$builddir/generated/mqtt/flowie_mqtt_grammar_gen.y"
-      ]
+      "inputs": ["parser/mqtt_parser.y"],
+      "outputs": ["$builddir/generated/mqtt/mqtt_grammar_gen.y"]
     },
     {
       "name": "generate_parser",
       "tool": "lemon",
       "inputs": [
-        "$builddir/generated/mqtt/flowie_mqtt_grammar_gen.y",
+        "$builddir/generated/mqtt/mqtt_grammar_gen.y",
         "${envPath:LEMON_ROOT}/share/lemon/lempar.c",
-        "${envPath:LEMON_ROOT}/bin/lemon.exe"
+        "${envPath:LEMON_ROOT}/bin/lemon${host:exe}"
       ],
-      "outputs": [
-        "$builddir/generated/mqtt/flowie_mqtt_grammar_gen.c",
-        "$builddir/generated/mqtt/flowie_mqtt_grammar_gen.h"
-      ],
-      "args": [
-        "$builddir/generated/mqtt/flowie_mqtt_grammar_gen.y"
-      ]
+      "outputs": ["$builddir/generated/mqtt/mqtt_grammar_gen.c", "$builddir/generated/mqtt/mqtt_grammar_gen.h"],
+      "args": ["$builddir/generated/mqtt/mqtt_grammar_gen.y"]
     },
     {
       "name": "generate_lexer",
       "tool": "re2c",
-      "inputs": [
-        "parser/flowie_mqtt_lexer.re",
-        "${envPath:FLOWIE_RE2C_ROOT}/bin/re2c.exe"
-      ],
-      "outputs": [
-        "$builddir/generated/mqtt/flowie_mqtt_lexer_gen.c"
-      ],
-      "args": [
-        "-o",
-        "$builddir/generated/mqtt/flowie_mqtt_lexer_gen.c",
-        "$moduledir/parser/flowie_mqtt_lexer.re"
-      ]
+      "inputs": ["parser/mqtt_lexer.re", "${envPath:FLOWIE_RE2C_ROOT}/bin/re2c${host:exe}"],
+      "outputs": ["$builddir/generated/mqtt/mqtt_lexer_gen.c"],
+      "args": ["-o", "$builddir/generated/mqtt/mqtt_lexer_gen.c", "$moduledir/parser/mqtt_lexer.re"]
     }
   ],
   "install": {
     "headers": [
       {
-        "from": "include/*.h",
+        "from": "include",
         "to": "include"
+      },
+      {
+        "from": "${envPath:SALTS_BASE_ROOT}/include",
+        "to": "include/flowie-deps/salts-base"
       }
+    ],
+    "assets": [
+      {"from": "${envPath:SALTS_BASE_ROOT}/share/licenses", "to": "share/licenses/salts-base"}
     ]
-  }
+  },
+  "variants": [
+    {
+      "when": {
+        "driver": "msvc"
+      },
+      "install": {
+        "headers": [
+          {
+            "from": "${envPath:SALTS_BASE_ROOT}/lib/salts.lib",
+            "to": "lib"
+          }
+        ]
+      }
+    },
+    {
+      "when": {
+        "driver": "llvm-mingw"
+      },
+      "install": {
+        "headers": [
+          {
+            "from": "${envPath:SALTS_BASE_ROOT}/lib/libsalts.dll.a",
+            "to": "lib"
+          }
+        ]
+      }
+    },
+    {
+      "when": {
+        "os": ["linux", "android"]
+      },
+      "install": {
+        "headers": [
+          {
+            "from": "${envPath:SALTS_BASE_ROOT}/lib/libsalts.so",
+            "to": "lib"
+          }
+        ]
+      }
+    },
+    {
+      "when": {
+        "os": "macos"
+      },
+      "install": {
+        "headers": [
+          {
+            "from": "${envPath:SALTS_BASE_ROOT}/lib/libsalts.dylib",
+            "to": "lib"
+          }
+        ]
+      }
+    }
+  ]
 }

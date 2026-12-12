@@ -1,5 +1,92 @@
 # 构建与依赖排障
 
+## 2026-12-05 · 签名 ACL 与 RulesForge 切换
+
+- Control 身份入口为 `POST /identity/authenticate`。身份响应不携带历史策略版本，
+  Broker 在校验身份 Domain 后用激活发布的 ACL 版本绑定 MQTT principal。
+  原远程 ACL 和草稿发布入口已下线。切换前将有效策略写入签名发布包，停写并备份
+  原仓库后，通过 Domain Packages 校验并激活。历史草稿与已发布记录保留，禁用用户和
+  角色、删除空组时无需先更新这些历史记录。
+- Compose 从 `FLOWIE_RULESFORGE_SDK_DIR` 只读挂载匹配平台的 SDK。容器内 MQTT TLS
+  凭据与发布签名信任来自部署配置。已有数据卷需为服务账户创建 `staging_root` 对应的
+  私有目录，新卷由镜像初始化。入口脚本契约经 Git Bash 验证通过。
+- Windows 的 Control 测试目标 29 项、SQLite/RulesForge 测试目标 6 项、真实 Redis
+  测试目标 2 项通过。未带签名配置运行、旧远程 ACL profile、旧 HTTP 路由和策略 RPC
+  均验证被拒绝。未运行 Linux 镜像联调。
+
+## 2026-12-05 · Redis 处理队列联调
+
+- Flowie 从 TurboDB 0.1.13 的 `share/slate` 导入 `turbo_orm` 和 `tedis`。
+  Windows LLVM-MinGW 的 `slate install --target flowie_server` 安装了这两个 SDK 的运行库。
+- Windows 上，单连接 Tedis I/O runtime 的 Publisher 容量和 completion batch
+  容量均使用 1。将 completion batch 配为 8 时，TurboDB 0.1.13 的 IOCP 初始化
+  会返回 `SALTS_EINVAL`。Windows 的 MSYS2 Redis 可从测试目录用相对路径加载
+  `redis.conf`，配置中的 AOF 路径使用相对目录。
+- 使用开启 AOF 的 Redis 7.4.11 和 RulesForge 0.1.2 运行 `rulesforge-redis`、
+  `rulesforge-live`，验证了 FIFO、PUBREC 提交失败后的 QoS 2 重传、任务恢复和 SQLite
+  回归。强制终止并重启独立测试 Redis 后，6 个 Stream 的长度和游标一致，其中一个
+  Stream 保留了 256 条待处理任务。联调入口见 [Control Guide](docs/CONTROL_GUIDE.md#选择处理队列的存储)。
+
+## 2026-12-05 · SDK 恢复回执的敏感字段
+
+- `VCPKG_BINARY_SOURCES` 可包含 HTTP 授权头和 Azure SAS。恢复脚本曾将读取的构建设置
+  整体输出至 stdout 和 `build/native-sdk-environment.json`。现在两处输出使用明确的回执字段清单，
+  `.env` 的原始缓存配置行保留。Docker 和 TurboRaft 继续从回执取得版本、路径和 triplet。
+- `python -B -m unittest discover -s slates/ci -p 'test_*.py'` 通过 25 项。
+  新增用例用合成凭据验证 stdout、回执和本地配置。Slate 的 `restore-sdks -- --help` 入口验证通过。
+
+## 2026-12-04 · 去掉公开头文件的 `flowie_` 前缀
+
+- Windows SDK 也提供 `security.h`。Flowie 将去前缀后的公开头文件置于 `include/flowie/`，
+  SDK 消费者使用 `flowie/security.h` 等相对路径，Broker 总入口为 `flowie.h`。
+- Slate 0.1.26 导出 SDK 时要求公开 include 根能够映射到安装目录。只将嵌套头文件单独映射至
+  `include/flowie` 时，`_sdk` 无法解析它的源 include 根。将公开 `include` 目录整体映射至
+  安装的 `include`，并把 transport 的内部头文件放回 `src`。Windows LLVM-MinGW 安装和 C11、
+  C++17 头文件编译通过，Broker 和 Client DLL 的导出名称及序号逐项一致。
+
+## 2026-12-03 · Slate 0.1.25
+
+- Slate 0.1.25 会拒绝项目清单中的 `kind: prebuilt` 和 `kind: external`。Flowie 在 `slates/Dependencies.json` 使用 `provider.root` 声明已恢复的 SDK 和 vcpkg port。CI 与容器从同一份发布摘要安装 Slate。
+- TurboRaft 版本校验由集群运行库的生成任务产出头文件。仅把校验任务放在 SDK provider 上，会让定向构建的链接路径绕过校验。将头文件列入集群运行库的编译依赖后，使用错误版本定向构建 `flowie_cluster_runtime` 会在其源码编译前失败。
+- Windows LLVM-MinGW x64 的 Slate 安装生成三个 SDK 包，安装后的 `flowie_server --check` 通过，Broker 和 Client DLL 分别与旧构建匹配 144 和 15 个导出名称。集群标签 `server/cluster` 的 23 项通过。
+- 原生发布预设登记了旧 CTest 启用的全部 61 个测试，常规 60 项通过。长稳套件的 `MQTT-SOAK-003` 在 `ENDURANCE-003` 子进程销毁后 1000 ms 内未恢复资源计数。用 `--filter MQTT-SOAK-003` 直接运行 Slate 和旧 CMake 的测试二进制均可复现，旧二进制通过其 CMake 缓存选定的 SDK 配置 PATH。测试继续在原生发布预设中执行。
+- EU 的 Linux Clang 容器构建验证了两项迁移修正。GNU 系编译器使用 `gnu11`，使 glibc 提供 Control 既有的 `strnlen` 声明。TurboDB ORM 的私有链接依赖声明 `salts_data_bind`，使 ELF 链接器能解析 ORM 对 `libdata_bind.so` 的引用。镜像 `flowie-server:1.0.8-slate-8c819d15b5ffcce6` 的构建和禁网 SQLite 初始化检查通过。远端构建日志为 `/root/dev/builds/flowie-slate.FUolrNLr/build.log`。
+- Slate 0.1.25 打包时，`-C stage ARCHIVE .` 会使用 `stage` 的目录名作为归档前缀。发布流程逐个传入安装目录的顶层条目，保留 SDK 的根布局，与旧归档的 483 个条目名称、类型和文件内容一致。SDK 恢复改用 `slate host --rid`、`slate fs sha256` 和 `slate fs unpack`，在新目录恢复了 Windows 的六个已锁定 SDK 和 OpenWTL。
+- Slate 0.1.25 的 executable 测试不会仅凭 `runtimeDeps` 构建被测的子进程，Control HTTPS 定向测试因此在启动 Controller 时失败。测试入口改为 `header_only`，通过 `${artifact:flowie_control_https_integration_fixture}` 运行原 TinyTest 用例，并声明 Controller 为运行时依赖。从缺少 `flowie-control.exe` 的构建目录执行同一测试目标，Slate 会先构建 Controller，随后测试通过。
+- 已核对 Windows LLVM-MinGW SDK 的候选版本。CHttp 0.2.2 和 TurboDB 0.1.12 的发布清单选择同一组 SaltsBase 0.1.17、CMeta 0.1.15、SaltsUtils 0.1.16、CNet 0.1.29 与 vcpkg-cache 0.1.9。CHttp 组件的 28 个包标识和依赖版本可以解析。TurboDB 的 `turbo_orm/pkg.json` 仍从 TurboDB 前缀暂存 `libsalts.dll`、`libdata_bind.dll` 等六个同名运行库。Flowie 的全图改用上游包前，需要 TurboDB 发布引用公共依赖的元数据。
+
+## 2026-12-03 · CHttp 0.2.3 与匹配的 Salts SDK
+
+- CHttp 0.2.3 和 TurboDB 0.1.12 的发布清单指定同一组 SaltsBase 0.1.17、CMeta 0.1.15、
+  SaltsCNet 0.1.29、SaltsUtils 0.1.16 和 vcpkg-cache 0.1.9。Flowie 用 Slate 0.1.26 直接导入
+  34 份上游 `pkg.json`。`chttp_app` 的链接清单不含 `chttp_server` 的导入库，调用 WebSocket
+  或读取 HTTP 请求头的目标须链接声明相应符号的 `chttp_server` 包。
+- 在 Windows LLVM-MinGW 上，SaltsBase 的多个组件包都从其 SDK 前缀提供 `libc++.dll` 和
+  `libunwind.dll`。本机两份 DLL 的摘要与工具链副本一致。Slate 以路径区分暂存来源，
+  因此工具链的运行库声明也引用 SaltsBase SDK 内的这两个文件。
+- SaltsBase 0.1.17 的线程池提交接口接收复制的 `threadpool_task_t` 描述符，参数仍借用至回调结束。
+  Flowie 保留原并发 worker 数和队列容量，每次最多取一项任务，销毁时排空队列。
+  归档改为调用 vcpkg 提供的 libzstd，保留单帧、窗口和展开大小限制。
+- Windows LLVM-MinGW 的 TurboRaft 0.3.4 用原版发布源码、上游 SDK 恢复回执和 CHttp 0.2.3
+  构建并安装。Flowie 的 `slate test --preset cluster --label server/cluster` 通过 23 项。
+  TurboRaft 静态库新增对 `cserde_writer_finish` 的引用，`turboraft_core` 需链接 `cserde`。
+- Windows 完整构建和安装通过，Broker 与 Client DLL 的 144 和 15 个导出名称分别与原构建一致。
+  常规预设 61/61 通过，`MQTT-SOAK-003` 的句柄与线程计数均回到基线。安装后 SQLite
+  `--check`、PostgreSQL live 测试入口编译和 24 项 SDK 脚本测试通过。
+  EU 构建镜像 `flowie-server:1.0.8-chttp-0.2.3-f684de354c5e`，禁网容器内 SQLite `--check`
+  通过。构建日志位于 `/root/dev/builds/flowie-chttp-023.DxoEpGQB/build.log`。
+
+## 2026-12-02 · Slate 与已发布 SDK
+
+- Windows LLVM-MinGW x64 使用 Slate 0.1.21。CHttp 0.2.0 与 TurboDB 0.1.9 的发布清单共同选择 Base 0.1.11、CMeta 0.1.12、Utils 0.1.11 和 vcpkg-cache 0.1.9；Flowie 的 CNet 使用 CHttp 指定的 0.1.25。当前恢复命令见[构建指南](README.md#build-and-test)。
+- TurboDB 的 producer 运行在 PR 上。发布标签、CI 事件的 head 和实际构建的 merge checkout 可以各有一个提交 ID。恢复时核对官方发布记录、成功运行、checkout 与运行的关系，并要求 checkout 与发布提交具有相同的 Git tree。正式恢复脚本测试覆盖不同 tree 及无关的成功运行。
+- CHttp SDK 内含 Salts DLL。直接同时导入完整 CHttp 包与独立 Salts SDK 会在 Slate 暂存运行库时出现 `runtime staging collision`。`slates/Dependencies.json` 显式声明各自拥有的运行库。
+- Windows 常规套件 60/60 通过。安装包的客户端 DLL 15 个导出名、Broker DLL 144 个导出名与已有同 ABI 构建逐项一致。窗口套件在原有 90 秒上限下超时；240 秒套件上限覆盖了本机实测的完整执行。安装后的 `flowie_server --check` 通过。
+- 对另外六个有上游 SDK 的配置，逐个按发布 SHA-256 核对了六个直接 SDK 的归档及 Slate 引用路径。平台归档核对不代替本机编译或设备测试。
+- TurboRaft 0.3.3 未发布 Windows LLVM-MinGW SDK，源码使用 CHttp 旧版 CMake 版本文件。使用[集群构建步骤](docs/FEATURE_TURBORAFT_CNET_CONTROL_PLANE.md#building-the-windows-llvm-mingw-sdk)在独立 checkout 改读 CHttp Slate 包的名称和精确版本。重建后的 TurboRaft 上游套件 60/60 通过。Flowie 的 cluster 预设 83/83 通过，包含 MQTT soak 的 Raft 丢提交恢复场景。改用 Slate 版本元数据后，单独复验的 server/cluster 标签 23/23 通过。四份官方平台包和本机重建包都提供 Flowie 用于校验的 `share/slate/turboraft_headers/pkg.json`。
+- 发布矩阵仍要求 11 个配置。当前 CHttp/CMeta 发布包缺少 MSVC 和 Linux GCC 对应资产，归档恢复在缺项时终止。
+
+
 ## RulesForge 0.1.1 GitHub SDK 联调
 
 - 常驻 worker 与 Toad provider 已由 [RulesForge v0.1.1](https://github.com/qigao/RulesForge/releases/tag/v0.1.1) 发布。核对发布包摘要、平台清单和 [CI 运行](https://github.com/qigao/RulesForge/actions/runs/46116433189) 后，用下载的 Windows worker/provider 运行 `IoTPortal/npm run test:flowie`，签名包、RulesForge 规则输出及 Retro 支付回执全部通过。
@@ -1044,7 +1131,7 @@ Windows Release 完整 CTest 75 项通过、1 项禁用。适配后的 MQTT 5 TC
 
 ## Flowie 端 RulesForge 进程所有者
 
-- `flowie_rulesforge_worker.c` 通过 Salts `process_spawn_with_stdio` 管理进程树。
+- `rulesforge_worker.c` 通过 Salts `process_spawn_with_stdio` 管理进程树。
   Windows 使用可取消的重叠管道，POSIX 使用非阻塞本地 socketpair。每次交换共用一个
   截止时间。只允许一个未确认批次，读写超时或坏帧保留首个错误，关闭时回收进程树。
 - Windows LLVM-MinGW 下 Flowie 完整 CTest 61 项通过，公网测试按 preset 禁用。
@@ -1087,8 +1174,8 @@ Windows Release 完整 CTest 75 项通过、1 项禁用。适配后的 MQTT 5 TC
   处理过程、输出和投递结果。真实夹具让后端阻塞，验证 MQTT 先完成确认，并核对
   后端 202 与 503 的持久化记录。重启继续处理未启动任务，运行中断记录为中断。
 - Broker 会话与后台日志曾共用 SQLite 文件，真实夹具复跑出现一次 MQTT 确认提前中断。
-  将 `domain_release.rulesforge.journal_file` 配置为独立 SQLite 文件后，真实夹具和
-  相关 CTest 连续三轮通过。启动检查拒绝与 Broker 会话主文件相同的日志文件。
+  使用独立 SQLite 文件后，真实夹具和相关 CTest 连续三轮通过。
+  当前路径由 `domain_release.queue.journal_file` 指定。启动检查拒绝与 Broker 会话主文件相同的日志文件。
 
 ## 2026-11-25：本地 Broker 验证 Praktor ACL 切换
 
@@ -1163,3 +1250,62 @@ Windows Release 完整 CTest 75 项通过、1 项禁用。适配后的 MQTT 5 TC
   `test_flowie_control_release_manifest` 与 Portal 的 `npm run test:flowie` 均通过。
   完整本机 preset 共登记 62 项 CTest，61 项通过，公网 MQTT 项按既有配置禁用。
   日志位于 `build/native-release-v1-acl/v1-acl-ctest.log`。
+
+## RulesForge SDK 联测与签名包迁移
+
+- 新 worker 用只读 `V` 检查签名包中的入口和事实类型。旧描述符中的 `mode` 会
+  使新版 Program 构建失败，时间窗口时长需要单位，Windows Slate provider 位于
+  `plugins/rulesforge_toad.dll`。需要迁移已激活规则包时，先暂停规则发布、排空
+  入队任务，再用旧部署激活 ACL 过渡包。升级后验证、激活重新签名的新版包。
+- 使用 RulesForge 的 `slate install` 暂存目录提供 `bin/rulesforge_stream_worker.exe`
+  和 `plugins/rulesforge_toad.dll`，并用 `rulesforge-live` 预设运行
+  `test_flowie_server_runtime`。Windows LLVM-MinGW 13 项通过，覆盖故障后拒绝
+  入队、错误路由拒绝、QoS 2 已提交任务重传、以及回写暂时失败时单次 POST。
+  发布前的本机构建日志见 `build/flowie-rulesforge-fix.log`。
+- v0.1.2 的发布资产改由 `native-sdk-release.yml` 产出。恢复按发布标签、提交、GitHub
+  运行结果、清单和归档摘要验证。GitHub 元数据按 UTF-8 解码，避免 Windows 代码页在含有
+  非 ASCII 的提交响应上失败。Windows LLVM-MinGW x64 CI 从 `.env.example` 读取
+  `RULESFORGE_LIVE_VERSION`，并从恢复回执读取 SDK 根目录。
+- v0.1.2 使用 Toad 0.1.6，旧夹具的 `func` 在 Program 准备时解析失败，升级为
+  `function` 后，由正式恢复产物运行的 Flowie 联测 13/13 通过，执行模块测试 2/2 通过，
+  SDK 脚本测试 28/28 通过。Linux 的 provider 路径已从发行归档核对。
+  日志见 `build/rulesforge-0.1.2-qualification/flowie-restored-test.log`。
+  [RulesForge 发布](https://github.com/qigao/RulesForge/releases/tag/v0.1.2)
+
+## TurboDB 0.1.14 与 CHttp 0.2.6 的 SDK 恢复（2026-12-13）
+
+- CNet 0.1.30 的发布清单和平台清单使用 `cache_source` 记录生产者的基础设施提交。
+  恢复时核对该提交、平台、triplet 和生产 CI 的具体尝试。Flowie 的预装缓存仍由
+  `VCPKG_CACHE_VERSION` 选择。Windows x64 的 CNet 0.1.29 和 0.1.30 均通过实物校验。
+- [TurboDB 0.1.14](https://github.com/qigao/turbodb/releases/tag/v0.1.14) 通过生产 CI 校验。
+  [CHttp 0.2.5](https://github.com/qigao/chttp/releases/tag/v0.2.5) 引用的
+  [生产运行](https://github.com/qigao/chttp/actions/runs/47538014171) 和第 1 次尝试
+  均返回 HTTP 404，导致 `restore-sdks` 停止。保留生产记录校验，使用仅更新版本号后
+  [重新构建](https://github.com/qigao/chttp/actions/runs/49000017549)并发布的
+  [CHttp 0.2.6](https://github.com/qigao/chttp/releases/tag/v0.2.6)。
+- 使用 Slate 0.1.26 执行
+  `slate exec restore-sdks -- --rid windows-x64 --profile windows-llvm-mingw-x64 --rulesforge-live-version 0.1.2`。
+  在独立目录 `build/windows-chttp026-td014` 重新生成、构建，默认测试 60/60 通过。
+  `slate install` 安装后核对三个包的名称与版本、客户端 DLL 和工作台 EXE 的 x64 PE 标识。
+  `rulesforge-live` 与 `rulesforge-redis` 两个预设均通过，后者使用开启 AOF 的独立 Redis 8.8.0。
+
+## SQLite 自动回滚后的日志关闭（2026-12-13）
+
+- 触发器执行 `RAISE(ROLLBACK, ...)` 后，SQLite 已结束事务，显式回滚失败。
+  队列清除就绪状态，后续入队返回 `SALTS_EIO`。关闭数据库时 TurboDB 0.1.14
+  再次尝试回滚，默认清理策略报告 `ORM cleanup failed` 并终止进程。
+- `test_flowie_control_release_manifest` 用子进程触发故障，父进程核对关闭前的拒绝入队标记、
+  ORM 错误和异常终止结果。没有更换生产清理策略。Windows LLVM-MinGW x64 下 17 个用例全部通过。
+
+## Android 客户端依赖与安装边界（2026-12-13）
+
+- 两个 Android 预设只交付 `flowie_client`、`flowie_protocol` 和必要依赖。Slate 会在构建前
+  解析已启用的 provider，`slate test --list` 还会启用测试目标。只选客户端目标仍可能要求
+  `libpq`、`TURBODB_ROOT` 或服务端测试依赖。新增原生专用包和测试时应同步限定目标平台。
+- SaltsBase 的包声明已提供 `libc++_shared.so`。若 NDK 工具链另行提供同名文件，
+  Slate 会报告 `runtime staging collision`。两个 Android 工具链均使用对应 ABI 的
+  `SALTS_BASE_ROOT/lib/libc++_shared.so`。换 ABI 或从完整 SDK 迁移时使用新的安装前缀。
+- Windows x64 主机使用 Slate 0.1.26、NDK 28.2.13676358，按 README 恢复和构建。
+  两个 ABI 的构建日志均确认 Re2c 4.6.7、Lemon 1.0.0 及模板来自 vcpkg-cache 0.1.9。
+  两个预设的 `slate test --list` 均为空。每个归档导出两个 Flowie 包，8 个共享库均通过
+  ELF 架构、依赖闭合与 16 KiB LOAD 对齐检查。未运行 Android 设备测试。

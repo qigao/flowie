@@ -7,7 +7,7 @@
 %extra_argument {flowie_control_acl_parse_ctx_t *ctx}
 
 %include {
-#include "flowie_control_acl_internal.h"
+#include "control_acl.h"
 }
 
 %token USER ROLE GROUP ALLOW DENY READ WRITE READWRITE TOPIC IDENT TOPIC_PATTERN.

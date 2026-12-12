@@ -39,9 +39,8 @@ listener -> canonical CNet RR/LOWEST_PRESSURE chooser
          -> callback on fixed Owner -> real terminal / recycle
 ```
 
-The existing Flowie `TF_NET_OWNER_ROUND_ROBIN` and
-`TF_NET_OWNER_LEAST_CONNECTIONS` API remains a deliberately restricted,
-source-stable facade. Both now delegate selection to the canonical CNet 2.3
+Flowie's internal transport supports `FLOWIE_NET_OWNER_ROUND_ROBIN` and
+`FLOWIE_NET_OWNER_LEAST_CONNECTIONS`. Both delegate selection to the CNet 2.3
 policy implementation. Unknown values are rejected, not silently mapped.
 `STRICT_KEY` is not exposed during TCP admission because MQTT ClientID is
 unknown before CONNECT and established transports cannot migrate. Connection
@@ -313,7 +312,7 @@ P-256 disposable identities preserve CA/SAN/EKU and certificate fingerprint
 checks; tests observe handshake rejection and verified peer identity rather
 than an OpenSSL-specific alert callback. Flowie's build no longer requests
 OpenSSL/BoringSSL or its C++ linker workaround. The current package records
-exact split SDK versions in its [CMake config](../cmake/FlowieConfig.cmake.in).
+exact split SDK versions in the [release environment](../.env.example).
 Deployment and rollback select a matching SDK and application set.
 
 The native SDK pipeline selects exact split SDK releases from the job's `.env` file and

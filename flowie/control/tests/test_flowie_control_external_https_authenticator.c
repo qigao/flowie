@@ -1,4 +1,4 @@
-#include "flowie_control_external_https_authenticator_internal.h"
+#include "control_external_https_authenticator.h"
 
 #include "mtls_test_server.h"
 #include "tinytest.h"

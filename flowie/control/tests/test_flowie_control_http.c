@@ -1,5 +1,5 @@
-#include "flowie_control_http_server_internal.h"
-#include "flowie_control_rpc_internal.h"
+#include "control_http_server.h"
+#include "control_rpc.h"
 #include "tls_test_support.h"
 
 #include <http_client/http.h>

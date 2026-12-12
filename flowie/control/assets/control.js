@@ -183,93 +183,11 @@
     select.value = value;
   }
 
-  function parseAclDocument(text) {
-    var normalized = (text || "").replace(/\r\n?/g, "\n");
-    var match = normalized.match(
-      /^(user|role|group) ([A-Za-z0-9_.:@~-]+) (allow|deny)(?: \{\n([\s\S]*)\n\})?$/
-    );
-    var entries = "";
-    if (!match) return null;
-    if (match[4]) {
-      entries = match[4].split("\n").map(function (line) {
-        return line.slice(0, 2) === "  " ? line.slice(2) : line;
-      }).join("\n");
-    }
-    return {subjectKind: match[1], subject: match[2], connection: match[3], entries: entries};
-  }
 
-  function aclSubjectSelect(builder, subjectKind) {
-    return builder.querySelector('[data-acl-subject="' + subjectKind + '"]');
-  }
 
-  function updateAclSubjectFields(builder, subjectKind) {
-    builder.querySelectorAll("[data-acl-subject-field]").forEach(function (field) {
-      var selected = field.getAttribute("data-acl-subject-field") === subjectKind;
-      var select = field.querySelector("[data-acl-subject]");
-      field.hidden = !selected;
-      select.disabled = !selected;
-      select.required = selected;
-    });
-  }
 
-  function setAclDocument(builder, documentValue) {
-    var subjectKind;
-    if (!documentValue) return false;
-    subjectKind = builder.querySelector("[data-acl-subject-kind]");
-    subjectKind.value = documentValue.subjectKind;
-    updateAclSubjectFields(builder, documentValue.subjectKind);
-    setSelectValue(aclSubjectSelect(builder, documentValue.subjectKind), documentValue.subject);
-    builder.querySelector("[data-acl-connection]").value = documentValue.connection;
-    builder.querySelector("[data-acl-entries]").value = documentValue.entries;
-    return true;
-  }
 
-  function updateAclDocument(builder) {
-    var connection = builder.querySelector("[data-acl-connection]").value;
-    var entries = builder.querySelector("[data-acl-entries]");
-    var ruleInput = builder.querySelector("[data-acl-rule]");
-    var subjectKind = builder.querySelector("[data-acl-subject-kind]").value;
-    var subjectSelect = aclSubjectSelect(builder, subjectKind);
-    var subject = subjectSelect ? subjectSelect.value : "";
-    var preview = builder.querySelector("[data-acl-preview]");
-    var lines;
-    var rule;
 
-    updateAclSubjectFields(builder, subjectKind);
-    entries.disabled = connection === "deny";
-    if (!subject) {
-      ruleInput.value = "";
-      preview.textContent = "Select a " + subjectKind + ".";
-      return false;
-    }
-    lines = entries.value.replace(/\r\n?/g, "\n").split("\n").map(function (line) {
-      return line.trim();
-    }).filter(Boolean);
-    rule = subjectKind + " " + subject + " " + connection;
-    if (connection === "allow" && lines.length) {
-      rule += " {\n" + lines.map(function (line) { return "  " + line; }).join("\n") + "\n}";
-    }
-    ruleInput.value = rule;
-    preview.textContent = rule;
-    return true;
-  }
-
-  function initializeAclBuilders(target) {
-    var template = document.getElementById("acl-builder-template");
-    if (!target || !template) return;
-    target.querySelectorAll("[data-acl-builder-host]").forEach(function (host) {
-      var builder;
-      var current;
-      if (host.hasAttribute("data-loaded")) return;
-      host.appendChild(template.content.cloneNode(true));
-      host.setAttribute("data-loaded", "");
-      builder = host.querySelector("[data-acl-builder]");
-      builder.setAttribute("data-domain", host.getAttribute("data-domain") || "");
-      current = host.getAttribute("data-current-rule");
-      if (current) setAclDocument(builder, parseAclDocument(current));
-      updateAclDocument(builder);
-    });
-  }
 
   function createRequestId() {
     var bytes;
@@ -416,22 +334,17 @@
         initializePopover(popover);
         if (!popover.contains(popoverButton)) popover.__controlTrigger = popoverButton;
         loadPickerOptions(popover);
-        initializeAclBuilders(popover);
       }
     }
     if (option) selectOption(option);
   });
 
   document.addEventListener("input", function (event) {
-    var builder = event.target.closest("[data-acl-builder]");
     resetRequestIds(event.target.closest(".command"));
-    if (builder) updateAclDocument(builder);
   });
 
   document.addEventListener("change", function (event) {
-    var builder = event.target.closest("[data-acl-builder]");
     resetRequestIds(event.target.closest(".command"));
-    if (builder) updateAclDocument(builder);
   });
 
   document.addEventListener("keydown", function (event) {
@@ -496,23 +409,12 @@
   document.addEventListener("htmx:configRequest", function (event) {
     var command = event.detail.elt.closest(".command");
     var requestId;
-    var ruleBuilder;
-    var ruleInput;
 
     if (!command) return;
-    ruleBuilder = command.querySelector("[data-acl-builder]");
-    if (ruleBuilder && !updateAclDocument(ruleBuilder)) {
-      aclSubjectSelect(ruleBuilder,
-                       ruleBuilder.querySelector("[data-acl-subject-kind]").value).reportValidity();
-      event.preventDefault();
-      return;
-    }
     requestId = command.querySelector("[data-request-id]");
     if (requestId) {
       if (!requestId.value) requestId.value = createRequestId();
       event.detail.parameters.request_id = requestId.value;
     }
-    ruleInput = command.querySelector("[data-acl-rule]");
-    if (ruleInput) event.detail.parameters.rule_document = ruleInput.value;
   });
 }());

@@ -1,4 +1,4 @@
-#include "flowie_control_jwt_jwks_authenticator_internal.h"
+#include "control_jwt_jwks_authenticator.h"
 
 #include "cjwt/cjwt.h"
 #include "mtls_test_server.h"
@@ -77,8 +77,8 @@ static char *jwt_test_encode(const jwt_test_claims_t *claims) {
                                (double)claims->assurance_level);
   groups = json_create_array();
   check_not_null(groups);
-  json_array_add(groups, json_create_string("operators"));
-  json_object_add(token.private_claims, "groups", groups);
+  check_true(json_array_add_checked(groups, json_create_string("operators")));
+  check_true(json_object_add_checked(token.private_claims, "groups", groups));
   check_equal(cjwt_encode(&token, JWT_TEST_PRIVATE_KEY, sizeof(JWT_TEST_PRIVATE_KEY), &encoded),
               CJWTE_OK);
   check_not_null(encoded);

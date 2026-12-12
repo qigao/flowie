@@ -30,12 +30,9 @@
       </div>
     </div>{% endif %}
     {% if capabilities.is_platform_workspace %}<aside class="onboarding" aria-labelledby="domain-lifecycle-title">
-      <div class="onboarding__heading"><p class="eyebrow">Isolation boundaries</p><h3 id="domain-lifecycle-title">Domain lifecycle</h3><p>The Platform can create and enumerate Domains, but it cannot enter their users, roles, groups, ACL rules, integrations, or audit records.</p></div>
+      <div class="onboarding__heading"><p class="eyebrow">Isolation boundaries</p><h3 id="domain-lifecycle-title">Domain lifecycle</h3><p>The Platform can create and enumerate Domains, but it cannot enter their users, roles, groups, integrations, or audit records.</p></div>
       <ul class="domain-list">{% for row_2 in collections.domains %}<li><code>{{ row_2.domain_id }}</code></li>{% endfor %}{% if not collections.domains %}<li class="empty">No Domains created yet.</li>{% endif %}</ul>
     </aside>{% endif %}
     {% if capabilities.is_domain_workspace %}<dl class="metrics">
-      <div><dt>Policy version</dt><dd>{{ identity.policy_version }}</dd></div>
-      <div><dt>Draft rules</dt><dd>{{ identity.draft_rule_count }}</dd></div>
-      <div><dt>Published rules</dt><dd>{{ identity.published_rule_count }}</dd></div>
     </dl>{% endif %}
   </section>{% endif %}

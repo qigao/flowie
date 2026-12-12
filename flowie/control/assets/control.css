@@ -542,47 +542,6 @@ input, select, textarea {
   color: #76531c;
   font-size: 12px;
 }
-.acl-rule-table { min-width: 860px; }
-.acl-rule-row {
-  transition-property: background-color;
-  transition-duration: 100ms;
-  transition-timing-function: ease-out;
-}
-.acl-rule-row > td { vertical-align: middle; }
-.acl-rule__ordinal { font-variant-numeric: tabular-nums; }
-.acl-rule__ordinal,
-.acl-rule__decision,
-.acl-rule__subject,
-.acl-rule__subject code { white-space: nowrap; }
-.acl-rule__subject small { display: block; }
-.acl-builder { display: grid; gap: 14px; }
-.acl-builder__grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
-}
-.acl-builder__entries {
-  grid-column: 1 / -1;
-}
-.acl-builder__entries textarea { min-height: 160px; resize: vertical; font-family: "Cascadia Code", Consolas, monospace; line-height: 1.5; }
-.acl-builder__entries small { display: block; margin-top: 5px; color: #60727f; font-weight: 500; line-height: 1.45; }
-.acl-preview {
-  padding: 10px 12px;
-  border-inline-start: 3px solid #176b58;
-  background: #eaf5f2;
-  display: grid;
-  gap: 4px;
-}
-.acl-preview span {
-  color: #526671;
-  font-size: 10px;
-  font-weight: 750;
-  text-transform: uppercase;
-}
-.acl-preview output { color: #244039; overflow-wrap: anywhere; white-space: pre-wrap; font-family: "Cascadia Code", Consolas, monospace; }
-.acl-document { margin-top: 7px; }
-.acl-document summary { color: #176b58; cursor: pointer; font-weight: 650; }
-.acl-document pre { max-width: 560px; margin: 8px 0 0; padding: 10px; overflow: auto; border: 1px solid #d4dde2; border-radius: 4px; background: #f8fafb; font: 12px/1.5 "Cascadia Code", Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
 .table-wrap { width: 100%; overflow-x: auto; border: 1px solid #d4dde2; border-radius: 14px; background: #fff; box-shadow: var(--flowie/control-shadow); }
 table { width: 100%; border-collapse: collapse; table-layout: auto; }
 th, td { padding: 10px 12px; border-bottom: 1px solid #e2e8eb; text-align: start; vertical-align: top; font-size: 13px; }
@@ -820,8 +779,6 @@ code { color: #713d1a; font-family: "Cascadia Code", Consolas, monospace; font-s
   .group-tree__node--depth-13 { margin-inline-start: 156px; }
   .group-tree__node--depth-14 { margin-inline-start: 168px; }
   .group-tree__node--depth-15 { margin-inline-start: 180px; }
-  .acl-builder__grid { grid-template-columns: 1fr; }
-  .acl-builder__entries { grid-column: auto; }
   .pager { width: 100%; justify-content: flex-start; }
   .pager__status { width: 100%; }
   .pager button { flex: 1; }

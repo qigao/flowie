@@ -69,7 +69,7 @@ session 和业务层都可以观察同一个失败，但只能由真正消费错
 
 ### 2.4 shutdown 统计必须说明快照时刻
 
-基线版本的 `flowie_server.c` 在发布 `logging-shutdown` 之前读取 `written/dropped/pending`，之后才 flush。
+基线版本的 `server.c` 在发布 `logging-shutdown` 之前读取 `written/dropped/pending`，之后才 flush。
 因此这条记录不包含它自身，`written` 和 `pending` 也不是 flush 后的最终值。应先 flush，再采集并用
 `written_before_summary`、`pending_before_summary` 这样的精确字段名发布摘要，最后再次 flush。若要求包含摘要
 自身的最终审计值，则需要独立同步 sink，不能用被测异步 logger 自证最终状态。

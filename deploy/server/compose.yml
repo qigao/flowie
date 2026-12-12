@@ -26,6 +26,8 @@ services:
       FLOWIE_AUTH_SERVICE_TOKEN_FILE: /run/secrets/flowie-auth-service-token
       FLOWIE_PROTOCOL_STORE_DRIVER: ${FLOWIE_PROTOCOL_STORE_DRIVER:-postgresql}
       FLOWIE_PROTOCOL_STORE_OPTIONS: ${FLOWIE_PROTOCOL_STORE_OPTIONS:?set FLOWIE_PROTOCOL_STORE_OPTIONS}
+      SALTS_TLS_CERT_FILE: ${FLOWIE_MQTT_CERT_FILE:-/etc/flowie/certs/mqtt-server.pem}
+      SALTS_TLS_KEY_FILE: ${FLOWIE_MQTT_KEY_FILE:-/etc/flowie/certs/mqtt-server-key.pem}
       FLOWIE_CONTROL_DB_CONNINFO: ${FLOWIE_CONTROL_DB_CONNINFO:?set FLOWIE_CONTROL_DB_CONNINFO}
       FLOWIE_COMBINED_CHECK: ${FLOWIE_COMBINED_CHECK:-0}
       FLOWIE_CONTROL_CONFIG: /etc/flowie/control.yml
@@ -45,6 +47,7 @@ services:
       - ${FLOWIE_CONFIG_FILE:?set FLOWIE_CONFIG_FILE}:/etc/flowie/flowie.yml:ro
       - ${FLOWIE_CONTROL_CONFIG_FILE:?set FLOWIE_CONTROL_CONFIG_FILE}:/etc/flowie/control.yml:ro
       - ${FLOWIE_CERT_DIR:?set FLOWIE_CERT_DIR}:/etc/flowie/certs:ro
+      - ${FLOWIE_RULESFORGE_SDK_DIR:?set FLOWIE_RULESFORGE_SDK_DIR}:/opt/rulesforge:ro
       - flowie-control-data:/var/lib/flowie/control
     tmpfs:
       - /tmp:size=64m,mode=1777

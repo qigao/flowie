@@ -65,8 +65,8 @@ The package is one size-declared ordinary Zstd frame containing a USTAR stream o
 files. Validate the frame's exact compressed extent, declared content size and 32 MiB maximum
 window with the pinned static Zstd package before allocating decoded storage. The frame must
 have dictionary ID zero. `Salts::Core` `zstd_decompress` expands the frame into a bounded
-caller-owned buffer and the actual length must match its declaration. CMake uses the Zstd
-package already available in the shared vcpkg cache for frame inspection.
+caller-owned buffer and the actual length must match its declaration. Slate links the Zstd
+package from the shared vcpkg cache for frame inspection.
 
 Read each 512-byte USTAR header, verify its checksum and regular-file type, join the full raw
 prefix and name, and check bounds before reading the octal-size body. Check zero padding and
@@ -205,6 +205,25 @@ compiled ACL, the resident RulesForge worker and the approved backend bindings b
 The generation gate covers frontend admission into the durable queue. A dedicated backend
 thread claims one job at a time and owns the worker protocol and reusable CHttp client. Release
 activation requires the previously admitted jobs to have reached terminal journal states.
+
+A terminal input can still be waiting for a watermark in the live worker. The
+consumer tracks the greatest accepted event time and the last fully settled
+watermark, using -1 for an unobserved value. After closing ingress and observing
+an empty queue, the release owner snapshots these two values. If the event time
+exceeds the watermark, activation records one cancellation for the retiring
+generation in `flowie_domain_release_window_cancellation` with its signed digest,
+time bounds and `SALTS_ECANCELED`. This describes the uncovered time interval,
+without claiming individual event counts or changing MQTT receipts.
+
+Blocking until the publisher supplies a final watermark could prevent an
+operator from replacing a release. Fabricating a watermark could trigger
+unrequested deliveries. The cancellation keeps cutover available and makes
+the discarded interval auditable. Both queues use the release database so
+the audit row, active release and idempotency result commit or roll back together.
+A replay cannot cancel a second window. The table is additive and created
+on open. Older binaries ignore it. Restore the coordinated backup for rollback.
+A process crash still resets the live window. This audit covers managed cutovers.
+
 The Broker owns the stable listeners across releases. An outstanding client drain
 retains its retired owner for cleanup before another RulesForge candidate can be prepared.
 
@@ -246,6 +265,11 @@ or require reconnect according to the documented Broker authentication flow.
 
 ## Ingress, RulesForge pipelines, and downstream business services
 
+The frontend receives MQTT messages and commits mapped messages to the processing
+journal. The backend claims those messages by generation and runs RulesForge as
+its first business-processing step. It then records and delivers the outputs
+selected by the rules. The journal is the handoff between the frontend and backend.
+
 The processing profile bundles RFL rules, DataBind schemas, the RulesForge
 Program bundle descriptor, and its ToadScript modules in the same signed `.tar.zst` as the ACL.
 For example, a `device-a-rules` package can contain `acl.yml`, `rules/program.json`,
@@ -260,8 +284,8 @@ path under the private Program bundle directory and rejects archive entries that
 that path. A release can select only approved binding names.
 The internal RulesForge candidate preparer reads the signed `entrypoints.rulesforge` descriptor
 from an already verified archive. It stages this descriptor and flat `.rfl`, `.schema`, and `.toad` assets in an exclusive
-directory under a deployment-owned private root. The descriptor must name the deployment provider
-and use interpreter mode. Preparation rejects native module declarations and non-rule assets under
+directory under a deployment-owned private root. The descriptor must name the deployment provider.
+Preparation rejects native module declarations and non-rule assets under
 `rules/` before starting the worker. It copies the deployment provider as a regular file and
 waits for readiness before returning the candidate. The candidate owns the process and staging
 directory, so closing it reaps the process before removing its files. Flowie interprets the signed
@@ -271,20 +295,22 @@ The deployment resolves each sink to a verified mTLS POST endpoint.
 
 ```mermaid
 flowchart LR
-    U["Management HTTPS"] --> R["Verified Domain release"]
-    R --> M["Flowie frontend"]
-    R --> P["Domain rules in RulesForge"]
-    M -->|"Authorized Domain event"| P
-    P -->|"Named action and payload"| D["Backend"]
-    D --> B["Business database"]
-    D --> S["Downstream service"]
+    M["MQTT publishers"] --> F["Flowie frontend<br/>Receive, authenticate and apply ACL"]
+    F -->|"Mapped message"| J[("Flowie FIFO<br/>TurboDB ORM or Redis Streams")]
+    J -->|"Claim in sequence"| C
+    subgraph Backend["Flowie backend"]
+        C["Flowie consumer"] --> R["Run RulesForge"]
+        R -->|"Output batches"| D["Record and deliver outputs"]
+    end
+    D -->|"mTLS HTTPS"| S["External platform"]
 ```
 
 | Stage | Responsibility | Handoff |
 | --- | --- | --- |
-| Flowie frontend | Receive MQTT messages, authenticate the publisher, apply the Domain ACL, validate the event envelope, and admit it under the active release generation. | An event carrying the Domain, release generation, source identity, event ID, event time, and schema-bound payload. Flowie handles MQTT settlement. |
-| Domain rules package | Run the signed RFL rules and ToadScript in a resident RulesForge session for the Domain generation. Filter, transform, or aggregate events and choose the actions that follow. | Zero or more output records. Each record names an approved backend binding and contains its action payload. |
-| Backend | Execute the action associated with the binding. The database backend owns business transactions. The forwarding backend owns delivery to the configured downstream service. | An outcome per action, such as committed, delivered, rejected, or unknown after a timeout. |
+| Flowie frontend | Receive MQTT messages, authenticate the publisher, apply the Domain ACL and admit mapped topics under the active generation. | Flowie enqueues the authenticated identity, topic, raw payload and release generation. MQTT QoS 1 and 2 acknowledge durable admission. |
+| Flowie FIFO and consumer | Persist admission and receipt, claim in sequence, recover interrupted work, and record the processing result. | The consumer gives the processor one claimed input at a time. |
+| Flowie backend, rule processing | Decode the event or watermark and run the signed RFL rules and ToadScript in the generation's RulesForge session. | A batch of zero or more outputs. Each output names an approved sink and supplies its payload. |
+| Flowie backend, output delivery | Record output intents, send outputs through the configured mTLS HTTPS sinks and record the delivery results. | Each receiving service owns its business outcome, including database writes. |
 
 For example, a telemetry rule can emit a normalized payload to `store_telemetry`
 and, when a threshold is crossed, an alarm to `forward_alarm`. Deployment
@@ -296,7 +322,7 @@ MQTT packet IDs have connection or session scope. Deduplication across
 reconnects uses a stable application event ID scoped to the source. The
 RulesForge worker owns one long-lived session on its owner thread.
 
-RulesForge's local SDK now exposes `ruleforge_program_create_continuous_session`.
+The RulesForge SDK exposes `ruleforge_program_create_continuous_session`.
 One Program-backed Continuous Session owns the event-time windows and invokes
 the pinned ToadScript bindings in RFL actions. The window and script share
 the release generation and replay history. Finite jobs such as the cold-chain
@@ -307,22 +333,20 @@ according to the source policy, and consumes and acknowledges output batches. A
 watermark can produce outputs with no new MQTT message. Each Toad call uses a fresh
 instance and the Continuous Program path admits bundles composed of RFL and scripts.
 
-MQTT QoS 1 and 2 acknowledge durable ingress admission. The frontend authenticates the source,
-checks the ACL, routes the topic and stores the input. The backend owns schema checks, window
-execution, outbound delivery and the processing journal. The journal uses a dedicated SQLite
-file separate from the Broker session repository. The backend records an output intent before each
-POST, settles the output row after the request, and acknowledges the worker batch after its outputs
-succeed. Each output carries its Domain, generation, digest, sink and a key unique to the worker
-run and batch position. Business database writes belong to the receiving service.
+The default processing journal uses a dedicated SQLite file alongside the Broker session repository.
+Queue capacity and admission failures are reported at intake. After the journal commit,
+backend processing can run independently of the MQTT acknowledgement. The backend records an
+output intent before each POST, settles the output row after the request, and acknowledges
+the worker batch after settling its outputs. Each output carries its Domain, generation,
+digest, sink and a key unique to the worker run and batch position.
 
 On restart the backend claims unstarted rows in sequence under the restored generation. Started
 rows without a terminal status are marked interrupted, including outstanding output intents.
 This preserves evidence of ambiguous delivery. The RulesForge window starts empty. Rule and
 delivery results stay in the journal. The MQTT acknowledgement represents receipt of data.
 
-Start with an isolated local worker process for each live Domain generation. The current
-Windows RulesForge build uses SaltsBase 0.1.8, CMeta 0.1.7, SaltsUtils 0.1.4, and Toad 0.1.3.
-Flowie selects SaltsBase and CMeta 0.1.11 and SaltsUtils 0.1.10. A separate process keeps each
+Start with an isolated local worker process for each live Domain generation. Each
+project selects its SDKs using its own release manifest. A separate process keeps each
 SDK family and native provider in its own loader scope. In-process linking would require a
 matching, qualified SDK set. Bound worker input and pending results, including queued bytes and
 in-flight requests. Copy each borrowed output fact before destroying its owning result
@@ -336,16 +360,23 @@ prepared release generation before delivery. The worker accepts acknowledgements
 Use explicitly bound native pipes through Salts `process_spawn_with_stdio`.
 The capture API counts cumulative output over the child's lifetime. The host
 supervises pipe I/O deadlines and treats a lost reply as ambiguous.
-The Flowie worker owner implements readiness, push, watermark, drain and
-acknowledgement. One batch at a time borrows the response buffer. Each exchange
-has one deadline for the entire request and reply. A stale batch, malformed frame
-or transport failure closes the channel to further commands and requires reaping
+The Flowie worker owner implements readiness, route validation, push, watermark,
+drain and acknowledgement. One batch at a time borrows the response buffer. Each
+job shares one deadline across worker commands, output delivery and journal retries.
+A stale batch, malformed frame or transport failure closes the channel to
+further commands and requires reaping
 the child. RulesForge resolves RFL schema imports inside the Program staging
 directory.
 
 Prepare the candidate with its ingress and sink gates closed. Verify that the signed rules,
-schemas, scripts and approved bindings can open the required sessions. Activate the candidate
-ACL and worker under the same committed generation before admitting its traffic. Drain or
+schemas, scripts and approved bindings can open the required sessions. Use the worker's
+read-only `V` command to verify each signed entry point and schema-imported fact type
+against the same route table used by event admission. This keeps route resolution in
+RulesForge and avoids executing rules during release preparation. Flowie requires a
+worker supporting `V`. Pair the Flowie binary, RulesForge SDK and signed bundle format
+when upgrading or rolling back after draining work. The deployment provider basename
+must match the signed descriptor. Activate the candidate ACL and worker under the same
+committed generation before admitting its traffic. Drain or
 cancel old work under its generation and fence writes to revoked bindings. Recovery starts
 from the committed release. Window state recovery requires replay of retained inputs and
 watermarks or a qualified checkpoint mechanism. A rollback activates a re-signed candidate
@@ -356,6 +387,13 @@ restoration. With `domain_release.rulesforge`, the normal server profile exchang
 DataBind and ToadScript results with a real worker and delivers its output to a separate mTLS service.
 The end-to-end fixture verifies denial before execution, out-of-order events, watermarks,
 downstream rejection, durable journal rows, and MQTT settlement before the backend returns.
+The `rulesforge-live` Slate preset requires absolute worker and provider paths in
+`FLOWIE_TEST_RULESFORGE_EXECUTABLE` and `FLOWIE_TEST_RULESFORGE_PROVIDER`. Run
+`slate test --preset rulesforge-live --target test_flowie_server_runtime` with a compatible
+SDK and the toolchain used to build Flowie.
+Windows LLVM-MinGW x64 CI takes `RULESFORGE_LIVE_VERSION` from the submitted
+`.env.example`. It requires the signed-release test with the published SDK after
+verifying the archive size, SHA-256, manifest and successful release-tag run.
 
 ### Admission and recovery across the two SQLite files
 
@@ -377,16 +415,76 @@ the coordinated backup before starting the previous binary.
 Keep pending and uncertain deliveries outside the history rotation. Reuse no journal sequence
 within a generation. A complete non-success HTTP response settles the attempted output and
 lets the worker acknowledge its batch. For temporary journal failures, the backend retains
-only the current result and retries its write at a bounded rate. Recovery leaves uncertain
+only the current result and retries its write at a bounded rate. A recorded HTTP outcome
+can be retried in the journal without repeating delivery. Recovery leaves uncertain
 deliveries recorded for inspection. Management HTTPS must start before the backend takes
 work from the journal.
+
+### Queue provider selection
+
+Select the Flowie FIFO provider at Server startup under `domain_release.queue`.
+This setting is required when `domain_release.rulesforge` is configured.
+The frontend writes to this queue and the Flowie consumer owns claims, recovery
+and completion. RulesForge supplies the current processor.
+The `db` provider uses TurboDB ORM and starts with the existing SQLite journal.
+The `redis` provider uses Redis Streams through TurboDB's Tedis SDK. Both providers
+carry the same queue state, including release bindings, QoS 2 admission receipts,
+task state, and output intents and outcomes. The MQTT session repository and the
+signed release store remain the authorities for their respective records.
+
+Use one active Flowie consumer per Domain release generation. The SQL provider
+orders by the committed sequence. The Redis provider uses one Stream per
+configured Domain namespace. It scopes admission to the active generation and
+persists the sequence, claim cursor and running task. It settles an interrupted
+running task before reading the next entry.
+Both enforce a capacity limit before admission and retain unsettled entries.
+Redis verification distinguishes an unused namespace from orphaned keys. It
+checks the digest binding, stream tail, cardinalities, cursor, running claim
+and every pending sequence and generation. At most 256 pending entries are
+read one at a time. This detects partial state loss. Loss of every key in
+the namespace is indistinguishable from first use without an external record.
+A failed SQLite rollback or a fenced Redis connection clears processing
+readiness and stops automatic journal retries until the owner is reopened.
+If SQLite has already rolled back the transaction, TurboDB 0.1.14 can fail
+its mandatory final rollback when the journal closes. The default ORM cleanup
+policy then terminates the process. Recovery in that case requires a restart.
+Recovery distinguishes unstarted jobs from interrupted attempts with uncertain
+external effects. Persist and reconcile the recorded outcome before acknowledging
+an entry in the queue.
+
+Commit the QoS 2 admission receipt and its task as one durable admission operation.
+MQTT confirmation follows durable admission. The Redis journal uses one local
+connection owned by a dedicated thread. Each mutating operation waits for local
+AOF sync on that connection with `WAITAOF`. The Redis request budget starts before waiting for the single connection.
+Output intent and result writes take the earlier of the worker deadline and
+the connection timeout. A caller may leave the queue before dispatch. After
+dispatch it retains its buffers until the I/O owner returns. A lost reply or
+unconfirmed write fences the connection until recovery. Outside the worker
+deadline, the consumer can settle an already observed result using journal
+I/O without sending the POST again. SQLite checks the deadline after acquiring
+its lock. It cannot interrupt an in-progress database call.
+The synchronous admission call keeps the
+MQTT message alive until the bounded operation finishes. The Redis instance must
+enable AOF and use `noeviction`.
+[Redis Stream range reads](https://redis.io/docs/latest/commands/xrange/) ·
+[Redis persistence confirmation](https://redis.io/docs/latest/commands/waitaof/)
+
+The selected provider owns the queue for its full lifetime. Switching providers
+requires pausing ingress, draining or explicitly settling outstanding work,
+reconciling admission receipts, and verifying the new store against the committed
+generation. Preserve the old store and its recovery point for rollback. Qualify
+both providers against FIFO, capacity, QoS 2 replay, and restart contracts.
+Flowie imports TurboDB's published `tedis` package. SQLite remains the deployment default.
 
 ### Status ownership and subscriptions
 
 Flowie reports the gateway state it observes and records rule processing and outbound
 delivery attempts. The release status endpoint reports `ready` when the installed MQTT
 ACL matches the committed generation and digest. When the ACL is unready, the observed
-generation is `null`. A successful downstream POST records acceptance by the receiving
+generation is `null`. The `processing_ready` field reports whether the observed RulesForge
+generation can accept new work. It is `null` without an observed RulesForge generation.
+A permanent backend fault stops new matching ingress. Existing QoS 2 receipts still
+settle retransmissions. A successful downstream POST records acceptance by the receiving
 endpoint. The downstream service records its own business outcome and reports completion
 through its application contract. A transport timeout leaves delivery uncertain.
 
@@ -421,6 +519,14 @@ independent of activation and forwarding in the Broker.
 
 ## Cutover and acceptance
 
+The serving executable requires a signed Domain configuration with RulesForge
+and a FIFO provider. Control authenticates identities through
+`POST /identity/authenticate` and authorizes package operations through
+`POST /internal/release/authorize`. The Broker assigns the effective ACL version
+from the active release. Policy editing and publication take place through
+Domain Packages. Historical Control policy records can be kept for cutover and
+rollback. Identity mutations use the current account repository.
+
 1. Add package admission and immutable storage behind the authenticated Control HTTPS transport.
    Qualify bounded `.tar.zst` admission and SM2/SM3 signing and verification using the installed
    SDKs. Confirm download preserves the exact package bytes.
@@ -443,7 +549,7 @@ independent of activation and forwarding in the Broker.
 | Data path | MQTT PUBLISH/SUBSCRIBE ACL outcomes, Domain rule filtering and fan-out, backend database commit and forwarding, verified HTTPS body and connection reuse, saturated queue, ambiguous sink timeout, old-generation response and bounded drain. For durable admission, test crashes around the inbox commit, worker batch acknowledgement, and backend completion. |
 | Operations | Cross-Domain request rejection, expired health observations, initial install, rotation and re-signed rollback, with no payload or secrets in diagnostics. |
 
-Use the existing CMake presets and formal CTest suites under Control and Server. The internal
+Use the existing Slate presets and the Control and Server test suites. The internal
 CHttp release listener implements the operations above for one Domain on HTTP/1.1. It
 requires a management client certificate. The local operator profile checks its leaf
 SHA-256. The Control profile authorizes the caller for each operation over HTTPS. Both

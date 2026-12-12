@@ -17,7 +17,7 @@ mTLS HTTPS 接收规则输出，并按自己的业务协议写库、告警或转
 | 凭据 | 使用方 | 用途 | 发送位置 |
 | --- | --- | --- | --- |
 | Management session token | 第三方管理后端 | 增删改用户、密码、Group、Role 和 ACL | `/v2/control/rpc` 的 `Authorization: Bearer` |
-| Service token | Flowie Broker 或其他受信服务 | 调用 Auth/ACL decision endpoint | `/v4/authenticate`、`/v4/acl/check` 的 bearer token |
+| Service token | Flowie Broker 或其他受信服务 | 调用身份认证入口 | `/identity/authenticate` 的 bearer token |
 | MQTT username/password | 设备或应用客户端 | MQTT CONNECT，然后 PUBLISH/SUBSCRIBE | MQTT CONNECT User Name 和 Password |
 
 第三方系统修改 Auth/ACL 数据时必须先用自己的 Domain、管理账号和密码创建 Management session，
@@ -25,7 +25,7 @@ mTLS HTTPS 接收规则输出，并按自己的业务协议写库、告警或转
 权限，也不是 MQTT 客户端密码。
 
 `service_domain` 只定位 service principal 的凭据命名空间。它不限制 Broker 可以认证的业务
-Domain，也不会自动加到 topic 前缀。拥有 `flowie_auth_client` 或 `flowie_acl_client` 的 service
+Domain，也不会自动加到 topic 前缀。拥有 `flowie_auth_client` 的 service
 principal 是 Broker 级受信身份，应只分配给受控后端。
 
 ## 接入流程
@@ -42,8 +42,8 @@ principal 是 Broker 级受信身份，应只分配给受控后端。
 
 MQTT 客户端
   -> 使用 username/password 连接 Flowie Broker
-  -> Broker 调 /v4/authenticate
-  -> Broker 对 CONNECT、SUBSCRIBE、PUBLISH 调 /v4/acl/check
+  -> Broker 调 /identity/authenticate
+  -> Broker 使用当前签名包里的 ACL 处理 CONNECT、SUBSCRIBE 和 PUBLISH
 ```
 
 初始 Domain 和首个管理账号必须由 Flowie 的 `system` Domain 管理员或部署引导流程创建。第三方
@@ -97,7 +97,7 @@ Role 不隐式包含 `viewer`。需要写入和查询的集成必须同时分配
 | Role 范围 | 明确列出 `viewer`、`user_admin`、`policy_admin` 或 `security_admin` |
 | Session 策略 | 当前 TTL、重新登录条件以及停用/撤权联系人 |
 
-不要交付 Broker 的 service token。它只供 Broker 调用 `/v4/authenticate` 和 `/v4/acl/check`，不能
+不要交付 Broker 的 service token。它只供 Broker 调用 `/identity/authenticate`，不能
 登录 Dashboard 或 Management RPC。
 
 ### 第三方后端登录验收
@@ -179,223 +179,23 @@ MQTT 登录时：
 - 当前全局 username 解析要求一个 username 只对应一个 enabled Domain；跨 Domain 重名会 fail
   closed，因此接入方应使用全局唯一 username，例如 `warehouse-device-202`。
 
-## 3. 创建 Role/Group 与 ACL
+## 3. 使用签名发布管理 ACL
 
-ACL 可以归属于 Role、Group 或单个 User。Role 规则供 Domain 内所有有效拥有该 Role 的用户使用，
-Group 规则供有效 Group 成员使用，User 规则用于个体覆盖。topic 是受限 MQTT filter；其中的
-`groups`、`devices` 等 segment 只是业务资源名称，不引用 Control Group。
+通过账户管理 RPC 建立 Role、Group 和 membership。将针对用户、角色或组的 ACL 规则写入
+Domain 的签名发布包，同时加入 RulesForge 的规则和输入映射。通过 Domain Packages 上传、
+校验并激活。规则变更和回滚均通过签名发布完成。
 
-例如，设备可以发布：
+[ACL 语法](ACL_GRAMMAR.md) · [打包、签名与激活](CONTROL_GUIDE.md#使用签名发布包管理独立-broker)
 
-```text
-warehouse/telemetry/warehouse-device-202/event
-```
+## 4. 为 Broker 配置身份认证凭据
 
-先创建业务 Role 并分配给用户（若已存在/已分配，则使用各查询接口确认状态，不要以新 request ID
-重复写入）：
+在 Control 创建 `principal_type: service` 的服务账号并分配 `flowie_auth_client`。
+用 `control.credential.generate` 生成 token，将其写入网关的 `service_token_ref` 所引用的 secret。
+网关将该 token 与服务账户的 Domain 和 ID 一起提交给 `POST /identity/authenticate`。
+Control 返回注册设备的身份、Domain、组和角色。网关根据本地签名发布选择 ACL 代次。
 
-```json
-{"jsonrpc":"2.0","method":"control.role.create","params":{"role_id":"device-publisher","request_id":"device-publisher-create"},"id":"role-create-1"}
-```
-
-```json
-{"jsonrpc":"2.0","method":"control.role.assign","params":{"principal_id":"warehouse-device-202","role_id":"device-publisher","request_id":"warehouse-device-202-publisher-assign"},"id":"role-assign-1"}
-```
-
-先在不修改草稿的情况下校验拟议 ACL。第三方后端应把用户模板展开为每个实际主体的结构化
-`changes`，再调用 `control.policy.dry_run`；不要让浏览器直接持有 Flowie Management session：
-
-```json
-{
-  "jsonrpc": "2.0",
-  "method": "control.policy.dry_run",
-  "params": {
-    "changes": [{
-      "operation": "put",
-      "subject_kind": "role",
-      "subject_id": "device-publisher",
-      "ordinal": 10,
-      "connection": "allow",
-      "entries": [
-        {"effect": "allow", "access": "write", "topic": "warehouse/telemetry/%u/{event,heartbeat}"}
-      ]
-    }]
-  },
-  "id": "acl-dry-run-1"
-}
-```
-
-候选策略有问题时，RPC 仍返回正常 `result`，其中 `valid: false` 和 `diagnostics` 给出主体、ordinal、
-规则数量或空策略错误；请求结构错误才返回 `-32602`。dry-run 不修改 draft、revision 或 audit，也不
-publish，因此无需 `request_id`。它返回的 `store_revision` 是校验快照版本；后续写入仍可能发生竞态。
-
-校验通过后，再为业务 Role 保存同一份结构化 ACL：
-
-```json
-{
-  "jsonrpc": "2.0",
-  "method": "control.policy.subject_rule.put",
-  "params": {
-    "subject_kind": "role",
-    "subject_id": "device-publisher",
-    "ordinal": 10,
-    "connection": "allow",
-    "entries": [
-      {"effect": "allow", "access": "write", "topic": "warehouse/telemetry/%u/{event,heartbeat}"},
-      {"effect": "allow", "access": "read", "topic": "warehouse/commands/%c/+"},
-      {"effect": "deny", "access": "readwrite", "topic": "warehouse/telemetry/%u/private"}
-    ],
-    "request_id": "warehouse-device-publisher-acl-v1"
-  },
-  "id": "acl-put-1"
-}
-```
-
-然后校验并发布整个 Domain 的草稿：
-
-```json
-{"jsonrpc":"2.0","method":"control.policy.validate","params":{},"id":"acl-validate-1"}
-```
-
-```json
-{
-  "jsonrpc": "2.0",
-  "method": "control.policy.publish",
-  "params": {"request_id": "warehouse-policy-v1"},
-  "id": "acl-publish-1"
-}
-```
-
-同一 `(subject type, subject ID)` 在同一 Domain 只能保存一份 ACL 文档；不同类型可以使用同名 ID。
-更新时替换该文档，删除时删除整份文档；只有成功 `publish` 后才改变 Broker 使用的 active policy。
-所有适用的 Role、Group、User 规则共同求值，任一匹配 deny 优先。`read` 是 SUBSCRIBE，`write` 是
-PUBLISH；`%u` 匹配 MQTT username，`%c` 匹配 MQTT client ID。
-
-完整 grammar、canonical 格式、wildcard 和容量限制见 [ACL_GRAMMAR.md](ACL_GRAMMAR.md)。
-
-## 4. 配置 Broker 的 service credential
-
-Flowie Broker 调用 Control Auth/ACL endpoint 前，需要一个数据库生成的 service principal：
-
-1. 在一个受控 Domain 创建 `principal_type: service` 的 principal，例如 `broker-main`。
-2. 创建并分配精确 Role `flowie_auth_client` 和 `flowie_acl_client`。
-3. 调 `control.credential.generate` 生成 token；明文只在成功响应中返回一次。
-4. 将 token 原样写入 secret manager 或环境变量，不要 Base64 解码，不要写入 YAML。
-
-也可以在 Control Dashboard 完成同一流程。`system/system_admin` 在 Overview 选择 **Add domain**
-创建 Domain，然后切换到该 Domain；在 Users 页面创建 Type 为 `service` 的用户，在 Roles 页面创建并
-分配所需 endpoint Role，最后回到 Users 对该 service 用户选择 **Issue token**。成功后页面只显示一次
-Domain、Service ID 和 token；应立即复制到 secret manager。刷新或关闭提示后不能恢复明文，再次选择
-**Issue token** 会立即轮换 credential 并使旧 token 失效；**Revoke token** 会立即禁用当前 token。
-Domain 本身不持有 token，token 始终属于该 Domain 下选定的 service principal。
-
-以下请求均由 `platform-services` Domain 的 `security_admin` session 发送。先创建 service
-principal：
-
-```json
-{
-  "jsonrpc": "2.0",
-  "method": "control.user.create",
-  "params": {
-    "principal_id": "broker-main",
-    "principal_type": "service",
-    "request_id": "broker-main-create"
-  },
-  "id": "broker-create-1"
-}
-```
-
-首次部署时创建两个 endpoint Role；已经存在时不要重复创建：
-
-```json
-{
-  "jsonrpc": "2.0",
-  "method": "control.role.create",
-  "params": {"role_id": "flowie_auth_client", "request_id": "role-auth-client-create"},
-  "id": "role-create-1"
-}
-```
-
-```json
-{
-  "jsonrpc": "2.0",
-  "method": "control.role.create",
-  "params": {"role_id": "flowie_acl_client", "request_id": "role-acl-client-create"},
-  "id": "role-create-2"
-}
-```
-
-分别调用 `control.role.assign`，将两个 Role 分配给 `broker-main`：
-
-```json
-{
-  "jsonrpc": "2.0",
-  "method": "control.role.assign",
-  "params": {
-    "principal_id": "broker-main",
-    "role_id": "flowie_auth_client",
-    "request_id": "broker-main-auth-role"
-  },
-  "id": "role-assign-1"
-}
-```
-
-第二次请求把 `role_id`、`request_id` 和 `id` 分别改为 `flowie_acl_client`、
-`broker-main-acl-role` 和 `role-assign-2`。最后生成 token：
-
-```json
-{
-  "jsonrpc": "2.0",
-  "method": "control.credential.generate",
-  "params": {"principal_id": "broker-main", "request_id": "broker-main-token-v1"},
-  "id": "credential-generate-1"
-}
-```
-
-成功响应中的 `result.token` 是 `flw_mqtt_v1_<Base64URL-no-padding>` 形式的完整 secret；前缀是
-credential 格式版本，不表示它只能作为 MQTT 客户端密码。
-
-Flowie channel 配置示例：
-
-```yaml
-channels:
-  mqtt.auth-service:
-    kind: auth_provider
-    config:
-      backend: https
-      url: https://control.example.com/v4/authenticate
-      method: password
-      service_id: broker-main
-      service_domain: platform-services
-      service_token_ref: env://FLOWIE_AUTH_SERVICE_TOKEN
-      timeout_ms: 3000
-      max_secret_size: 4096
-
-  mqtt.acl-service:
-    kind: acl_provider
-    config:
-      backend: https
-      url: https://control.example.com/v4/acl/check
-      service_id: broker-main
-      service_domain: platform-services
-      service_token_ref: env://FLOWIE_AUTH_SERVICE_TOKEN
-      timeout_ms: 3000
-      max_response_size: 65536
-```
-
-`platform-services` 是 `broker-main` 所属的 service credential Domain，不是 Broker 唯一支持的业务
-Domain。认证结果中的用户 Domain 才决定 ACL policy 和 topic tree。
-
-HTTP 请求必须同时提供：
-
-```http
-Authorization: Bearer <service-token>
-X-Flowie-Service-Id: broker-main
-X-Flowie-Service-Domain: platform-services
-```
-
-缺少 header、token 错误、principal disabled、credential revoked、Domain/ID 不匹配或缺少 endpoint
-Role 时均拒绝。不要把 service token 交给 MQTT 客户端。
+[服务账户命令](MANAGEMENT_RPC_API.md#users-passwords-and-credentials) ·
+[Domain 身份认证配置](CONTROL_GUIDE.md#domain-发布模式的-https-用户认证)
 
 ## 5. MQTT 客户端行为
 
@@ -420,8 +220,8 @@ password，避免保存明文。
 典型流程是：
 
 1. MQTT CONNECT 发送 username/password/client ID。
-2. Broker 通过 `/v4/authenticate` 获得 principal、Domain、Group、Role 和 policy version。
-3. Broker 对 CONNECT 和后续 SUBSCRIBE/PUBLISH 调 `/v4/acl/check`。
+2. Broker 通过 `/identity/authenticate` 获得 principal、Domain、Group 和 Role。
+3. Broker 使用当前签名发布的 ACL 判定 CONNECT 和后续 SUBSCRIBE/PUBLISH。
 4. ACL 默认拒绝；只有已发布规则允许的操作通过，匹配的显式 deny 优先。
 
 客户端不能通过 topic、header 或 username 自行声明 Domain。Domain 来自通过 credential 校验的
@@ -454,6 +254,6 @@ Control 记录；客户端应用只负责对配置中的 topic 收发消息。
 - 自定义 ACL 已先对所有实际主体执行 `control.policy.dry_run`，再保存、validate 并 publish，而不只是
   在前端做字符串校验或只保存到 draft。
 - Broker 配置没有业务 `domain` 字段，只有 service credential 的 `service_domain`。
-- Auth 与 ACL URL 分别为 `/v4/authenticate` 和 `/v4/acl/check`。
+- Auth 与 ACL URL 分别为 `/identity/authenticate`。
 - service token 只存在于 secret provider，MQTT 客户端未持有该 token。
 - credential rotate/revoke、账号 disable、错误 Domain 和错误 token 均经过拒绝测试。

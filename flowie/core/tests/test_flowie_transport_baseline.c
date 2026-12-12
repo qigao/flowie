@@ -1,6 +1,6 @@
 #include "flowie.h"
-#include "flowie_mqtt_client.h"
-#include "flowie_test_cnet.h"
+#include "mqtt_client.h"
+#include "test_cnet.h"
 #include "tls_test_pki.h"
 
 #include "tinytest.h"

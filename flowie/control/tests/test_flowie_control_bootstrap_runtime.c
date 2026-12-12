@@ -1,6 +1,6 @@
-#include "flowie_control_runtime_internal.h"
-#include "flowie_control_store_internal.h"
-#include "flowie_control_test_turbodb.h"
+#include "control_runtime.h"
+#include "control_store.h"
+#include "control_test_turbodb.h"
 
 #include "tinytest.h"
 #include "tls_test_support.h"

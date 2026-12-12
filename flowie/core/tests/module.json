@@ -1,12 +1,13 @@
 {
   "targets": {
     "test_flowie_core": {
+      "when": {"os": ["windows", "linux", "macos"]},
       "kind": "executable",
       "sources": {
         "files": ["test_flowie_core.c"]
       },
       "private": {
-        "deps": ["flowie", "flowie_transport", "flowie_connection", "salts_tinytest"],
+        "deps": ["flowie", "flowie_transport", "flowie_connection", "tinytest"],
         "includeDirs": ["$root/flowie/core/src"]
       },
       "test": {
@@ -14,12 +15,13 @@
       }
     },
     "test_flowie_security": {
+      "when": {"os": ["windows", "linux", "macos"]},
       "kind": "executable",
       "sources": {
-        "files": ["test_flowie_security.c", "$root/flowie/core/src/flowie_security.c"]
+        "files": ["test_flowie_security.c", "$root/flowie/core/src/security.c"]
       },
       "private": {
-        "deps": ["salts_core", "salts_tinytest"],
+        "deps": ["salts", "tinytest"],
         "includeDirs": ["$root/flowie/core/include", "$root/flowie/transport/include"],
         "defines": {
           "FLOWIE_BUILD": null
@@ -30,12 +32,13 @@
       }
     },
     "test_flowie_endpoint": {
+      "when": {"os": ["windows", "linux", "macos"]},
       "kind": "executable",
       "sources": {
         "files": ["test_flowie.c"]
       },
       "private": {
-        "deps": ["flowie", "flowie_protocol", "salts_core", "salts_ltv_parser", "salts_tinytest"],
+        "deps": ["flowie", "flowie_protocol", "salts", "binary_parser", "tinytest"],
         "includeDirs": ["$root/flowie/core/src"]
       },
       "test": {
@@ -43,12 +46,13 @@
       }
     },
     "test_flowie_ingress": {
+      "when": {"os": ["windows", "linux", "macos"]},
       "kind": "executable",
       "sources": {
         "files": ["test_flowie_ingress.c"]
       },
       "private": {
-        "deps": ["flowie", "salts_core", "salts_tinytest"],
+        "deps": ["flowie", "salts", "tinytest"],
         "includeDirs": ["$root/flowie/core/src"]
       },
       "test": {
@@ -56,12 +60,13 @@
       }
     },
     "test_flowie_session_delivery_index": {
+      "when": {"os": ["windows", "linux", "macos"]},
       "kind": "executable",
       "sources": {
         "files": ["test_flowie_session_delivery_index.c"]
       },
       "private": {
-        "deps": ["flowie", "salts_core", "salts_tinytest"],
+        "deps": ["flowie", "salts", "tinytest"],
         "includeDirs": ["$root/flowie/core/src"]
       },
       "test": {
@@ -69,42 +74,63 @@
       }
     },
     "test_flowie_transport_baseline": {
+      "when": {"os": ["windows", "linux", "macos"]},
       "kind": "executable",
       "sources": {
         "files": ["test_flowie_transport_baseline.c"]
       },
       "private": {
-        "deps": ["flowie", "flowie_client", "flowie_protocol", "gmssl", "salts_cnet", "salts_tinytest"],
-        "includeDirs": ["$root/tests/support"],
-        "libs": ["ws2_32"]
+        "deps": ["flowie", "flowie_client", "flowie_protocol", "gmssl", "cnet", "tinytest"],
+        "includeDirs": ["$root/tests/support"]
       },
+      "variants": [
+        {
+          "when": {
+            "os": "windows"
+          },
+          "private": {
+            "libs": ["ws2_32"]
+          }
+        }
+      ],
       "test": {
         "labels": ["flowie", "flowie-release", "mqtt-flowie/transport", "mqtt-security"],
         "timeout": 120
       }
     },
     "test_flowie_mqtt_endurance": {
+      "when": {"os": ["windows", "linux", "macos"]},
       "kind": "executable",
       "sources": {
         "files": ["test_flowie_mqtt_endurance.c"]
       },
       "private": {
-        "deps": ["flowie", "flowie_protocol", "salts_cnet", "salts_tinytest"],
-        "includeDirs": ["../src", "$root/tests/support"],
-        "libs": ["ws2_32"]
+        "deps": ["flowie", "flowie_protocol", "cnet", "tinytest"],
+        "includeDirs": ["../src", "$root/flowie/transport/src", "$root/tests/support"]
       },
+      "variants": [
+        {
+          "when": {
+            "os": "windows"
+          },
+          "private": {
+            "libs": ["ws2_32"]
+          }
+        }
+      ],
       "test": {
         "labels": ["flowie", "flowie-release", "mqtt-endurance", "mqtt-persistence"],
         "timeout": 300
       }
     },
     "test_flowie_protocol_repository": {
+      "when": {"os": ["windows", "linux", "macos"]},
       "kind": "executable",
       "sources": {
         "files": ["test_flowie_protocol_repository.c"]
       },
       "private": {
-        "deps": ["flowie", "flowie_orm_flow", "flowie_protocol", "salts_cnet", "salts_tinytest"],
+        "deps": ["flowie", "flowie_orm_flow", "flowie_protocol", "cnet", "tinytest"],
         "includeDirs": ["$root/tests/support"]
       },
       "test": {
@@ -112,27 +138,48 @@
       }
     },
     "test_flowie_orm_runtime": {
+      "when": {"os": ["windows", "linux", "macos"]},
       "kind": "executable",
       "sources": {
         "files": ["test_flowie_orm_runtime.c"]
       },
       "private": {
-        "deps": ["flowie_orm_flow", "salts_tinytest"],
-        "defines": {
-          "FLOWIE_TEST_SQLITE_MODULE": "\"${envPath:TURBODB_ROOT}/lib/turbodb/drivers/turbodb_driver_sqlite.dll\""
-        }
+        "deps": ["flowie_orm_flow", "tinytest"]
       },
       "test": {
         "labels": ["flowie", "flowie-release", "storage"]
-      }
+      },
+      "variants": [
+        {
+          "when": {
+            "os": "windows"
+          },
+          "private": {
+            "defines": {
+              "FLOWIE_TEST_SQLITE_MODULE": "\"${envPath:TURBODB_ROOT}/lib/turbodb/drivers/turbodb_driver_sqlite.dll\""
+            }
+          }
+        },
+        {
+          "when": {
+            "os": ["linux", "macos"]
+          },
+          "private": {
+            "defines": {
+              "FLOWIE_TEST_SQLITE_MODULE": "\"${envPath:TURBODB_ROOT}/lib/turbodb/drivers/turbodb_driver_sqlite.so\""
+            }
+          }
+        }
+      ]
     },
     "test_flowie_cluster": {
+      "when": {"os": ["windows", "linux", "macos"]},
       "kind": "executable",
       "sources": {
         "files": ["test_flowie_cluster.c"]
       },
       "private": {
-        "deps": ["flowie", "salts_tinytest"],
+        "deps": ["flowie", "tinytest"],
         "includeDirs": ["$root/flowie/core/src/cluster"]
       },
       "test": {
@@ -140,17 +187,91 @@
       }
     },
     "test_flowie_topic_index": {
+      "when": {"os": ["windows", "linux", "macos"]},
       "kind": "executable",
       "sources": {
         "files": ["test_flowie_topic_index.c"]
       },
       "private": {
-        "deps": ["flowie", "cmeta_cstl", "salts_tinytest"],
+        "deps": ["flowie", "cmeta_cstl", "tinytest"],
         "includeDirs": ["../src/cluster", "../src", "../../detail"]
       },
       "test": {
         "labels": ["flowie", "mqtt", "topic-index"]
       }
+    },
+    "test_flowie_protocol_repository_turbodb_live": {
+      "kind": "executable",
+      "when": {
+        "config": "postgres-live"
+      },
+      "sources": {
+        "files": ["test_flowie_protocol_repository_turbodb_live.c"]
+      },
+      "private": {
+        "deps": ["flowie", "flowie_orm_flow", "tinytest"]
+      },
+      "test": {
+        "labels": ["flowie", "live", "turbodb", "postgresql", "storage"],
+        "timeout": 120
+      }
+    },
+    "test_flowie_mqtt_soak": {
+      "kind": "executable",
+      "when": {
+        "os": ["windows", "linux", "macos"],
+        "config": ["release", "soak", "cluster"]
+      },
+      "sources": {
+        "files": ["test_flowie_mqtt_soak.c"]
+      },
+      "private": {
+        "deps": ["flowie", "cmeta_cstl", "tinytest"],
+        "includeDirs": ["../src", "$root/flowie/detail"],
+        "defines": {
+          "FLOWIE_SOAK_ENDURANCE_TEST": "\"$builddir/bin/test_flowie_mqtt_endurance${host:exe}\"",
+          "FLOWIE_SOAK_CLIENT_CLOSE_TEST": "\"$builddir/bin/test_flowie_mqtt_client_close_full${host:exe}\"",
+          "FLOWIE_SOAK_TRANSPORT_BASELINE_TEST": "\"$builddir/bin/test_flowie_transport_baseline${host:exe}\"",
+          "FLOWIE_SOAK_INGRESS_TEST": "\"$builddir/bin/test_flowie_ingress${host:exe}\""
+        }
+      },
+      "test": {
+        "labels": ["flowie", "mqtt-soak", "nightly"],
+        "timeout": 1800
+      },
+      "runtimeDeps": ["test_flowie_mqtt_endurance", "test_flowie_mqtt_client_close_full", "test_flowie_transport_baseline", "test_flowie_ingress"],
+      "variants": [
+        {
+          "when": {
+            "os": "windows"
+          },
+          "private": {
+            "libs": ["psapi"]
+          }
+        },
+        {
+          "when": {
+            "os": "macos"
+          },
+          "private": {
+            "libs": ["proc"]
+          }
+        },
+        {
+          "when": {
+            "config": "cluster"
+          },
+          "runtimeDeps": ["test_flowie_cluster_raft_store", "test_flowie_cluster_raft_runtime", "test_flowie_cluster_raft_generation"],
+          "private": {
+            "defines": {
+              "FLOWIE_SOAK_WITH_RAFT": "1",
+              "FLOWIE_SOAK_RAFT_STORE_TEST": "\"$builddir/bin/test_flowie_cluster_raft_store${host:exe}\"",
+              "FLOWIE_SOAK_RAFT_RUNTIME_TEST": "\"$builddir/bin/test_flowie_cluster_raft_runtime${host:exe}\"",
+              "FLOWIE_SOAK_RAFT_GENERATION_TEST": "\"$builddir/bin/test_flowie_cluster_raft_generation${host:exe}\""
+            }
+          }
+        }
+      ]
     }
   }
 }

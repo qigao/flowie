@@ -1,11 +1,11 @@
-#include "flowie_stl_error_internal.h"
+#include "stl_error.h"
 
 #include <cstl.h>
 #include <cstl.h>
 #include <cstl.h>
 #include <cstl.h>
 
-#include "flowie_topic_index_internal.h"
+#include "topic_index.h"
 
 #include "tinytest.h"
 #include <core/error.h>

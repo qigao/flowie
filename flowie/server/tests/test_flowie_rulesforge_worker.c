@@ -1,8 +1,9 @@
 #define TINYTEST_NO_MAIN
 #include <tinytest.h>
 
-#include "flowie_rulesforge_worker_internal.h"
+#include "rulesforge_worker.h"
 
+#include <core/clock.h>
 #include <core/error.h>
 
 #include <stdio.h>
@@ -51,6 +52,20 @@ static int peer_main(const char *mode) {
     size_t size = ((size_t)header[0] << 24u) | ((size_t)header[1] << 16u) |
                   ((size_t)header[2] << 8u) | header[3];
     if (!size || size > sizeof(request) || fread(request, 1u, size, stdin) != size) return 1;
+    if (request[0] == 'V') {
+      static const unsigned char valid[] = "V\0\x06orders\0\x05Order";
+      static const unsigned char invalid[] = "V\0\x06orders\0\x05Other";
+      static const unsigned char rejected[] = {'E', 0, 0, 0, 2};
+      if (unsettled || size != sizeof(valid) - 1u) return 1;
+      if (!memcmp(request, valid, size)) {
+        if (!peer_frame((const unsigned char *)"K", 1u)) return 1;
+      } else if (!memcmp(request, invalid, size)) {
+        if (!peer_frame(rejected, sizeof(rejected))) return 1;
+      } else {
+        return 1;
+      }
+      continue;
+    }
     if (request[0] == 'A') {
       if (!unsettled || size != 9u || request[8] != id) return 1;
       if (!peer_frame((const unsigned char *)"K", 1u)) return 1;
@@ -60,10 +75,10 @@ static int peer_main(const char *mode) {
     if (unsettled || (request[0] != 'P' && request[0] != 'W' && request[0] != 'D')) return 1;
     unsigned char batch[36] = {'B'};
     batch[8] = (unsigned char)++id;
-    batch[17] = request[0] == 'W' ? 1u : 0u;
+    batch[17] = request[0] == 'W' && id == 5u ? 1u : 0u;
     size_t response = 20u;
-    if (request[0] != 'D') {
-      const int high = id == 2u;
+    if (request[0] == 'W' && id >= 3u && id <= 5u) {
+      const int high = id == 4u;
       batch[19] = 1;
       batch[21] = 6;
       memcpy(batch + 22u, "alerts", 6u);
@@ -105,21 +120,29 @@ spec("Flowie RulesForge worker process") {
     check_equal(flowie_rulesforge_worker_push(worker, 200, "later", "orders", "Order",
         event_json, sizeof(event_json) - 1u, &batch), SALTS_OK);
     check_equal(batch.id, 1u);
-    check_output(&batch, "normal");
+    check_equal(batch.output_count, 0u);
     check_equal(flowie_rulesforge_worker_ack(worker, 2u), SALTS_EINVAL);
     check_equal(flowie_rulesforge_worker_ack(worker, batch.id), SALTS_OK);
-    check_equal(flowie_rulesforge_worker_push(worker, 100, "earlier", "orders", "Order",
+    check_equal(flowie_rulesforge_worker_push(worker, 110, "earlier", "orders", "Order",
         event_json, sizeof(event_json) - 1u, &batch), SALTS_OK);
     check_equal(batch.id, 2u);
+    check_equal(batch.output_count, 0u);
+    check_equal(flowie_rulesforge_worker_ack(worker, batch.id), SALTS_OK);
+    check_equal(flowie_rulesforge_worker_watermark(worker, 110, &batch), SALTS_OK);
+    check_equal(batch.id, 3u);
+    check_output(&batch, "normal");
+    check_equal(flowie_rulesforge_worker_ack(worker, batch.id), SALTS_OK);
+    check_equal(flowie_rulesforge_worker_watermark(worker, 200, &batch), SALTS_OK);
+    check_equal(batch.id, 4u);
     check_output(&batch, "high");
     check_equal(flowie_rulesforge_worker_ack(worker, batch.id), SALTS_OK);
-    check_equal(flowie_rulesforge_worker_watermark(worker, 201, &batch), SALTS_OK);
-    check_equal(batch.id, 3u);
+    check_equal(flowie_rulesforge_worker_watermark(worker, 210, &batch), SALTS_OK);
+    check_equal(batch.id, 5u);
     check_equal(batch.expired, 1u);
     check_output(&batch, "normal");
     check_equal(flowie_rulesforge_worker_ack(worker, batch.id), SALTS_OK);
     check_equal(flowie_rulesforge_worker_drain(worker, &batch), SALTS_OK);
-    check_equal(batch.id, 4u);
+    check_equal(batch.id, 6u);
     check_equal(batch.output_count, 0u);
     check_equal(flowie_rulesforge_worker_ack(worker, batch.id), SALTS_OK);
     check_equal(flowie_rulesforge_worker_close(&worker), SALTS_OK);
@@ -130,6 +153,19 @@ spec("Flowie RulesForge worker process") {
     check_equal(flowie_rulesforge_worker_open(test_program, "--peer-not-ready", 300u,
         &worker), SALTS_ETIMEDOUT);
     check_null(worker);
+  }
+
+  it("validates routes without creating a result batch") {
+    check_equal(flowie_rulesforge_worker_open(test_program, "--peer-normal", 5000u, &worker),
+        SALTS_OK);
+    check_equal(flowie_rulesforge_worker_validate_route(worker, "orders", "Other"), SALTS_EINVAL);
+    check_equal(flowie_rulesforge_worker_validate_route(worker, "orders", "Order"), SALTS_OK);
+    flowie_rulesforge_batch_t batch = {0};
+    check_equal(flowie_rulesforge_worker_drain(worker, &batch), SALTS_OK);
+    check_equal(batch.id, 1u);
+    check_equal(flowie_rulesforge_worker_validate_route(worker, "orders", "Order"), SALTS_EBUSY);
+    check_equal(flowie_rulesforge_worker_ack(worker, batch.id), SALTS_OK);
+    check_equal(flowie_rulesforge_worker_close(&worker), SALTS_OK);
   }
 
   it("times out blocked I/O and keeps the original fault") {
@@ -160,6 +196,16 @@ spec("Flowie RulesForge worker process") {
     check_equal(flowie_rulesforge_worker_drain(worker, &batch), SALTS_OK);
     check_equal(flowie_rulesforge_worker_drain(worker, &batch), SALTS_EBUSY);
     check_equal(flowie_rulesforge_worker_close(&worker), SALTS_ECANCELED);
+  }
+
+  it("does not grant a new timeout to acknowledgement after the job deadline") {
+    check_equal(flowie_rulesforge_worker_open(test_program, "--peer-normal", 5000u,
+        &worker), SALTS_OK);
+    flowie_rulesforge_batch_t batch = {0};
+    check_equal(flowie_rulesforge_worker_drain(worker, &batch), SALTS_OK);
+    flowie_rulesforge_worker_set_deadline(worker, monotonic_ms());
+    check_equal(flowie_rulesforge_worker_ack(worker, batch.id), SALTS_ETIMEDOUT);
+    check_equal(flowie_rulesforge_worker_close(&worker), SALTS_ETIMEDOUT);
   }
 }
 

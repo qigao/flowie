@@ -3,12 +3,11 @@
   "targets": {
     "flowie_openwtl": {
       "kind": "header_only",
-      "when": {"os": "windows", "driver": "llvm-mingw", "config": "workbench"},
+      "when": {
+        "os": "windows"
+      },
       "public": {
-        "requiredIncludeDirs": [
-          "${envPath:FLOWIE_OPENWTL_ROOT}/wtl/Include",
-          "${envPath:FLOWIE_OPENWTL_ROOT}/alt/include"
-        ],
+        "requiredIncludeDirs": ["${envPath:FLOWIE_OPENWTL_ROOT}/wtl/Include", "${envPath:FLOWIE_OPENWTL_ROOT}/alt/include"],
         "defines": {
           "UNICODE": null,
           "_UNICODE": null,
@@ -16,44 +15,99 @@
           "WINVER": "0x0601",
           "_WIN32_IE": "0x0601"
         },
-        "libs": ["ole32", "oleaut32", "uuid", "advapi32", "comctl32", "gdi32", "user32",
-          "shell32", "shlwapi", "comdlg32", "uxtheme", "msimg32", "dwmapi"]
-      },
-      "install": {
-        "assets": [
-          {"from": "${envPath:FLOWIE_OPENWTL_ROOT}/LICENSE", "to": "share/licenses/Flowie/OpenWTL"},
-          {"from": "${envPath:FLOWIE_OPENWTL_ROOT}/wtl/MS-PL.txt", "to": "share/licenses/Flowie/OpenWTL"}
+        "libs": [
+          "ole32",
+          "oleaut32",
+          "uuid",
+          "advapi32",
+          "comctl32",
+          "gdi32",
+          "user32",
+          "shell32",
+          "shlwapi",
+          "comdlg32",
+          "uxtheme",
+          "msimg32",
+          "dwmapi"
         ]
       }
     },
     "flowie_workbench_resources": {
       "kind": "header_only",
-      "when": {"os": "windows", "driver": "llvm-mingw", "config": "workbench"},
-      "public": {"libs": ["$builddir/gen/workbench/workbench.res"]},
-      "preTasks": [
+      "when": {
+        "os": "windows"
+      },
+      "public": {
+        "libs": ["$builddir/gen/workbench/workbench.res"]
+      },
+      "variants": [
         {
-          "name": "compile_resources",
-          "tool": "windres",
-          "inputs": ["src/workbench.rc", "src/workbench.manifest", "src/ui/connection_resource.h"],
-          "outputs": ["$builddir/gen/workbench/workbench.res"],
-          "args": ["-I", "$moduledir/src", "-i", "$moduledir/src/workbench.rc", "-O", "res",
-            "-o", "$builddir/gen/workbench/workbench.res"]
+          "when": {
+            "driver": "llvm-mingw"
+          },
+          "preTasks": [
+            {
+              "name": "compile_resources",
+              "tool": "windres",
+              "inputs": ["src/workbench.rc", "src/workbench.manifest", "src/ui/connection_resource.h"],
+              "outputs": ["$builddir/gen/workbench/workbench.res"],
+              "args": [
+                "-I",
+                "$moduledir/src",
+                "-i",
+                "$moduledir/src/workbench.rc",
+                "-O",
+                "res",
+                "-o",
+                "$builddir/gen/workbench/workbench.res"
+              ]
+            }
+          ]
+        },
+        {
+          "when": {
+            "driver": "msvc"
+          },
+          "preTasks": [
+            {
+              "name": "compile_resources",
+              "program": "rc.exe",
+              "inputs": ["src/workbench.rc", "src/workbench.manifest", "src/ui/connection_resource.h"],
+              "outputs": ["$builddir/gen/workbench/workbench.res"],
+              "args": [
+                "/nologo",
+                "/I",
+                "$moduledir/src",
+                "/fo",
+                "$builddir/gen/workbench/workbench.res",
+                "$moduledir/src/workbench.rc"
+              ]
+            }
+          ]
         }
       ]
     },
     "flowie_workbench_model": {
       "kind": "static",
-      "when": {"os": "windows", "driver": "llvm-mingw", "config": "workbench"},
-      "sources": {"files": ["src/workbench.cpp", "src/workbench_cookies.cpp", "src/workbench_tools.cpp"]},
+      "when": {
+        "os": "windows"
+      },
+      "sources": {
+        "files": ["src/workbench.cpp", "src/workbench_cookies.cpp", "src/workbench_tools.cpp"]
+      },
       "public": {
         "includeDirs": ["src"],
-        "deps": ["flowie_client", "salts_core", "salts_json_parser"]
+        "deps": ["flowie_client", "salts", "json_parser"]
       },
-      "private": {"deps": ["chttp_client", "salts_cnet", "salts_datetime_parser", "salts_serial", "salts_uri"]}
+      "private": {
+        "deps": ["chttp_client", "cnet", "datetime_parser", "serial", "uri_parser"]
+      }
     },
     "flowie_workbench_ui": {
       "kind": "static",
-      "when": {"os": "windows", "driver": "llvm-mingw", "config": "workbench"},
+      "when": {
+        "os": "windows"
+      },
       "sources": {
         "files": [
           "src/main_protocol_window.cpp",
@@ -76,19 +130,56 @@
         ]
       },
       "public": {
-        "defines": {"NOMINMAX": null},
+        "defines": {
+          "NOMINMAX": null
+        },
         "deps": ["flowie_workbench_model", "flowie_openwtl"]
       },
-      "private": {"deps": ["salts_ini_parser"]}
+      "private": {
+        "deps": ["ini_parser"]
+      }
     },
     "flowie_mqtt_workbench": {
       "kind": "executable",
-      "when": {"os": "windows", "driver": "llvm-mingw", "config": "workbench"},
-      "sources": {"files": ["src/main.cpp"]},
+      "when": {
+        "os": "windows"
+      },
+      "sources": {
+        "files": ["src/main.cpp"]
+      },
       "private": {
-        "deps": ["flowie_workbench_ui", "flowie_workbench_resources"],
-        "linkFlags": ["-mwindows", "-municode"]
-      }
+        "deps": ["flowie_workbench_ui", "flowie_workbench_resources"]
+      },
+      "install": {
+        "assets": [
+          {
+            "from": "${envPath:FLOWIE_OPENWTL_ROOT}/LICENSE",
+            "to": "share/licenses/Flowie/OpenWTL"
+          },
+          {
+            "from": "${envPath:FLOWIE_OPENWTL_ROOT}/wtl/MS-PL.txt",
+            "to": "share/licenses/Flowie/OpenWTL"
+          }
+        ]
+      },
+      "variants": [
+        {
+          "when": {
+            "driver": "llvm-mingw"
+          },
+          "private": {
+            "linkFlags": ["-mwindows", "-municode"]
+          }
+        },
+        {
+          "when": {
+            "driver": "msvc"
+          },
+          "private": {
+            "linkFlags": ["/SUBSYSTEM:WINDOWS", "/MANIFEST:NO"]
+          }
+        }
+      ]
     }
   }
 }

@@ -1,6 +1,6 @@
 // re2c $INPUT -o $OUTPUT
-#include "flowie_control_acl_internal.h"
-#include "flowie_control_acl_grammar_gen.h"
+#include "control_acl.h"
+#include "control_acl_grammar_gen.h"
 
 #include <string.h>
 

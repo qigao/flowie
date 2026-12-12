@@ -131,7 +131,7 @@ is_positive_integer "$HEALTH_ATTEMPTS" || fail '--health-attempts must be a posi
 is_positive_integer "$HEALTH_INTERVAL_SECONDS" ||
   fail '--health-interval-seconds must be a positive integer'
 
-for command in ctest docker od tr; do
+for command in slate python3 docker od tr; do
   command -v "$command" >/dev/null 2>&1 || fail "required command not found: $command"
 done
 
@@ -198,9 +198,23 @@ EOF
 
 export FLOWIE_TURBODB_TEST_CONNINFO="host=127.0.0.1 port=$POSTGRES_PORT dbname=$POSTGRES_DATABASE user=$POSTGRES_USER password=$POSTGRES_PASSWORD sslmode=disable"
 
-ctest --test-dir "$BUILD_DIR" --output-on-failure --no-tests=error \
-  -R '^(test_flowie_protocol_repository_turbodb_live|test_flowie_control_turbodb_live)$' \
-  --output-junit "$ARTIFACT_ROOT/turbodb-postgres-live.xml"
+status=0
+for suite in test_flowie_protocol_repository_turbodb_live test_flowie_control_turbodb_live; do
+  slate test --preset postgres-live --build-dir "$BUILD_DIR" --target "$suite" \
+    -- --junit "$ARTIFACT_ROOT/$suite.xml" || status=$?
+done
+python3 - "$ARTIFACT_ROOT" <<'PY'
+from pathlib import Path
+import sys
+import xml.etree.ElementTree as ET
+
+root = Path(sys.argv[1])
+suites = ET.Element("testsuites")
+for report in ("test_flowie_protocol_repository_turbodb_live", "test_flowie_control_turbodb_live"):
+    suites.extend(ET.parse(root / (report + ".xml")).getroot().findall("testsuite"))
+ET.ElementTree(suites).write(root / "turbodb-postgres-live.xml", encoding="utf-8")
+PY
+(( status == 0 )) || exit "$status"
 
 cleanup_resources || fail 'PostgreSQL test resources could not be cleaned up'
 trap - EXIT
