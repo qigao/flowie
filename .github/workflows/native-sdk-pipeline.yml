@@ -94,9 +94,14 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y llvm ninja-build pkgconf
       - name: Prepare macOS archive tool
         if: runner.os == 'macOS'
+        shell: bash
         run: |
-          mkdir -p "$RUNNER_TEMP/slate-tools"
-          ln -s "$(xcrun --find ar)" "$RUNNER_TEMP/slate-tools/llvm-ar"
+          set -euo pipefail
+          brew install llvm
+          archiver="$(brew --prefix llvm)/bin/llvm-ar"
+          "$archiver" --version
+          mkdir "$RUNNER_TEMP/slate-tools"
+          ln -s "$archiver" "$RUNNER_TEMP/slate-tools/llvm-ar"
           echo "$RUNNER_TEMP/slate-tools" >> "$GITHUB_PATH"
       - name: Restore shared vcpkg and host generators
         run: slate exec prepare-shared

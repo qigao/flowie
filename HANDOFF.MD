@@ -1322,3 +1322,10 @@ Windows Release 完整 CTest 75 项通过、1 项禁用。适配后的 MQTT 5 TC
 - vcpkg-cache 0.1.9 的预装清单限 Linux 和 Windows 使用 `libpq`。用
   `llvm-objdump --macho --dylibs-used` 核对 TurboDB 0.1.14 的 macOS PostgreSQL
   驱动，依赖中有 CNet、Salts 和 ORM，无动态 libpq。升级时重新检查驱动的运行库清单。
+- [后续运行 49040625744](https://github.com/qigao/flowie/actions/runs/49040625744)
+  的两个 Android 任务均在 NDK 27.3 通过打包。macOS 已通过依赖解析，但 Apple
+  `ar` 即使通过 `llvm-ar` 别名调用也无法读取 Slate 的响应文件。CI 只把 Homebrew
+  LLVM 的 `llvm-ar` 加到工具目录，编译、链接仍由 Apple Clang 执行。
+  Linux GCC x64 在链接 `flowie-control-data` 时也要解析 `libflowie.so` 的 CHttp
+  间接依赖。Linux 的 `flowie_control_core` 私有依赖 `chttp_app`，由其上游包声明
+  提供 App 和 Server 的库位置，不依赖 Ninja 恰好已将共享库复制到构建目录。
