@@ -147,7 +147,7 @@
       "hostArch": "x64",
       "cc": "gcc",
       "cxx": "g++",
-      "ar": "gcc-ar",
+      "ar": "ar",
       "ld": "g++"
     },
     "clang-linux-x64": {
@@ -175,7 +175,7 @@
       "hostArch": "arm64",
       "cc": "gcc",
       "cxx": "g++",
-      "ar": "gcc-ar",
+      "ar": "ar",
       "ld": "g++"
     },
     "clang-linux-arm64": {

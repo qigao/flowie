@@ -151,7 +151,7 @@
       "provider": {"root": "$vcpkg", "port": "sqlite3"}
     },
     "libpq": {
-      "when": {"os": ["windows", "linux", "macos"]},
+      "when": {"os": ["windows", "linux"]},
       "provider": {"root": "$vcpkg", "port": "libpq"}
     },
     "zstd": {

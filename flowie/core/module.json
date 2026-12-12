@@ -17,8 +17,16 @@
           "FLOWIE_ORM_DRIVER_DIR": "\"${envPath:TURBODB_ROOT}/lib/turbodb/drivers\""
         }
       },
-      "runtimeDeps": ["sqlite3", "libpq", "salts_crypto"],
+      "runtimeDeps": ["sqlite3", "salts_crypto"],
       "variants": [
+        {
+          "when": {"os": ["windows", "linux"]},
+          "runtimeDeps": ["libpq"]
+        },
+        {
+          "when": {"os": "macos"},
+          "runtimeDeps": ["cnet"]
+        },
         {
           "when": {
             "os": "windows"

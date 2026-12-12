@@ -1309,3 +1309,16 @@ Windows Release 完整 CTest 75 项通过、1 项禁用。适配后的 MQTT 5 TC
   两个 ABI 的构建日志均确认 Re2c 4.6.7、Lemon 1.0.0 及模板来自 vcpkg-cache 0.1.9。
   两个预设的 `slate test --list` 均为空。每个归档导出两个 Flowie 包，8 个共享库均通过
   ELF 架构、依赖闭合与 16 KiB LOAD 对齐检查。未运行 Android 设备测试。
+
+## Slate 跨平台构建与间接依赖
+
+- [资格运行 49004698968](https://github.com/qigao/flowie/actions/runs/49004698968)
+  的 NDK 27.3 在打包时拒绝两个 ABI 的 `libflowie_client.so`。NDK 28.2 的本地结果
+  不能代替旧版链接器验证。客户端的 Android 变体显式设置最大页和公共页为 16384。
+  本地重新生成两个图并安装后，客户端各有 4 个 LOAD 段，对齐均为 16384。
+- Linux 的 `gcc-ar` 包装器向归档器传递了无法解析的响应文件参数。GCC 预设使用
+  GNU `ar`。Slate 0.1.26 在本地共享库处停止遍历链接依赖，Linux 的发布工具显式依赖
+  `chttp_client`，使 Slate 能按 SDK 包信息为间接依赖提供链接期搜索路径。
+- vcpkg-cache 0.1.9 的预装清单限 Linux 和 Windows 使用 `libpq`。用
+  `llvm-objdump --macho --dylibs-used` 核对 TurboDB 0.1.14 的 macOS PostgreSQL
+  驱动，依赖中有 CNet、Salts 和 ORM，无动态 libpq。升级时重新检查驱动的运行库清单。

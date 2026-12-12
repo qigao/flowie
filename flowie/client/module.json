@@ -15,6 +15,14 @@
     },
     "deps": ["flowie_protocol", "salts", "cmeta_cstl", "cnet", "chttp_client", "monocypher"]
   },
+  "variants": [
+    {
+      "when": {"os": "android"},
+      "private": {
+        "linkFlags": ["-Wl,-z,max-page-size=16384", "-Wl,-z,common-page-size=16384"]
+      }
+    }
+  ],
   "install": {
     "headers": [
       {
@@ -36,7 +44,13 @@
       },
       "private": {
         "deps": ["flowie_client", "salts"]
-      }
+      },
+      "variants": [
+        {
+          "when": {"os": "linux"},
+          "private": {"deps": ["chttp_client"]}
+        }
+      ]
     }
   }
 }
