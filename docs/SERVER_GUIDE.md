@@ -42,6 +42,7 @@ $env:SALTS_TLS_CERT_FILE = "C:/certs/server-chain.pem"
 $env:SALTS_TLS_KEY_FILE = "C:/certs/server-key.pem"
 ```
 
+WSS 通过 HTTP/1.1 Upgrade 建立连接。客户端使用 ALPN 时应提供 `http/1.1`。
 WS/WSS 客户端发送 `Sec-WebSocket-Protocol: mqtt`，请求路径必须与 endpoint 配置精确匹配。
 反向代理应保留该路径与子协议。MQTT 报文使用二进制帧，单帧与分片重组后的消息都受 endpoint
 的报文大小上限约束。

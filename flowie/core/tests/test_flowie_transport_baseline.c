@@ -1015,6 +1015,29 @@ static int flowie_transport_baseline_case(flowie_transport_t transport,
       goto done;
     }
   }
+  /* Browser WSS uses HTTP Upgrade. Keep the ordinary no-ALPN clients below too. */
+  if (transport == FLOWIE_TRANSPORT_WSS && version == FLOWIE_MQTT_VERSION_5 && qos == 0u) {
+    static const char *const protocols[] = {"http/1.1"};
+    cnet_tls_client_config tls = {.size = sizeof(tls),
+                                  .ca_file = client_config.tls.ca_file,
+                                  .alpn_protocols = protocols,
+                                  .alpn_protocol_count = 1u};
+    char selected[32];
+    size_t length;
+    flowie_test_cnet_client_t *probe = flowie_test_cnet_connect_configured(port, 0u, &tls);
+    if (!probe) {
+      rc = SALTS_EIO;
+      goto done;
+    }
+    rc = cnet_tls_negotiated_alpn(&probe->network, probe->connection, selected, sizeof(selected),
+                                  &length);
+    flowie_test_cnet_close(probe);
+    if (rc != SALTS_OK) goto done;
+    if (strcmp(selected, "http/1.1") != 0) {
+      rc = SALTS_EPROTO;
+      goto done;
+    }
+  }
   /* Sequential sessions on the same listener exercise adoption on every owner. */
   for (uint32_t owner = 0u; owner < network_workers; ++owner) {
     atomic_store(&state.done, 0);

@@ -7205,6 +7205,12 @@ static int flowie_listener_start_call(void *arg) {
       tls_config.size = sizeof(tls_config);
       tls_config.cert_file = tls_cert_file;
       tls_config.key_file = tls_key_file;
+      if (endpoint->transport == FLOWIE_TRANSPORT_WSS) {
+        /* CHttp accepts MQTT WebSockets via HTTP/1.1 Upgrade. */
+        static const char *const protocols[] = {"http/1.1"};
+        tls_config.alpn_protocols = protocols;
+        tls_config.alpn_protocol_count = 1u;
+      }
       if (endpoint->tls_client_ca_file && endpoint->tls_client_ca_file[0] != '\0') {
         tls_config.ca_file = endpoint->tls_client_ca_file;
         tls_config.client_auth = CNET_TLS_CLIENT_AUTH_REQUIRED;

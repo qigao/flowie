@@ -1356,3 +1356,15 @@ Windows Release 完整 CTest 75 项通过、1 项禁用。适配后的 MQTT 5 TC
   若报告 `libgmssl.a` 的 `SecRandomCopyBytes` 和 `kSecRandomDefault` 未定义，
   核对 vcpkg-cache 的 `ports/gmssl/GmSSLConfig.cmake`。GmSSL 在 Apple 平台依赖
   Security.framework，Slate 的 `gmssl` provider 需要把这组链接参数传给使用它的目标。
+
+## Chrome 直连 Broker Core WSS（2026-12-13）
+
+- 1.0.9 原生 WSS 客户端能连接时，Chrome 仍可能在 ClientHello 阶段失败。
+  若 GmSSL 在 `tls13_recv_client_hello` 返回 `no_application_protocol`，核对服务端
+  ALPN 列表。Chrome 会提供 ALPN，旧的 WSS endpoint 未配置任何协议。
+- WSS listener 配置 `http/1.1`，由 CHttp 处理 Upgrade。MQTT 的 WebSocket 子协议
+  仍为 `mqtt`。原生 MQTT TLS listener 保持原设置。
+- `slate test --preset windows-llvm-mingw-x64 --build-dir build/wss-alpn --filter test_flowie_transport_baseline`
+  新增的 ALPN 探针在修复前单、多 owner 均失败，修复后 20 项通过。
+  同一预设 `--label flowie-release` 通过 24 个目标。Chat 的 Chrome 联测验证了
+  WSS 订阅、Broker 重启后的重新订阅和 QoS 1 通知确认。
