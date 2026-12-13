@@ -1,5 +1,17 @@
 {
   "targets": {
+    "flowie_core_test_deps": {
+      "when": {"os": ["windows", "linux", "macos"]},
+      "kind": "header_only",
+      "testOnly": true,
+      "public": {"deps": ["flowie", "tinytest"]},
+      "variants": [
+        {
+          "when": {"os": "linux"},
+          "private": {"deps": ["chttp_app", "turbo_orm"]}
+        }
+      ]
+    },
     "test_flowie_core": {
       "when": {"os": ["windows", "linux", "macos"]},
       "kind": "executable",
@@ -7,7 +19,7 @@
         "files": ["test_flowie_core.c"]
       },
       "private": {
-        "deps": ["flowie", "flowie_transport", "flowie_connection", "cmeta_cflow", "tinytest"],
+        "deps": ["flowie_core_test_deps", "flowie_transport", "flowie_connection", "cmeta_cflow"],
         "includeDirs": ["$root/flowie/core/src"]
       },
       "test": {
@@ -38,7 +50,7 @@
         "files": ["test_flowie.c"]
       },
       "private": {
-        "deps": ["flowie", "flowie_protocol", "salts", "binary_parser", "cmeta_cflow", "tinytest"],
+        "deps": ["flowie_core_test_deps", "flowie_protocol", "salts", "binary_parser", "cmeta_cflow"],
         "includeDirs": ["$root/flowie/core/src"]
       },
       "test": {
@@ -52,7 +64,7 @@
         "files": ["test_flowie_ingress.c"]
       },
       "private": {
-        "deps": ["flowie", "salts", "tinytest"],
+        "deps": ["flowie_core_test_deps", "salts"],
         "includeDirs": ["$root/flowie/core/src"]
       },
       "test": {
@@ -66,7 +78,7 @@
         "files": ["test_flowie_session_delivery_index.c"]
       },
       "private": {
-        "deps": ["flowie", "salts", "cmeta_cflow", "tinytest"],
+        "deps": ["flowie_core_test_deps", "salts", "cmeta_cflow"],
         "includeDirs": ["$root/flowie/core/src"]
       },
       "test": {
@@ -80,7 +92,7 @@
         "files": ["test_flowie_transport_baseline.c"]
       },
       "private": {
-        "deps": ["flowie", "flowie_client", "flowie_protocol", "gmssl", "cnet", "cmeta_cflow", "tinytest"],
+        "deps": ["flowie_core_test_deps", "flowie_client", "flowie_protocol", "gmssl", "cnet", "cmeta_cflow"],
         "includeDirs": ["$root/tests/support"]
       },
       "variants": [
@@ -105,7 +117,7 @@
         "files": ["test_flowie_mqtt_endurance.c"]
       },
       "private": {
-        "deps": ["flowie", "flowie_protocol", "cnet", "cmeta_cflow", "tinytest"],
+        "deps": ["flowie_core_test_deps", "flowie_protocol", "cnet", "cmeta_cflow"],
         "includeDirs": ["../src", "$root/flowie/transport/src", "$root/tests/support"]
       },
       "variants": [
@@ -130,7 +142,7 @@
         "files": ["test_flowie_protocol_repository.c"]
       },
       "private": {
-        "deps": ["flowie", "flowie_orm_flow", "flowie_protocol", "cnet", "tinytest"],
+        "deps": ["flowie_core_test_deps", "flowie_orm_flow", "flowie_protocol", "cnet"],
         "includeDirs": ["$root/tests/support"]
       },
       "test": {
@@ -179,7 +191,7 @@
         "files": ["test_flowie_cluster.c"]
       },
       "private": {
-        "deps": ["flowie", "cmeta_cflow", "tinytest"],
+        "deps": ["flowie_core_test_deps", "cmeta_cflow"],
         "includeDirs": ["$root/flowie/core/src/cluster"]
       },
       "test": {
@@ -193,7 +205,7 @@
         "files": ["test_flowie_topic_index.c"]
       },
       "private": {
-        "deps": ["flowie", "cmeta_cstl", "tinytest"],
+        "deps": ["flowie_core_test_deps", "cmeta_cstl"],
         "includeDirs": ["../src/cluster", "../src", "../../detail"]
       },
       "test": {
@@ -209,7 +221,7 @@
         "files": ["test_flowie_protocol_repository_turbodb_live.c"]
       },
       "private": {
-        "deps": ["flowie", "flowie_orm_flow", "tinytest"]
+        "deps": ["flowie_core_test_deps", "flowie_orm_flow"]
       },
       "test": {
         "labels": ["flowie", "live", "turbodb", "postgresql", "storage"],
@@ -226,7 +238,7 @@
         "files": ["test_flowie_mqtt_soak.c"]
       },
       "private": {
-        "deps": ["flowie", "cmeta_cstl", "tinytest"],
+        "deps": ["flowie_core_test_deps", "cmeta_cstl"],
         "includeDirs": ["../src", "$root/flowie/detail"],
         "defines": {
           "FLOWIE_SOAK_ENDURANCE_TEST": "\"$builddir/bin/test_flowie_mqtt_endurance${host:exe}\"",

@@ -1368,3 +1368,15 @@ Windows Release 完整 CTest 75 项通过、1 项禁用。适配后的 MQTT 5 TC
   新增的 ALPN 探针在修复前单、多 owner 均失败，修复后 20 项通过。
   同一预设 `--label flowie-release` 通过 24 个目标。Chat 的 Chrome 联测验证了
   WSS 订阅、Broker 重启后的重新订阅和 QoS 1 通知确认。
+
+## Linux 核心测试的间接共享库（2026-12-13）
+
+- [GCC ARM64 发布构建](https://github.com/qigao/flowie/actions/runs/49058026981/job/150902797177)
+  链接 `test_flowie_endpoint`、`test_flowie_ingress` 和 `test_flowie_core` 时，
+  ld 先报告 `libflowie.so` 所需的 CNet、CHttp 或 Turbo ORM 库找不到，再报告未定义符号。
+  同一提交的 master 构建通过，库复制顺序可能掩盖缺失的链接依赖。
+- Slate 0.1.26 的链接遍历在本地 shared 目标处停止。核心测试通过
+  `flowie_core_test_deps` 在 Linux 引入 `chttp_app` 和 `turbo_orm`，由 Slate 从
+  SDK 运行库闭包生成 `-rpath-link`，不向发布包写入构建机路径。
+  验证时在新目录运行 `slate build --preset linux-gcc-arm64 --build-dir build/linux-gcc-arm64`
+  和同参数的 `slate test`，检查上述三个测试及完整套件。
