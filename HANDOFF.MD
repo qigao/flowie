@@ -1380,3 +1380,13 @@ Windows Release 完整 CTest 75 项通过、1 项禁用。适配后的 MQTT 5 TC
   SDK 运行库闭包生成 `-rpath-link`，不向发布包写入构建机路径。
   验证时在新目录运行 `slate build --preset linux-gcc-arm64 --build-dir build/linux-gcc-arm64`
   和同参数的 `slate test`，检查上述三个测试及完整套件。
+
+## QoS 2 共享截止时间测试（2026-12-13）
+
+- [macOS ARM64](https://github.com/qigao/flowie/actions/runs/49058541584/job/150904504432)
+  的 WebSocket 用例收到预期超时，但服务端在断言时未观察到 PUBREL。原用例从
+  300 ms 预算扣除首次确认延迟 180 ms 后，只剩 120 ms 供收发和调度。
+- QoS 2 用例改用 1000 ms 预算，两次各延迟 600 ms。单次可在预算内完成，
+  合计超出预算，仍要求一次 PUBLISH、一次 PUBREL 和命令超时。客户端默认值不变。
+  Windows LLVM-MinGW 的 `slate test --preset windows-llvm-mingw-x64 --filter test_flowie_mqtt_client`
+  中 TCP 和 WebSocket 用例均通过。

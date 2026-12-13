@@ -1166,7 +1166,10 @@ enum {
   FLOWIE_CONTRACT_RECONNECT,
   FLOWIE_CONTRACT_CALLBACK_COUNT,
   FLOWIE_CONTRACT_COMMAND_MS = 300u,
-  FLOWIE_CONTRACT_STAGE_MS = 180u
+  /* Allow loopback WS scheduling between PUBREC and PUBREL. Each reply fits
+     a fresh deadline, but both delays together exceed one command budget. */
+  FLOWIE_CONTRACT_QOS2_COMMAND_MS = 1000u,
+  FLOWIE_CONTRACT_QOS2_STAGE_MS = 600u
 };
 
 typedef struct flowie_client_contract_fixture {
@@ -1492,10 +1495,10 @@ spec("Flowie client receive and command contracts") {
       check_equal(atomic_load(&f.errors), 0);
     }
     it("shares one deadline across both QoS2 response stages, websocket=%d", websocket) {
-      f.ack_delay_ms = FLOWIE_CONTRACT_STAGE_MS;
+      f.ack_delay_ms = FLOWIE_CONTRACT_QOS2_STAGE_MS;
       flowie_client_contract_start(&f, websocket ? FLOWIE_MQTT_CLIENT_TRANSPORT_WS
                                                : FLOWIE_MQTT_CLIENT_TRANSPORT_TCP,
-                                    FLOWIE_CONTRACT_COMMAND_MS);
+                                    FLOWIE_CONTRACT_QOS2_COMMAND_MS);
       flowie_client_contract_publish(&f, 2u);
       flowie_client_contract_wait(&f.completions[FLOWIE_CONTRACT_PUBLISH], 1);
       check_equal(atomic_load(&f.statuses[FLOWIE_CONTRACT_PUBLISH]), SALTS_ETIMEDOUT);
