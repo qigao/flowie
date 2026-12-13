@@ -10,6 +10,10 @@
   只链接 Flowie 共享库时，这些测试没有拿到 CFlow 静态库。通过 `ninja -t deps`
   和 Slate 生成的链接命令定位到六个测试目标，为它们直接声明 `cmeta_cflow` 私有依赖。
   Windows LLVM-MinGW 的新链接命令已包含 CFlow、CMeta 与 NativeIO。
+- [两种 MSVC 配置完成编译后](https://github.com/qigao/flowie/actions/runs/49052965706)，
+  从 PowerShell 切换到 Git Bash 启动测试触发了 Slate 的主机工具链身份检查。
+  在同一构建目录内用 PowerShell 执行构建、测试与安装，避免改变工具搜索路径。
+  测试经 `Tee-Object` 保存日志并显式传递 Slate 的退出码。
 
 ## 2026-12-13 · MQTT TLS 异常断开后未重连
 

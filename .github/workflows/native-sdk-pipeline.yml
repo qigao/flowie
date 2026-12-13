@@ -116,14 +116,17 @@ jobs:
           }
           slate exec restore-sdks -- @restoreArgs
           exit $LASTEXITCODE
+      # Keep the same tool search path for Slate, including MSVC link.exe.
       - name: Build the complete Slate graph
+        shell: pwsh
         run: slate build --preset ${{ matrix.preset }} --build-dir build/${{ matrix.preset }}
       - name: Run native tests
         if: matrix.native
-        shell: bash
+        shell: pwsh
         run: |
-          set -o pipefail
-          slate test --preset ${{ matrix.preset }} --build-dir build/${{ matrix.preset }} 2>&1 | tee build/${{ matrix.preset }}/tests.log
+          slate test --preset ${{ matrix.preset }} --build-dir build/${{ matrix.preset }} 2>&1 |
+            Tee-Object -FilePath "build/${{ matrix.preset }}/tests.log"
+          exit $LASTEXITCODE
       - name: Qualify the signed-release path with RulesForge
         if: matrix.rulesforge_live
         shell: pwsh
@@ -135,6 +138,7 @@ jobs:
           slate test --preset rulesforge-live --compiler llvm-mingw --build-dir build/rulesforge-live --target test_flowie_server_runtime
           exit $LASTEXITCODE
       - name: Install the SDK
+        shell: pwsh
         run: slate install --preset ${{ matrix.preset }} --build-dir build/${{ matrix.preset }} --components runtime,dev --prefix build/${{ matrix.preset }}/stage
       - name: Package the original installation
         shell: python
