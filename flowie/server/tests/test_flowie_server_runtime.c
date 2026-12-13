@@ -979,6 +979,15 @@ static int server_test_rulesforge_journal(const char *path, int completed, int d
     if (status != FLOWIE_CONTROL_DB_ROW || result == SALTS_OK) break;
     sleep_ms(1u);
   } while (monotonic_ms() < deadline);
+  if (result != SALTS_OK) {
+    flowie_control_statement_t *last = NULL;
+    if (flowie_control_database_prepare(db, "SELECT status, http_status FROM flowie_rule_output "
+            "WHERE finished_at IS NOT NULL ORDER BY sequence DESC LIMIT 1", -1, &last, NULL) == FLOWIE_CONTROL_DB_OK &&
+        flowie_control_database_step(last) == FLOWIE_CONTROL_DB_ROW)
+      fprintf(stderr, "RulesForge journal expected completed=%d delivered=%d, last output status=%d HTTP=%d\n",
+          completed, delivered, flowie_control_database_column_int(last, 0), flowie_control_database_column_int(last, 1));
+    flowie_control_database_finalize(last);
+  }
   const int closed = flowie_control_database_close(db);
   return closed == FLOWIE_CONTROL_DB_OK ? result : SALTS_EIO;
 }
@@ -1545,8 +1554,16 @@ spec("Flowie server Component Configurator") {
     check_equal(atomic_load(&praktor.outputs), 3u);
     if (!redis_port)
       check_equal(server_test_rulesforge_journal(rulesforge_journal, 5, 3), SALTS_OK);
+    check_equal(test_release_https_request(&release_https, CHTTP_METHOD_GET, "/healthz",
+        NULL, 0, NULL, 0, 0), SALTS_OK);
+    check_equal(release_https.response.status_code, 200u);
+    /* Leave both HTTPS clients idle beyond the old management (3 s) and
+       sink (2 s) read timers before the next status query and delivery. */
+    enum { HTTPS_IDLE_INTERVAL_MS = 3200u };
+    sleep_ms(HTTPS_IDLE_INTERVAL_MS);
     check_equal(test_release_https_request(&release_https, CHTTP_METHOD_GET, "/domains/device-a/status",
         NULL, 0, NULL, 0, 0), SALTS_OK);
+    check_equal(release_https.response.status_code, 200u);
     check_not_null(strstr(release_https.response.body, "\"ready\":true"));
     check_not_null(strstr(release_https.response.body, "\"processing_ready\":true"));
 

@@ -312,7 +312,9 @@ static int test_release_https_client_init(test_release_https_t *http) {
 #endif
           .connection_capacity = 2, .command_capacity = 8, .request_capacity = 4,
           .completion_batch_capacity = 4, .event_capacity = 8, .receive_buffer_bytes = 65536,
-          .max_send_bytes = 65536, .connect_timeout_ms = 2000, .read_timeout_ms = 3000,
+          .max_send_bytes = 65536, .connect_timeout_ms = 2000,
+          /* A pooled read spans MQTT-only work. Each HTTPS request owns its deadline. */
+          .read_timeout_ms = 0,
           .write_timeout_ms = 3000, .tls_io_buffer_bytes = 65536, .tls_handshake_timeout_ms = 3000},
       .request_capacity = 2, .max_start_line_bytes = 1024, .max_header_count = 16,
       .max_header_bytes = 4096, .max_request_body_bytes = TEST_TAR_CAPACITY * 2u,

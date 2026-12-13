@@ -437,7 +437,9 @@ static int pipeline_open_client(void *context) {
       .connection_capacity = FLOWIE_SERVER_RULESFORGE_MAX_SINKS, .command_capacity = 32u,
       .request_capacity = 8u, .event_capacity = 32u, .completion_batch_capacity = 8u,
       .max_send_bytes = FLOWIE_RULESFORGE_BODY_MAX + 4096u, .receive_buffer_bytes = 4096u,
-      .connect_timeout_ms = timeout, .read_timeout_ms = timeout, .write_timeout_ms = timeout,
+      /* The pooled receive can span unrelated jobs. pipeline_deliver gives
+         each POST only the time left on the current job's deadline. */
+      .connect_timeout_ms = timeout, .read_timeout_ms = 0u, .write_timeout_ms = timeout,
       .tls_io_buffer_bytes = CNET_TLS_MIN_IO_BUFFER_BYTES, .tls_handshake_timeout_ms = timeout},
       .request_capacity = 1u, .max_start_line_bytes = 2048u, .max_header_count = 16u,
       .max_header_bytes = 4096u, .max_request_body_bytes = FLOWIE_RULESFORGE_BODY_MAX,

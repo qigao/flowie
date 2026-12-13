@@ -1390,3 +1390,18 @@ Windows Release 完整 CTest 75 项通过、1 项禁用。适配后的 MQTT 5 TC
   合计超出预算，仍要求一次 PUBLISH、一次 PUBREL 和命令超时。客户端默认值不变。
   Windows LLVM-MinGW 的 `slate test --preset windows-llvm-mingw-x64 --filter test_flowie_mqtt_client`
   中 TCP 和 WebSocket 用例均通过。
+
+## RulesForge 间歇投递与管理 HTTPS 连接复用（2026-12-13）
+
+- [Windows 发布联测](https://github.com/qigao/flowie/actions/runs/49059501457/job/150907553800)
+  激活成功后，首次查询 `/domains/device-a/status` 报 `-4050 stage=read`。
+  CHttp 0.2.7 在 HTTP/1.1 连接空闲时保留接收请求，复用时沿用已提交的读取。
+  CNet 的 `read_timeout_ms` 从该次读取算起，可能在下一次 HTTP 请求前已经耗尽。
+- Windows LLVM-MinGW 本地让管理连接空闲超过 3 秒，复现相同错误。只修复管理测试客户端后，
+  下游已收到下一次 POST，SQLite 却记录 `status=-4050` 且没有 HTTP 状态码。
+  RulesForge 的常驻投递客户端同样跨任务复用连接。
+- 两个客户端都将 `read_timeout_ms` 设为 0，管理请求仍受 5 秒上限约束，投递仍受当前
+  任务剩余时间约束，连接、写入、握手和销毁保留原有期限。超时不重发 POST。
+  `rulesforge-live` 在模拟 503 后将两条连接空闲 3.2 秒，再检查状态、投递次数和日志。
+  本地 `slate test --preset rulesforge-live --compiler llvm-mingw --target test_flowie_server_runtime`
+  通过 13 项、554 个断言。
