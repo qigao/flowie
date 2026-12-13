@@ -432,11 +432,12 @@ static void flowie_client_transport_case(flowie_mqtt_client_transport_t client_t
                                   client_timeout_ms, expected_connect_status, 0, 1);
 }
 
-static void flowie_client_transport_abrupt_tls_close(void) {
+static void flowie_client_transport_abrupt_tls_close(int retry) {
   static const unsigned char client_id[] = "cnet-client-tls-eof";
   flow_mtls_test_server_t server;
   flowie_client_transport_probe probe = {0};
   flowie_mqtt_client_config_t client_config = FLOWIE_MQTT_CLIENT_CONFIG_INIT;
+  flowie_mqtt_client_resilience_config_t resilience = FLOWIE_MQTT_CLIENT_RESILIENCE_CONFIG_INIT;
   flowie_mqtt_connect_packet_t connect = FLOWIE_MQTT_CONNECT_PACKET_INIT;
   flowie_mqtt_client_t *client = NULL;
   char ca_path[512] = {0};
@@ -471,7 +472,11 @@ static void flowie_client_transport_abrupt_tls_close(void) {
   client_config.on_disconnect = flowie_client_transport_disconnect_complete;
   client_config.on_error = flowie_client_transport_error;
   client_config.user_data = &probe;
-  setup_status = flowie_mqtt_client_create(&client_config, &client);
+  resilience.initial_delay_ms = 25u;
+  resilience.max_delay_ms = 90u;
+  resilience.max_attempts = 1u;
+  resilience.on_reconnect = flowie_client_transport_reconnect_event;
+  setup_status = flowie_mqtt_client_create_ex(&client_config, retry ? &resilience : NULL, &client);
   if (setup_status != SALTS_OK) goto cleanup;
 
   connect.version = FLOWIE_MQTT_VERSION_5;
@@ -485,10 +490,16 @@ static void flowie_client_transport_abrupt_tls_close(void) {
     sleep_ms(1u);
 
 cleanup:
-  /* Join both workers before a fatal assertion can unwind their borrowed
-   * stack state. Keep the peer socket alive until the client is finished. */
-  flowie_mqtt_client_destroy(client);
+  /* Retire the one-shot peer after CONNECT completes. The retry reports its
+   * own result through on_reconnect without replacing the original abort. */
   flow_mtls_test_server_join(&server);
+  if (retry && setup_status == SALTS_OK) {
+    deadline = monotonic_ms() + client_config.timeout_ms + resilience.max_delay_ms + 1000u;
+    while (!atomic_load_explicit(&probe.reconnect_attempts, memory_order_relaxed) &&
+           monotonic_ms() < deadline)
+      sleep_ms(1u);
+  }
+  flowie_mqtt_client_destroy(client);
   tls_test_remove_file(ca_path);
   info("TLS EOF peer: status=%d, request_size=%zu, eof_sent=%d, connect_status=%d",
        server.status, server.request_size, server.eof_sent,
@@ -501,6 +512,7 @@ cleanup:
   check_equal(atomic_load_explicit(&probe.done, memory_order_acquire), 1);
   check_equal(atomic_load_explicit(&probe.connect_status, memory_order_relaxed),
               SALTS_ECONNABORTED);
+  check_equal(atomic_load_explicit(&probe.reconnect_attempts, memory_order_relaxed), retry);
   check_equal(atomic_load_explicit(&probe.errors, memory_order_relaxed), 0);
 }
 
@@ -1720,6 +1732,10 @@ spec("Flowie MQTT client CNet and CHTTP transports") {
   }
 
   it("reports an abrupt TLS EOF after CONNECT as an aborted connection") {
-    flowie_client_transport_abrupt_tls_close();
+    flowie_client_transport_abrupt_tls_close(0);
+  }
+
+  it("retries an abrupt TLS EOF after CONNECT when resilience is enabled") {
+    flowie_client_transport_abrupt_tls_close(1);
   }
 }

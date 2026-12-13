@@ -1,5 +1,13 @@
 # 构建与依赖排障
 
+## 2026-12-13 · MQTT TLS 异常断开后未重连
+
+- TLS 握手已成功，测试对端收到 CONNECT 后直接发送 TCP FIN，未发送 TLS close_notify。
+  CNet 返回 `SALTS_ECONNABORTED`。即使开启自动重连，原分类也不会安排下一次尝试。
+- 将该状态加入客户端瞬态错误列表，保留握手安全失败和 MQTT 拒绝原因的优先判断。
+  Windows 下运行 `slate test --preset tests --target test_flowie_mqtt_client`，
+  单次重连用例修复前观察到 0 次尝试，修复后为 1 次。TLS 身份不匹配仍为 0 次。
+
 ## 2026-12-05 · 签名 ACL 与 RulesForge 切换
 
 - Control 身份入口为 `POST /identity/authenticate`。身份响应不携带历史策略版本，

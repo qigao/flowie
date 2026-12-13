@@ -204,6 +204,8 @@ rc = flowie_mqtt_client_create_ex(&config, &resilience, &client);
 已连接时执行重复 CONNECT 会通过 `on_connect` 返回 `SALTS_EALREADY`，不会替换现有重连凭据或重置退避。
 
 - CONNACK `0x88`（Server unavailable）、`0x89`（Server busy）及瞬态网络错误按指数退避重连。
+- TLS 握手成功后，对端异常断开可能返回 `SALTS_ECONNABORTED`。启用自动重连时，
+  客户端按瞬态网络错误处理，原始错误仍由回调报告。TLS 握手安全失败不会触发自动重连。
 - CONNACK 或 DISCONNECT `0x86`/`0x87` 先调用 `refresh_connect`；回调必须返回一份完整的新 CONNECT，
   client 会在回调返回后立即深拷贝它，并拒绝与 client 选择冲突的版本。输出 spans 必须来自稳定的
   `user_data` 存储或当前 CONNECT，并保持到该 client 的下一次回调开始；不能使用回调局部缓冲区。JWT bearer 放在 CONNECT password

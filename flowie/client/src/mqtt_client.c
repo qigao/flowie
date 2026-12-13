@@ -857,6 +857,7 @@ static int flowie_mqtt_client_refresh_reason(uint8_t reason_code) {
 static int flowie_mqtt_client_reconnect_status(int status) {
   switch (status) {
   case SALTS_EOF:
+  case SALTS_ECONNABORTED:
   case SALTS_ECONNRESET:
   case SALTS_ECONNREFUSED:
   case SALTS_ETIMEDOUT:
