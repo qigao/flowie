@@ -43,7 +43,7 @@ best-effort local enqueue.
 
 ## Building the Windows LLVM-MinGW SDK
 
-TurboRaft v0.3.4 publishes four binary profiles. Its [Windows source build helper](https://github.com/qigao/turboraft/blob/v0.3.4/.github/ci/restore-salts.py) reads `cache_version` from the CNet release and SDK manifests. CNet 0.1.30 records the producer's infrastructure commit in `cache_source`. The Windows LLVM-MinGW cluster build needs a TurboRaft helper that validates that commit before it can use Flowie's updated SDK set.
+TurboRaft v0.3.4 publishes four binary profiles. Its [Windows source build helper](https://github.com/qigao/turboraft/blob/v0.3.4/.github/ci/restore-salts.py) reads `cache_version` from the CNet release and SDK manifests. CNet 0.1.31 records the producer's infrastructure commit in `cache_source`. The Windows LLVM-MinGW cluster build needs a TurboRaft helper that validates that commit before it can use Flowie's updated SDK set.
 
 The commands below apply to the previous CHttp 0.2.3 and CNet 0.1.29 combination only. Keep those SDKs in a separate build directory. Start in the matching Flowie checkout after its SDK restore, using PowerShell 7.3 or later. [Upstream release](https://github.com/qigao/turboraft/releases/tag/v0.3.4) · [Flowie build instructions](../README.md#build-and-test)
 

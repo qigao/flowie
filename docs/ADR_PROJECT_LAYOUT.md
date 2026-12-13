@@ -65,9 +65,9 @@ Flowie 使用 Slate 0.1.26 和 Ninja 构建本地及 CI 配置。模块清单描
 主机 IDL 编译器和资源生成器的输入输出。Broker 从根清单生成版本头。
 安装后的库由 `share/slate/<name>/pkg.json` 导出，其平台、ABI 和版本可在发布前核对。
 
-CHttp 0.2.6 的组件包声明了对配套 Salts SDK 的依赖，Flowie 直接导入这些 `pkg.json`，
+CHttp 0.2.7 的组件包声明了对配套 Salts SDK 的依赖，Flowie 直接导入这些 `pkg.json`，
 以及 SaltsBase、CMeta、CNet 和 Utils 的上游包。模块使用上游 target 名称。
-TurboDB 0.1.14 的 `turbo_orm` 与 `tedis` 包声明共享的 Salts 依赖。Flowie 直接导入
+TurboDB 0.1.15 的 `turbo_orm` 与 `tedis` 包声明共享的 Salts 依赖。Flowie 直接导入
 这两份上游 `pkg.json`。TurboRaft 0.3.4 只为 `turboraft_headers` 发布 `pkg.json`，
 Flowie 使用的五个 Raft 静态库仍由 `cluster` 的依赖清单声明。
 
