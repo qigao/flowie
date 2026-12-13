@@ -1,5 +1,16 @@
 # 构建与依赖排障
 
+## 2026-12-13 · CNet 0.1.31 与原生测试链接
+
+- CNet 0.1.31 的发布清单指定 SaltsBase 0.1.17。配套版本为 CMeta 0.1.17、
+  SaltsUtils 0.1.18、CHttp 0.2.7 和 TurboDB 0.1.15。新增的 MSVC x64、MSVC ARM64
+  与 Linux GCC ARM64 归档已通过[正式恢复](https://github.com/qigao/flowie/actions/runs/49052476000)。
+- 两个 MSVC 构建在链接核心测试时报告 `cflow_type_*` 和 `cmeta_type_*` 未解析。
+  `flowie.h` 经 `flowie/protocol_repository.h`、`shared/orm/orm.h` 引入 CFlow 反射描述符。
+  只链接 Flowie 共享库时，这些测试没有拿到 CFlow 静态库。通过 `ninja -t deps`
+  和 Slate 生成的链接命令定位到六个测试目标，为它们直接声明 `cmeta_cflow` 私有依赖。
+  Windows LLVM-MinGW 的新链接命令已包含 CFlow、CMeta 与 NativeIO。
+
 ## 2026-12-13 · MQTT TLS 异常断开后未重连
 
 - TLS 握手已成功，测试对端收到 CONNECT 后直接发送 TCP FIN，未发送 TLS close_notify。

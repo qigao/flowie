@@ -7,7 +7,7 @@
         "files": ["test_flowie_core.c"]
       },
       "private": {
-        "deps": ["flowie", "flowie_transport", "flowie_connection", "tinytest"],
+        "deps": ["flowie", "flowie_transport", "flowie_connection", "cmeta_cflow", "tinytest"],
         "includeDirs": ["$root/flowie/core/src"]
       },
       "test": {
@@ -38,7 +38,7 @@
         "files": ["test_flowie.c"]
       },
       "private": {
-        "deps": ["flowie", "flowie_protocol", "salts", "binary_parser", "tinytest"],
+        "deps": ["flowie", "flowie_protocol", "salts", "binary_parser", "cmeta_cflow", "tinytest"],
         "includeDirs": ["$root/flowie/core/src"]
       },
       "test": {
@@ -66,7 +66,7 @@
         "files": ["test_flowie_session_delivery_index.c"]
       },
       "private": {
-        "deps": ["flowie", "salts", "tinytest"],
+        "deps": ["flowie", "salts", "cmeta_cflow", "tinytest"],
         "includeDirs": ["$root/flowie/core/src"]
       },
       "test": {
@@ -80,7 +80,7 @@
         "files": ["test_flowie_transport_baseline.c"]
       },
       "private": {
-        "deps": ["flowie", "flowie_client", "flowie_protocol", "gmssl", "cnet", "tinytest"],
+        "deps": ["flowie", "flowie_client", "flowie_protocol", "gmssl", "cnet", "cmeta_cflow", "tinytest"],
         "includeDirs": ["$root/tests/support"]
       },
       "variants": [
@@ -105,7 +105,7 @@
         "files": ["test_flowie_mqtt_endurance.c"]
       },
       "private": {
-        "deps": ["flowie", "flowie_protocol", "cnet", "tinytest"],
+        "deps": ["flowie", "flowie_protocol", "cnet", "cmeta_cflow", "tinytest"],
         "includeDirs": ["../src", "$root/flowie/transport/src", "$root/tests/support"]
       },
       "variants": [
@@ -179,7 +179,7 @@
         "files": ["test_flowie_cluster.c"]
       },
       "private": {
-        "deps": ["flowie", "tinytest"],
+        "deps": ["flowie", "cmeta_cflow", "tinytest"],
         "includeDirs": ["$root/flowie/core/src/cluster"]
       },
       "test": {
