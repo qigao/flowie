@@ -317,6 +317,11 @@ struct flowie_endpoint_s {
   atomic_size_t sessions_current;
   atomic_size_t retained_current;
   atomic_uint_fast64_t slow_subscriber_disconnects;
+  atomic_uint_fast64_t fanout_skipped_size_limited;
+  atomic_uint_fast64_t fanout_skipped_offline;
+  atomic_uint_fast64_t fanout_skipped_offline_full;
+  atomic_uint_fast64_t fanout_skipped_expired;
+  atomic_uint_fast64_t subscription_index_rebuilds;
   flowie_connection_status_t connection;
   flowie_task_group_t tasks;
   int task_sync_initialized;
@@ -2527,23 +2532,26 @@ static void flowie_connection_close_after_terminal_replies(flowie_endpoint_conne
   connection->close_when_replies_drain_status = status;
 }
 
-static void flowie_slow_subscriber_disconnect(flowie_endpoint_connection_t *connection,
-                                              int status) {
-  uint_fast64_t current;
-  uint_fast64_t total = 0u;
-  int incremented = 0;
-  if (!connection || connection->closing) return;
-  current = atomic_load_explicit(&connection->endpoint->slow_subscriber_disconnects,
-                                 memory_order_relaxed);
+static int flowie_endpoint_counter_inc(atomic_uint_fast64_t *counter, uint_fast64_t *out_total) {
+  uint_fast64_t current = atomic_load_explicit(counter, memory_order_relaxed);
   while (current != UINT_FAST64_MAX) {
-    if (atomic_compare_exchange_weak_explicit(&connection->endpoint->slow_subscriber_disconnects,
-                                              &current, current + 1u, memory_order_relaxed,
-                                              memory_order_relaxed)) {
-      total = current + 1u;
-      incremented = 1;
-      break;
+    if (atomic_compare_exchange_weak_explicit(counter, &current, current + 1u,
+                                              memory_order_release, memory_order_relaxed)) {
+      if (out_total) *out_total = current + 1u;
+      return 1;
     }
   }
+  if (out_total) *out_total = UINT_FAST64_MAX;
+  return 0;
+}
+
+static void flowie_slow_subscriber_disconnect(flowie_endpoint_connection_t *connection,
+                                              int status) {
+  uint_fast64_t total = 0u;
+  int incremented;
+  if (!connection || connection->closing) return;
+  incremented = flowie_endpoint_counter_inc(&connection->endpoint->slow_subscriber_disconnects,
+                                            &total);
   if (incremented && (total & (total - 1u)) == 0u)
     SALTS_LOG_WARNF(tlog_peek_default(), "Flowie.Endpoint",
                     "slow-subscriber-isolation status={} reason={} total_disconnects={} "
@@ -2701,7 +2709,18 @@ static int flowie_fanout_select(flowie_endpoint_t *endpoint, uint64_t publisher_
   vec_t matched_entries = {0};
   if (!endpoint || !topic.data || topic.size == 0u || !targets) return SALTS_EINVAL;
   if (!endpoint->subscription_index_valid) {
+    uint_fast64_t total = 0u;
+    int incremented;
     rc = flowie_subscription_index_rebuild(endpoint);
+    incremented = flowie_endpoint_counter_inc(&endpoint->subscription_index_rebuilds, &total);
+    if (rc != SALTS_OK || (incremented && (total & (total - 1u)) == 0u))
+      SALTS_LOG_WARNF(tlog_peek_default(), "Flowie.Endpoint",
+                      "subscription-index-rebuild total_rebuilds={} sessions={} entries={} "
+                      "status={} reason={}",
+                      (unsigned long long)total,
+                      (unsigned long long)vec_size(&endpoint->sessions),
+                      (unsigned long long)vec_size(&endpoint->subscription_index), rc,
+                      error_code_string(rc));
     if (rc != SALTS_OK) return rc;
   }
   rc = flowie_bitmap_index_create(endpoint->max_sessions, &normal_selected);
@@ -3360,8 +3379,15 @@ static int flowie_fanout_apply(flowie_endpoint_t *endpoint, flowie_reply_request
   rc = flowie_publish_expiry_at(&publish, &expiry_at_epoch_seconds);
   if (rc != SALTS_OK) return rc;
   if (expiry_at_epoch_seconds != 0u &&
-      expiry_at_epoch_seconds <= flowie_security_now_epoch_seconds())
+      expiry_at_epoch_seconds <= flowie_security_now_epoch_seconds()) {
+    uint_fast64_t total = 0u;
+    if (flowie_endpoint_counter_inc(&endpoint->fanout_skipped_expired, &total) &&
+        (total & (total - 1u)) == 0u)
+      SALTS_LOG_DEBUGF(tlog_peek_default(), "Flowie.Endpoint",
+                       "fanout-skip reason=expired stage=fanout total={} expiry_at={}",
+                       (unsigned long long)total, (unsigned long long)expiry_at_epoch_seconds);
     return SALTS_OK;
+  }
   rc = flowie_stl_error(vec_init_bytes(&targets, sizeof(flowie_fanout_target_t),
                                        _Alignof(flowie_fanout_target_t), SIZE_MAX));
   if (rc != SALTS_OK) return rc;
@@ -3383,6 +3409,13 @@ static int flowie_fanout_apply(flowie_endpoint_t *endpoint, flowie_reply_request
     rc = flowie_fanout_delivery_build(endpoint, target, &packet, &publish, properties, 0,
                                       expiry_at_epoch_seconds, &delivery);
     if (rc == SALTS_EMSGSIZE) {
+      uint_fast64_t total = 0u;
+      if (flowie_endpoint_counter_inc(&endpoint->fanout_skipped_size_limited, &total) &&
+          (total & (total - 1u)) == 0u)
+        SALTS_LOG_DEBUGF(tlog_peek_default(), "Flowie.Endpoint",
+                         "fanout-skip reason=size-limited total={} target_qos={} publish_qos={}",
+                         (unsigned long long)total, (unsigned int)target->qos,
+                         (unsigned int)publish.qos);
       rc = SALTS_OK;
       continue;
     }
@@ -3391,7 +3424,25 @@ static int flowie_fanout_apply(flowie_endpoint_t *endpoint, flowie_reply_request
       flowie_endpoint_connection_t *slow = NULL;
       if (flowie_session_owner_route(target->session->owner, &route) == SALTS_OK)
         slow = flowie_connection_find(endpoint, &route);
-      if (slow && rc == SALTS_ENOSPC) flowie_slow_subscriber_disconnect(slow, SALTS_ENOSPC);
+      if (slow && rc == SALTS_ENOSPC) {
+        flowie_slow_subscriber_disconnect(slow, SALTS_ENOSPC);
+      } else if (rc == SALTS_ENOSPC) {
+        uint_fast64_t total = 0u;
+        if (flowie_endpoint_counter_inc(&endpoint->fanout_skipped_offline_full, &total) &&
+            (total & (total - 1u)) == 0u)
+          SALTS_LOG_DEBUGF(tlog_peek_default(), "Flowie.Endpoint",
+                           "fanout-skip reason=offline-full total={} target_qos={} publish_qos={}",
+                           (unsigned long long)total, (unsigned int)target->qos,
+                           (unsigned int)publish.qos);
+      } else {
+        uint_fast64_t total = 0u;
+        if (flowie_endpoint_counter_inc(&endpoint->fanout_skipped_offline, &total) &&
+            (total & (total - 1u)) == 0u)
+          SALTS_LOG_DEBUGF(tlog_peek_default(), "Flowie.Endpoint",
+                           "fanout-skip reason=offline total={} target_qos={} publish_qos={}",
+                           (unsigned long long)total, (unsigned int)target->qos,
+                           (unsigned int)publish.qos);
+      }
       rc = SALTS_OK;
       continue;
     }
@@ -3856,6 +3907,15 @@ static int flowie_connection_reply_drain(flowie_endpoint_connection_t *connectio
       rc = flowie_reply_request_expiry_prepare(connection, *next, now_epoch_seconds, &expired);
       if (rc != SALTS_OK) return rc;
       if (!expired) break;
+      {
+        uint_fast64_t total = 0u;
+        if (flowie_endpoint_counter_inc(&connection->endpoint->fanout_skipped_expired, &total) &&
+            (total & (total - 1u)) == 0u)
+          SALTS_LOG_DEBUGF(tlog_peek_default(), "Flowie.Endpoint",
+                           "fanout-skip reason=expired stage=drain total={} expiry_at={}",
+                           (unsigned long long)total,
+                           (unsigned long long)(*next)->expiry_at_epoch_seconds);
+      }
       if (flowie_connection_reply_pop(connection, &requests[0]) != STL_OK) return SALTS_EPROTO;
       flowie_connection_reply_request_release(connection, requests[0]);
       next = deque_front(&connection->send_queue);
@@ -7019,7 +7079,9 @@ static int flowie_endpoint_consume(flowie_endpoint_t *endpoint, flowie_message_t
        packet.type != FLOWIE_MQTT_PACKET_AUTH))
     return SALTS_EPROTO;
   if (!route && packet.type != FLOWIE_MQTT_PACKET_PUBLISH) return SALTS_EPROTO;
-  if (packet.type == FLOWIE_MQTT_PACKET_PUBLISH && !endpoint->manage_sessions) return SALTS_ENOTSUP;
+  if (packet.type == FLOWIE_MQTT_PACKET_PUBLISH &&
+      (!endpoint->manage_sessions || endpoint->cluster_enabled))
+    return SALTS_ENOTSUP;
   broker_will = packet.type == FLOWIE_MQTT_PACKET_PUBLISH &&
                 (msg->flags & FLOWIE_MQTT_MESSAGE_BROKER_WILL) != 0u;
   if (packet.type == FLOWIE_MQTT_PACKET_PUBLISH) {
@@ -7912,6 +7974,11 @@ static int flowie_register_endpoint_internal(
   atomic_init(&endpoint->sessions_current, 0u);
   atomic_init(&endpoint->retained_current, 0u);
   atomic_init(&endpoint->slow_subscriber_disconnects, 0u);
+  atomic_init(&endpoint->fanout_skipped_size_limited, 0u);
+  atomic_init(&endpoint->fanout_skipped_offline, 0u);
+  atomic_init(&endpoint->fanout_skipped_offline_full, 0u);
+  atomic_init(&endpoint->fanout_skipped_expired, 0u);
+  atomic_init(&endpoint->subscription_index_rebuilds, 0u);
   rc = flowie_allocate_endpoint_instance_id(&endpoint->instance_id);
   if (rc != SALTS_OK) {
     flowie_endpoint_shutdown(endpoint);
@@ -8135,6 +8202,14 @@ FLOWIE_C_API int flowie_endpoint_core_snapshot(flowie_endpoint_core_t *core,
   out->queued_replies = deque_size(&endpoint->send_queue);
   sync_mutex_unlock(&endpoint->send_queue_mutex);
   out->sessions = atomic_load_explicit(&endpoint->sessions_current, memory_order_acquire);
+  out->fanout_skipped_size_limited = (uint64_t)atomic_load_explicit(
+      &endpoint->fanout_skipped_size_limited, memory_order_acquire);
+  out->fanout_skipped_offline =
+      (uint64_t)atomic_load_explicit(&endpoint->fanout_skipped_offline, memory_order_acquire);
+  out->fanout_skipped_offline_full = (uint64_t)atomic_load_explicit(
+      &endpoint->fanout_skipped_offline_full, memory_order_acquire);
+  out->fanout_skipped_expired =
+      (uint64_t)atomic_load_explicit(&endpoint->fanout_skipped_expired, memory_order_acquire);
   return SALTS_OK;
 }
 

@@ -5,6 +5,83 @@
 #include <core/error.h>
 
 #include <stdint.h>
+#include <string.h>
+
+static int flowie_test_cluster_connect(void *ctx, uint64_t connection_id,
+                                       uint64_t connection_generation,
+                                       const flowie_mqtt_connect_view_t *connect,
+                                       const flowie_security_principal_t *principal,
+                                       const flowie_endpoint_cluster_ingress_t *ingress,
+                                       const flowie_endpoint_cluster_socket_port_t *socket_port,
+                                       flowie_endpoint_cluster_complete_fn complete,
+                                       void *complete_ctx) {
+  (void)ctx;
+  (void)connection_id;
+  (void)connection_generation;
+  (void)connect;
+  (void)principal;
+  (void)ingress;
+  (void)socket_port;
+  (void)complete;
+  (void)complete_ctx;
+  return SALTS_ENOTSUP;
+}
+
+static int flowie_test_cluster_command(void *ctx, uint64_t connection_id,
+                                       uint64_t connection_generation,
+                                       flowie_endpoint_cluster_command_t command,
+                                       flowie_mqtt_version_t mqtt_version,
+                                       flowie_mqtt_span_t client_id, flowie_mqtt_span_t packet,
+                                       flowie_endpoint_cluster_complete_fn complete,
+                                       void *complete_ctx) {
+  (void)ctx;
+  (void)connection_id;
+  (void)connection_generation;
+  (void)command;
+  (void)mqtt_version;
+  (void)client_id;
+  (void)packet;
+  (void)complete;
+  (void)complete_ctx;
+  return SALTS_ENOTSUP;
+}
+
+static int flowie_test_cluster_settle(void *ctx, uint64_t connection_id,
+                                      uint64_t connection_generation,
+                                      flowie_mqtt_version_t mqtt_version,
+                                      flowie_mqtt_span_t client_id,
+                                      const flowie_protocol_settlement_request_t *settlement,
+                                      flowie_endpoint_cluster_complete_fn complete,
+                                      void *complete_ctx) {
+  (void)ctx;
+  (void)connection_id;
+  (void)connection_generation;
+  (void)mqtt_version;
+  (void)client_id;
+  (void)settlement;
+  (void)complete;
+  (void)complete_ctx;
+  return SALTS_ENOTSUP;
+}
+
+static int flowie_test_cluster_connection_lost(void *ctx, uint64_t connection_id,
+                                               uint64_t connection_generation,
+                                               flowie_mqtt_version_t mqtt_version,
+                                               flowie_mqtt_span_t client_id) {
+  (void)ctx;
+  (void)connection_id;
+  (void)connection_generation;
+  (void)mqtt_version;
+  (void)client_id;
+  return SALTS_OK;
+}
+
+static void flowie_test_cluster_detach(void *ctx, uint64_t connection_id,
+                                       uint64_t connection_generation) {
+  (void)ctx;
+  (void)connection_id;
+  (void)connection_generation;
+}
 
 static int flowie_test_dispatch(flowie_endpoint_core_t *endpoint, flowie_message_t *message,
                                 flowie_publish_result_t *result, void *ctx) {
@@ -200,6 +277,61 @@ suite("Flowie standalone core") {
     check_equal(flowie_message_complete_protocol_settlement(
                      &message, FLOWIE_PROTOCOL_SETTLE_ACCEPTED),
                  SALTS_EALREADY);
+    flowie_message_cleanup(&message);
+  }
+
+  it("rejects PUBLISH fanout in cluster mode with SALTS_ENOTSUP") {
+    static const uint8_t publish_wire[] = {
+        0x30u, 19u, 0x00u, 14u, 'c', 'l', 'u', 's', 't', 'e', 'r', '/', 'f', 'a', 'n', 'o', 'u',
+        't', 0x00u, 'o', 'k'};
+    flowie_endpoint_config_t config = FLOWIE_ENDPOINT_CONFIG_INIT;
+    flowie_endpoint_core_options_t options = FLOWIE_ENDPOINT_CORE_OPTIONS_INIT;
+    flowie_execution_binding_t execution = FLOWIE_EXECUTION_BINDING_INIT;
+    flowie_endpoint_cluster_binding_t cluster = FLOWIE_ENDPOINT_CLUSTER_BINDING_INIT;
+    flowie_endpoint_bindings_t bindings = FLOWIE_ENDPOINT_BINDINGS_INIT;
+    flowie_endpoint_core_t *local_endpoint = NULL;
+    flowie_endpoint_core_t *cluster_endpoint = NULL;
+    flowie_protocol_origin_t origin = FLOWIE_PROTOCOL_ORIGIN_INIT;
+    flowie_message_t message;
+    int dummy_ctx = 0;
+
+    config.host = "127.0.0.1";
+    config.port = 0;
+    config.manage_sessions = 1;
+    options.on_message = flowie_test_dispatch;
+    execution.kind = FLOWIE_EXECUTION_PRIVATE;
+
+    flowie_message_init(&message);
+    message.type = FLOWIE_MQTT_PACKET_PUBLISH;
+    message.payload.data = (char *)publish_wire;
+    message.payload.len = sizeof(publish_wire);
+    origin.protocol = FLOWIE_PROTOCOL_MQTT;
+    origin.protocol_version = FLOWIE_MQTT_VERSION_5;
+    origin.session_id = 1u;
+    check_equal(flowie_message_set_protocol_origin(&message, &origin), SALTS_OK);
+
+    check_equal(flowie_endpoint_core_create("local-fanout", &config, &options, &local_endpoint),
+                SALTS_OK);
+    check_equal(flowie_endpoint_core_start(local_endpoint), SALTS_OK);
+    check_equal(flowie_endpoint_core_send_message(local_endpoint, &message), SALTS_OK);
+    check_equal(flowie_endpoint_core_stop(local_endpoint), SALTS_OK);
+    flowie_endpoint_core_destroy(local_endpoint);
+
+    cluster.ctx = &dummy_ctx;
+    cluster.connect = flowie_test_cluster_connect;
+    cluster.command = flowie_test_cluster_command;
+    cluster.settle = flowie_test_cluster_settle;
+    cluster.connection_lost = flowie_test_cluster_connection_lost;
+    cluster.detach = flowie_test_cluster_detach;
+    bindings.cluster = &cluster;
+
+    check_equal(flowie_endpoint_core_create_ex("cluster-fanout", &config, &options, &execution,
+                                               &bindings, &cluster_endpoint),
+                SALTS_OK);
+    check_equal(flowie_endpoint_core_start(cluster_endpoint), SALTS_OK);
+    check_equal(flowie_endpoint_core_send_message(cluster_endpoint, &message), SALTS_ENOTSUP);
+    check_equal(flowie_endpoint_core_stop(cluster_endpoint), SALTS_OK);
+    flowie_endpoint_core_destroy(cluster_endpoint);
     flowie_message_cleanup(&message);
   }
 }

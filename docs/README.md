@@ -48,6 +48,7 @@ Repository 本地 Auth 或第三方 HTTPS Auth。第三方 credential、OIDC、L
 ### 3. 测试与运维手册 (Test & Ops Runbooks)
 
 - [MQTT 协议测试矩阵](MQTT_TEST_MATRIX.md)：MQTT 3.1.1 / 5.0 协议特性测试用例与验证覆盖矩阵
+- [PUB/SUB 扇出诊断与设计评审](MQTT_FANOUT_DIAGNOSIS.md)：单收件人/零收件人判定树、网关与集群扇出缺口、验证证据
 - [管理 JSON-RPC API](MANAGEMENT_RPC_API.md)列出方法契约和错误语义
 - [Control JWT/JWKS 认证](FLOWIE_CONTROL_JWT_JWKS_AUTH.md)说明认证配置和信任边界
 - [固定 Mosquitto 互操作环境](../interop/mosquitto-2.0.22/README.md)说明测试 broker 和证书配置

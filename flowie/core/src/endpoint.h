@@ -13,10 +13,14 @@ typedef struct flowie_endpoint_core_snapshot_s {
   flowie_connection_snapshot_t connection;
   size_t queued_replies;
   size_t sessions;
+  uint64_t fanout_skipped_size_limited;
+  uint64_t fanout_skipped_offline;
+  uint64_t fanout_skipped_offline_full;
+  uint64_t fanout_skipped_expired;
 } flowie_endpoint_core_snapshot_t;
 
 #define FLOWIE_ENDPOINT_CORE_SNAPSHOT_INIT                                                         \
-  {sizeof(flowie_endpoint_core_snapshot_t), {0}, 0u, 0u}
+  {sizeof(flowie_endpoint_core_snapshot_t), {0}, 0u, 0u, 0u, 0u, 0u, 0u}
 
 /** Borrowed, point-in-time diagnostic view used by in-tree lifecycle tests. */
 FLOWIE_C_API int flowie_endpoint_core_snapshot(flowie_endpoint_core_t *core,

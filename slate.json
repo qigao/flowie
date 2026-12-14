@@ -1,5 +1,7 @@
 {
-  "include": ["slates/Platforms.json"],
+  "include": [
+    "slates/Platforms.json"
+  ],
   "modules": [
     "vendor/croar",
     "vendor/monocypher",
@@ -11,7 +13,9 @@
     "flowie/control",
     "flowie/cluster"
   ],
-  "moduleFiles": ["slates/Dependencies.json"],
+  "moduleFiles": [
+    "slates/Dependencies.json"
+  ],
   "libraries": [
     "${envPath:SALTS_BASE_ROOT}/share/slate/asn1/pkg.json",
     "${envPath:SALTS_BASE_ROOT}/share/slate/cserde/pkg.json",
@@ -81,7 +85,9 @@
     },
     "lemon": {
       "program": "${envPath:LEMON_ROOT}/bin/lemon${host:exe}",
-      "args": ["-T${envPath:LEMON_ROOT}/share/lemon/lempar.c"]
+      "args": [
+        "-T${envPath:LEMON_ROOT}/share/lemon/lempar.c"
+      ]
     },
     "salts_idlc": {
       "program": "${envPath:SALTS_IDLC_ROOT}/bin/salts-idlc${host:exe}",
@@ -91,7 +97,9 @@
             "os": "windows"
           },
           "envPrepend": {
-            "PATH": ["${envPath:SALTS_IDLC_BASE_ROOT}/bin"]
+            "PATH": [
+              "${envPath:SALTS_IDLC_BASE_ROOT}/bin"
+            ]
           }
         },
         {
@@ -99,7 +107,9 @@
             "os": "linux"
           },
           "envPrepend": {
-            "LD_LIBRARY_PATH": ["${envPath:SALTS_IDLC_BASE_ROOT}/lib"]
+            "LD_LIBRARY_PATH": [
+              "${envPath:SALTS_IDLC_BASE_ROOT}/lib"
+            ]
           }
         },
         {
@@ -107,7 +117,9 @@
             "os": "macos"
           },
           "envPrepend": {
-            "DYLD_LIBRARY_PATH": ["${envPath:SALTS_IDLC_BASE_ROOT}/lib"]
+            "DYLD_LIBRARY_PATH": [
+              "${envPath:SALTS_IDLC_BASE_ROOT}/lib"
+            ]
           }
         }
       ]
@@ -125,15 +137,23 @@
     },
     "embed-text": {
       "tool": "python",
-      "args": ["$root/slates/embed_text.py"]
+      "args": [
+        "$root/slates/embed_text.py"
+      ]
     },
     "prepare-shared": {
       "tool": "python",
-      "args": ["-B", "$root/slates/ci/setup_native_ci.py"]
+      "args": [
+        "-B",
+        "$root/slates/ci/setup_native_ci.py"
+      ]
     },
     "restore-sdks": {
       "tool": "python",
-      "args": ["-B", "$root/slates/ci/restore-native-sdks.py"]
+      "args": [
+        "-B",
+        "$root/slates/ci/restore-native-sdks.py"
+      ]
     }
   },
   "presets": {
@@ -227,7 +247,9 @@
       "inherits": "tests",
       "targetPlatform": "windows-x64",
       "toolchain": "msvc-win64",
-      "styles": ["msvc"]
+      "styles": [
+        "msvc"
+      ]
     },
     "windows-llvm-mingw-arm64": {
       "inherits": "tests",
@@ -238,7 +260,9 @@
       "inherits": "tests",
       "targetPlatform": "windows-arm64",
       "toolchain": "msvc-arm64",
-      "styles": ["msvc"]
+      "styles": [
+        "msvc"
+      ]
     },
     "linux-clang-x64": {
       "inherits": "tests",
@@ -296,8 +320,13 @@
     "msvc": {
       "options": {
         "cStd": "c11",
-        "cFlags": ["/experimental:c11atomics"],
-        "cxxFlags": ["/Zc:preprocessor", "/Zc:__cplusplus"]
+        "cFlags": [
+          "/experimental:c11atomics"
+        ],
+        "cxxFlags": [
+          "/Zc:preprocessor",
+          "/Zc:__cplusplus"
+        ]
       }
     }
   }

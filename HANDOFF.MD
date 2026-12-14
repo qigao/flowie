@@ -1,5 +1,29 @@
 # 构建与依赖排障
 
+## 2026-12-14 · PUB 只投递到一个客户端（扇出分诊）
+
+- **触发**：现场报告 "PUB 时只有一个客户端收到"。用 1.0.10 构建复验 `ENDURANCE-001`：
+  36 条发布 × 2 个订阅者 = 72 次投递、561 条断言全通过，说明 managed-session core 的
+  扇出本身是全量投递，不是单目标；`test_flowie_transport_baseline` 20/20 通过。
+- **结论**：现象只能来自三类组合——`$share/` 共享订阅（每组设计上只投一个）、
+  慢订阅者被 `slow-subscriber-isolation` 断开、以及网关/集群两种组合下的投递缺口。
+  判定树、代码位置与现场判别方法见
+  [PUB/SUB 扇出诊断与设计评审](docs/MQTT_FANOUT_DIAGNOSIS.md)。
+- **两个 HIGH**：① 网关模式（`server_runtime.c` 的 `flowie_server_release_dispatch` →
+  `control_release_mqtt.c` 的 `handled=1`）不会把命中规则 source 的普通 PUBLISH 扇出，
+  规则输出只有 HTTPS sink（ACL-only 包与 Will 会回退扇出，source 上的 retained 被拒）；
+  ② cluster/external-session 模式强制要求 `manage_sessions=1` 且 `endpoint.c:7022` 未拦截
+  `cluster_enabled`，调用 `flowie_endpoint_core_send_message` 发送 PUBLISH 会查空本地
+  `subscription_index` 并静默 0 投递（`!manage_sessions` 模式才返回 `SALTS_ENOTSUP`），
+  缺少跨节点订阅路由与发布扇出编排。
+- **可直接复用的排查事实**：不带 `--config` 的 `flowie_server` 拒绝 serve（实测），
+  带 `--config` 必须先有 signed Domain release；因此现场只有 IoT 网关一种服务形态。
+  排障先看 `slow-subscriber-isolation` 日志（注意按断开总数的 2 的幂次抽样，无新日志不能
+  直接排除）、订阅 filter 是否带 `$share/`、两个客户端的 Client ID 与 SUBACK reason code，
+  再判断是否命中规则 source topic。
+- **未验证**：真实 TLS/WSS 现场、签名包网关联调、多节点 TurboRaft 部署；本轮未运行
+  `slate build`，仓库代码未改动。
+
 ## 2026-12-13 · CNet 0.1.31 与原生测试链接
 
 - CNet 0.1.31 的发布清单指定 SaltsBase 0.1.17。配套版本为 CMeta 0.1.17、

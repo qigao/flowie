@@ -480,12 +480,14 @@ static int flowie_endurance_recv_shared_publish(flowie_endurance_client_t *first
   return SALTS_ETIMEDOUT;
 }
 
-static int flowie_endurance_connect_with_will(flowie_endurance_client_t *client,
-                                              unsigned short port, uint8_t expected_session_present,
-                                              const flowie_endurance_will_t *will) {
+static int flowie_endurance_connect_with_options(flowie_endurance_client_t *client,
+                                                 unsigned short port,
+                                                 uint8_t expected_session_present,
+                                                 const flowie_endurance_will_t *will,
+                                                 uint32_t maximum_packet_size) {
   flowie_mqtt_connect_packet_t connect = FLOWIE_MQTT_CONNECT_PACKET_INIT;
   flowie_endurance_control_t connack = {0};
-  uint8_t properties[8];
+  uint8_t properties[13];
   uint8_t will_properties[5];
   uint8_t wire[FLOWIE_ENDURANCE_PACKET_CAPACITY];
   size_t properties_size = 0u;
@@ -513,6 +515,11 @@ static int flowie_endurance_connect_with_will(flowie_endurance_client_t *client,
       properties[properties_size++] = FLOWIE_MQTT_PROPERTY_RECEIVE_MAXIMUM;
       properties[properties_size++] = (uint8_t)(client->profile->receive_maximum >> 8u);
       properties[properties_size++] = (uint8_t)client->profile->receive_maximum;
+    }
+    if (maximum_packet_size != 0u) {
+      properties[properties_size++] = FLOWIE_MQTT_PROPERTY_MAXIMUM_PACKET_SIZE;
+      flowie_endurance_store_u32(properties + properties_size, maximum_packet_size);
+      properties_size += 4u;
     }
     connect.properties = (flowie_mqtt_span_t){properties, properties_size};
   }
@@ -544,9 +551,96 @@ static int flowie_endurance_connect_with_will(flowie_endurance_client_t *client,
                                                  : FLOWIE_ENDURANCE_STATE_ONLINE);
 }
 
+static int flowie_endurance_connect_with_will(flowie_endurance_client_t *client,
+                                              unsigned short port, uint8_t expected_session_present,
+                                              const flowie_endurance_will_t *will) {
+  return flowie_endurance_connect_with_options(client, port, expected_session_present, will, 0u);
+}
+
 static int flowie_endurance_connect_at(flowie_endurance_client_t *client, unsigned short port,
                                        uint8_t expected_session_present) {
-  return flowie_endurance_connect_with_will(client, port, expected_session_present, NULL);
+  return flowie_endurance_connect_with_options(client, port, expected_session_present, NULL, 0u);
+}
+
+static int flowie_endurance_publish_raw_v5(flowie_endurance_client_t *client, const char *topic,
+                                           const uint8_t *payload, size_t payload_size, uint8_t qos,
+                                           const uint8_t *properties, size_t properties_size) {
+  flowie_mqtt_publish_packet_t publish = FLOWIE_MQTT_PUBLISH_PACKET_INIT;
+  flowie_endurance_control_t ack = {0};
+  uint8_t wire[FLOWIE_ENDURANCE_PACKET_CAPACITY];
+  size_t wire_size = 0u;
+  uint16_t packet_id;
+  int rc;
+  if (!client || client->client == FLOWIE_TEST_INVALID_CNET_CLIENT || !topic ||
+      (!payload && payload_size != 0u))
+    return SALTS_EINVAL;
+  packet_id = qos != 0u ? (uint16_t)((client->next_sequence++ % 60000u) + 1u) : 0u;
+  publish.version = FLOWIE_MQTT_VERSION_5;
+  publish.qos = qos;
+  publish.packet_id = packet_id;
+  publish.topic = (flowie_mqtt_span_t){(const uint8_t *)topic, strlen(topic)};
+  publish.properties = (flowie_mqtt_span_t){properties, properties_size};
+  publish.payload = (flowie_mqtt_span_t){payload, payload_size};
+  if (flowie_mqtt_publish_packet_encode(&publish, wire, sizeof(wire), &wire_size) !=
+      FLOWIE_MQTT_PARSE_OK)
+    return SALTS_EPROTO;
+  rc = flowie_test_cnet_send(client->client, wire, wire_size);
+  if (rc != SALTS_OK || qos == 0u) return rc;
+  rc = flowie_endurance_recv_control(client->client, FLOWIE_MQTT_VERSION_5, &ack);
+  if (rc != SALTS_OK) return rc;
+  return ack.type == FLOWIE_MQTT_PACKET_PUBACK && ack.packet_id == packet_id &&
+                 ack.reason_code == 0u
+             ? SALTS_OK
+             : SALTS_EPROTO;
+}
+
+static int flowie_endurance_recv_raw_v5(flowie_endurance_client_t *client,
+                                        const char *expected_topic, const uint8_t *expected_payload,
+                                        size_t expected_payload_size, uint8_t expected_qos) {
+  flowie_mqtt_parse_options_t options = FLOWIE_MQTT_PARSE_OPTIONS_INIT;
+  flowie_mqtt_packet_view_t packet = FLOWIE_MQTT_PACKET_VIEW_INIT;
+  flowie_mqtt_publish_view_t publish = FLOWIE_MQTT_PUBLISH_VIEW_INIT;
+  uint8_t wire[FLOWIE_ENDURANCE_PACKET_CAPACITY];
+  size_t wire_size = 0u;
+  size_t consumed = 0u;
+  int rc;
+  if (!client || client->client == FLOWIE_TEST_INVALID_CNET_CLIENT || !expected_topic)
+    return SALTS_EINVAL;
+  rc = flowie_endurance_recv_packet(client->client, wire, sizeof(wire), &wire_size);
+  if (rc != SALTS_OK) return rc;
+  options.version = FLOWIE_MQTT_VERSION_5;
+  options.max_packet_size = sizeof(wire);
+  if (flowie_mqtt_packet_parse(wire, wire_size, &options, &packet, &consumed, NULL) !=
+          FLOWIE_MQTT_PARSE_OK ||
+      consumed != wire_size ||
+      flowie_mqtt_publish_parse(&packet, &publish) != FLOWIE_MQTT_PARSE_OK ||
+      publish.qos != expected_qos || publish.topic.size != strlen(expected_topic) ||
+      memcmp(publish.topic.data, expected_topic, publish.topic.size) != 0 ||
+      publish.payload.size != expected_payload_size ||
+      (expected_payload_size != 0u &&
+       memcmp(publish.payload.data, expected_payload, expected_payload_size) != 0))
+    return SALTS_EPROTO;
+  return expected_qos == 1u
+             ? flowie_endurance_send_control(client->client, FLOWIE_MQTT_VERSION_5,
+                                             FLOWIE_MQTT_PACKET_PUBACK, publish.packet_id)
+             : SALTS_OK;
+}
+
+static int flowie_endurance_wait_fanout_skips(flowie_endpoint_core_t *endpoint,
+                                              uint64_t size_limited, uint64_t offline,
+                                              uint64_t offline_full, uint64_t expired) {
+  flowie_endpoint_core_snapshot_t snapshot = FLOWIE_ENDPOINT_CORE_SNAPSHOT_INIT;
+  for (size_t i = 0u; i < FLOWIE_ENDURANCE_WAIT_STEPS; ++i) {
+    int rc = flowie_endpoint_core_snapshot(endpoint, &snapshot);
+    if (rc != SALTS_OK) return rc;
+    if (snapshot.fanout_skipped_size_limited == size_limited &&
+        snapshot.fanout_skipped_offline == offline &&
+        snapshot.fanout_skipped_offline_full == offline_full &&
+        snapshot.fanout_skipped_expired == expired)
+      return SALTS_OK;
+    sleep_ms(1u);
+  }
+  return SALTS_ETIMEDOUT;
 }
 
 static int flowie_endurance_subscribe_filter_qos(flowie_endurance_client_t *client,
@@ -1618,6 +1712,154 @@ spec("Flowie MQTT persistent-instance endurance") {
            final.endpoint.connection.in_flight_messages, final.endpoint.queued_replies,
            final.endpoint.sessions,
            final.stop_elapsed_ms);
+    flowie_endpoint_core_destroy(flow);
+  }
+
+  it("ENDURANCE-008 tracks fan-out skip matrix across size limit, offline, offline-full, and expiry") {
+    static const char matrix_topic[] = "end/m";
+    static const uint8_t tiny_payload[] = "tiny";
+    static const uint8_t expiry_zero_property[] = {FLOWIE_MQTT_PROPERTY_MESSAGE_EXPIRY_INTERVAL,
+                                                   0x00u, 0x00u, 0x00u, 0x00u};
+    static const flowie_endurance_client_profile_t healthy_profile = {
+        16u,
+        "MQTT 5 full-size online subscriber",
+        "end-matrix-healthy",
+        FLOWIE_MQTT_VERSION_5,
+        FLOWIE_ENDURANCE_ROLE_SUBSCRIBER,
+        1u,
+        0u,
+        0u,
+        FLOWIE_ENDURANCE_READ_NORMAL,
+    };
+    static const flowie_endurance_client_profile_t small_profile = {
+        17u,
+        "MQTT 5 small-packet online subscriber",
+        "end-matrix-small",
+        FLOWIE_MQTT_VERSION_5,
+        FLOWIE_ENDURANCE_ROLE_SUBSCRIBER,
+        1u,
+        0u,
+        0u,
+        FLOWIE_ENDURANCE_READ_NORMAL,
+    };
+    static const flowie_endurance_client_profile_t offline_qos0_profile = {
+        18u,
+        "MQTT 5 offline QoS 0 subscriber",
+        "end-matrix-offline-qos0",
+        FLOWIE_MQTT_VERSION_5,
+        FLOWIE_ENDURANCE_ROLE_SUBSCRIBER,
+        0u,
+        FLOWIE_ENDURANCE_SESSION_EXPIRY_SECONDS,
+        0u,
+        FLOWIE_ENDURANCE_READ_NORMAL,
+    };
+    static const flowie_endurance_client_profile_t offline_qos1_profile = {
+        19u,
+        "MQTT 5 offline QoS 1 persistent subscriber",
+        "end-matrix-offline-qos1",
+        FLOWIE_MQTT_VERSION_5,
+        FLOWIE_ENDURANCE_ROLE_SUBSCRIBER,
+        0u,
+        FLOWIE_ENDURANCE_SESSION_EXPIRY_SECONDS,
+        0u,
+        FLOWIE_ENDURANCE_READ_NORMAL,
+    };
+    flowie_endurance_client_t publisher = {&FLOWIE_ENDURANCE_PROFILES[1],
+                                           FLOWIE_TEST_INVALID_CNET_CLIENT,
+                                           FLOWIE_ENDURANCE_STATE_ABSENT, 0u};
+    flowie_endurance_client_t sub_healthy = {&healthy_profile, FLOWIE_TEST_INVALID_CNET_CLIENT,
+                                             FLOWIE_ENDURANCE_STATE_ABSENT, 0u};
+    flowie_endurance_client_t sub_small = {&small_profile, FLOWIE_TEST_INVALID_CNET_CLIENT,
+                                           FLOWIE_ENDURANCE_STATE_ABSENT, 0u};
+    flowie_endurance_client_t sub_offline_qos0 = {&offline_qos0_profile,
+                                                  FLOWIE_TEST_INVALID_CNET_CLIENT,
+                                                  FLOWIE_ENDURANCE_STATE_ABSENT, 0u};
+    flowie_endurance_client_t sub_offline_qos1 = {&offline_qos1_profile,
+                                                  FLOWIE_TEST_INVALID_CNET_CLIENT,
+                                                  FLOWIE_ENDURANCE_STATE_ABSENT, 0u};
+    flowie_endurance_final_snapshot_t final = {0};
+    uint64_t root_seed = 0u;
+    uint64_t operation_id = 1u;
+    unsigned short port = flowie_test_cnet_port();
+    flowie_endpoint_core_t *flow =
+        flowie_endurance_flow_with_limits(port, FLOWIE_ENDURANCE_SEND_HWM_BYTES, 1u);
+    flowie_endurance_message_key_t first_key;
+    flowie_endurance_message_key_t second_key;
+
+    check_equal(flowie_endurance_seed(&root_seed), SALTS_OK);
+    check_greater(port, 0);
+    check_not_null(flow);
+    check_equal(flowie_endpoint_core_start(flow), SALTS_OK);
+
+    check_equal(flowie_endurance_connect_at(&publisher, port, 0u), SALTS_OK);
+    check_equal(flowie_endurance_connect_at(&sub_healthy, port, 0u), SALTS_OK);
+    check_equal(flowie_endurance_subscribe_filter_qos(&sub_healthy, matrix_topic, 1u), SALTS_OK);
+    check_equal(flowie_endurance_connect_with_options(&sub_small, port, 0u, NULL, 48u), SALTS_OK);
+    check_equal(flowie_endurance_subscribe_filter_qos(&sub_small, matrix_topic, 1u), SALTS_OK);
+    check_equal(flowie_endurance_connect_at(&sub_offline_qos0, port, 0u), SALTS_OK);
+    check_equal(flowie_endurance_subscribe_filter_qos(&sub_offline_qos0, matrix_topic, 0u),
+                SALTS_OK);
+    check_equal(flowie_endurance_connect_at(&sub_offline_qos1, port, 0u), SALTS_OK);
+    check_equal(flowie_endurance_subscribe_filter_qos(&sub_offline_qos1, matrix_topic, 1u),
+                SALTS_OK);
+    check_equal(flowie_endurance_wait_connections(flow, 5u), SALTS_OK);
+
+    flowie_test_cnet_close(sub_offline_qos0.client);
+    sub_offline_qos0.client = FLOWIE_TEST_INVALID_CNET_CLIENT;
+    check_equal(flowie_endurance_transition(&sub_offline_qos0,
+                                            FLOWIE_ENDURANCE_STATE_OFFLINE_PERSISTENT),
+                SALTS_OK);
+    flowie_test_cnet_close(sub_offline_qos1.client);
+    sub_offline_qos1.client = FLOWIE_TEST_INVALID_CNET_CLIENT;
+    check_equal(flowie_endurance_transition(&sub_offline_qos1,
+                                            FLOWIE_ENDURANCE_STATE_OFFLINE_PERSISTENT),
+                SALTS_OK);
+    check_equal(flowie_endurance_wait_connections(flow, 3u), SALTS_OK);
+
+    first_key = flowie_endurance_next_key(&publisher, root_seed, operation_id++);
+    check_equal(flowie_endurance_publish_qos_on_topic(&publisher, &first_key, matrix_topic, 1u),
+                SALTS_OK);
+    check_equal(flowie_endurance_recv_publish_on_topic(&sub_healthy, &first_key, matrix_topic),
+                SALTS_OK);
+    check_false(flowie_test_cnet_readable(sub_small.client, 50u));
+    check_equal(flowie_endurance_wait_fanout_skips(flow, 1u, 1u, 0u, 0u), SALTS_OK);
+
+    second_key = flowie_endurance_next_key(&publisher, root_seed, operation_id++);
+    check_equal(flowie_endurance_publish_qos_on_topic(&publisher, &second_key, matrix_topic, 1u),
+                SALTS_OK);
+    check_equal(flowie_endurance_recv_publish_on_topic(&sub_healthy, &second_key, matrix_topic),
+                SALTS_OK);
+    check_false(flowie_test_cnet_readable(sub_small.client, 50u));
+    check_equal(flowie_endurance_wait_fanout_skips(flow, 2u, 2u, 1u, 0u), SALTS_OK);
+
+    check_equal(flowie_endurance_publish_raw_v5(&publisher, matrix_topic, tiny_payload,
+                                                sizeof(tiny_payload) - 1u, 1u, expiry_zero_property,
+                                                sizeof(expiry_zero_property)),
+                SALTS_OK);
+    check_equal(flowie_endurance_wait_fanout_skips(flow, 2u, 2u, 1u, 1u), SALTS_OK);
+    check_false(flowie_test_cnet_readable(sub_healthy.client, 50u));
+    check_false(flowie_test_cnet_readable(sub_small.client, 50u));
+
+    check_equal(flowie_endurance_publish_raw_v5(&publisher, matrix_topic, tiny_payload,
+                                                sizeof(tiny_payload) - 1u, 1u, NULL, 0u),
+                SALTS_OK);
+    check_equal(flowie_endurance_recv_raw_v5(&sub_healthy, matrix_topic, tiny_payload,
+                                             sizeof(tiny_payload) - 1u, 1u),
+                SALTS_OK);
+    check_equal(flowie_endurance_recv_raw_v5(&sub_small, matrix_topic, tiny_payload,
+                                             sizeof(tiny_payload) - 1u, 1u),
+                SALTS_OK);
+    check_equal(flowie_endurance_wait_fanout_skips(flow, 2u, 3u, 2u, 1u), SALTS_OK);
+
+    check_equal(flowie_endurance_disconnect(&publisher), SALTS_OK);
+    check_equal(flowie_endurance_disconnect(&sub_healthy), SALTS_OK);
+    check_equal(flowie_endurance_disconnect(&sub_small), SALTS_OK);
+    check_equal(flowie_endurance_wait_connections(flow, 0u), SALTS_OK);
+    check_equal(flowie_endurance_stop_drained(flow, 2u, &final), SALTS_OK);
+    check_equal(final.endpoint.fanout_skipped_size_limited, 2u);
+    check_equal(final.endpoint.fanout_skipped_offline, 3u);
+    check_equal(final.endpoint.fanout_skipped_offline_full, 2u);
+    check_equal(final.endpoint.fanout_skipped_expired, 1u);
     flowie_endpoint_core_destroy(flow);
   }
 }

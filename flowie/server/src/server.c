@@ -332,7 +332,9 @@ int main(int argc, char **argv) {
                     config_error.path, config_error.message, error_code_string(rc));
       return EXIT_FAILURE;
     }
-    if (!flowie_server_config_release(server_config)->rulesforge.timeout_ms) {
+    const flowie_server_release_config_t *loaded_release =
+        flowie_server_config_release(server_config);
+    if (!loaded_release || !loaded_release->rulesforge.timeout_ms) {
       (void)fprintf(stderr, "flowie_server: signed Domain deployment requires rulesforge and queue\n");
       flowie_server_config_destroy(server_config);
       return EXIT_FAILURE;

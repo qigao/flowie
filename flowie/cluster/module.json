@@ -1,5 +1,7 @@
 {
-  "include": ["tests/module.json"],
+  "include": [
+    "tests/module.json"
+  ],
   "targets": {
     "flowie_cluster_peer": {
       "kind": "static",
@@ -21,11 +23,23 @@
         ]
       },
       "public": {
-        "includeDirs": ["$moduledir/include", "$root/flowie/core/src", "$root/flowie/core/src/cluster", "../detail"],
-        "deps": ["flowie", "cnet"]
+        "includeDirs": [
+          "$moduledir/include",
+          "$root/flowie/core/src",
+          "$root/flowie/core/src/cluster",
+          "../detail"
+        ],
+        "deps": [
+          "flowie",
+          "cnet"
+        ]
       },
       "private": {
-        "deps": ["flowie_protocol", "salts", "cmeta_cstl"]
+        "deps": [
+          "flowie_protocol",
+          "salts",
+          "cmeta_cstl"
+        ]
       }
     },
     "flowie_cluster_topology": {
@@ -34,14 +48,26 @@
         "config": "cluster"
       },
       "sources": {
-        "files": ["src/cluster_topology.c"]
+        "files": [
+          "src/cluster_topology.c"
+        ]
       },
       "public": {
-        "includeDirs": ["$moduledir/include", "$root/flowie/core/src", "$root/flowie/core/src/cluster", "../detail"],
-        "deps": ["flowie"]
+        "includeDirs": [
+          "$moduledir/include",
+          "$root/flowie/core/src",
+          "$root/flowie/core/src/cluster",
+          "../detail"
+        ],
+        "deps": [
+          "flowie"
+        ]
       },
       "private": {
-        "deps": ["salts", "cmeta_cstl"]
+        "deps": [
+          "salts",
+          "cmeta_cstl"
+        ]
       }
     },
     "flowie_cluster_publish_event": {
@@ -50,14 +76,26 @@
         "config": "cluster"
       },
       "sources": {
-        "files": ["src/cluster_publish_event.c"]
+        "files": [
+          "src/cluster_publish_event.c"
+        ]
       },
       "public": {
-        "includeDirs": ["$moduledir/include", "$root/flowie/core/src", "$root/flowie/core/src/cluster", "../detail"],
-        "deps": ["flowie_cluster_peer", "flowie"]
+        "includeDirs": [
+          "$moduledir/include",
+          "$root/flowie/core/src",
+          "$root/flowie/core/src/cluster",
+          "../detail"
+        ],
+        "deps": [
+          "flowie_cluster_peer",
+          "flowie"
+        ]
       },
       "private": {
-        "deps": ["salts"]
+        "deps": [
+          "salts"
+        ]
       }
     },
     "flowie_cluster_publish_stream": {
@@ -74,11 +112,23 @@
         ]
       },
       "public": {
-        "includeDirs": ["$moduledir/include", "$root/flowie/core/src", "$root/flowie/core/src/cluster", "../detail"],
-        "deps": ["flowie_cluster_publish_event", "turboraft_data_stream", "flowie_cluster_runtime"]
+        "includeDirs": [
+          "$moduledir/include",
+          "$root/flowie/core/src",
+          "$root/flowie/core/src/cluster",
+          "../detail"
+        ],
+        "deps": [
+          "flowie_cluster_publish_event",
+          "turboraft_data_stream",
+          "flowie_cluster_runtime"
+        ]
       },
       "private": {
-        "deps": ["salts", "cmeta_cstl"]
+        "deps": [
+          "salts",
+          "cmeta_cstl"
+        ]
       }
     },
     "flowie_cluster_runtime": {
@@ -94,7 +144,9 @@
             "$root/slates/check_raft_sdk.py",
             "${envPath:TURBORAFT_ROOT}/share/slate/turboraft_headers/pkg.json"
           ],
-          "outputs": ["$builddir/generated/cluster/turboraft_sdk.h"],
+          "outputs": [
+            "$builddir/generated/cluster/turboraft_sdk.h"
+          ],
           "args": [
             "$root/slates/check_raft_sdk.py",
             "${envPath:TURBORAFT_ROOT}/share/slate/turboraft_headers/pkg.json",
@@ -114,7 +166,12 @@
         ]
       },
       "public": {
-        "includeDirs": ["$moduledir/include", "$root/flowie/core/src", "$root/flowie/core/src/cluster", "../detail"],
+        "includeDirs": [
+          "$moduledir/include",
+          "$root/flowie/core/src",
+          "$root/flowie/core/src/cluster",
+          "../detail"
+        ],
         "deps": [
           "flowie_cluster_peer",
           "flowie",
@@ -127,8 +184,13 @@
         ]
       },
       "private": {
-        "includeDirs": ["$builddir/generated/cluster"],
-        "deps": ["cmeta_cstl", "monocypher"]
+        "includeDirs": [
+          "$builddir/generated/cluster"
+        ],
+        "deps": [
+          "cmeta_cstl",
+          "monocypher"
+        ]
       }
     },
     "flowie_cluster_raft_generation": {
@@ -137,11 +199,21 @@
         "config": "cluster"
       },
       "sources": {
-        "files": ["src/cluster_raft_generation.c"]
+        "files": [
+          "src/cluster_raft_generation.c"
+        ]
       },
       "public": {
-        "includeDirs": ["$moduledir/include", "$root/flowie/core/src", "$root/flowie/core/src/cluster", "../detail"],
-        "deps": ["flowie_cluster_runtime", "flowie_cluster_publish_stream"]
+        "includeDirs": [
+          "$moduledir/include",
+          "$root/flowie/core/src",
+          "$root/flowie/core/src/cluster",
+          "../detail"
+        ],
+        "deps": [
+          "flowie_cluster_runtime",
+          "flowie_cluster_publish_stream"
+        ]
       }
     }
   }
