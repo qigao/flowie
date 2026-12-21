@@ -16,6 +16,20 @@ typedef struct flowie_replaced_will_row_s {
 typedef int (*flowie_protocol_session_restore_fn)(
     void *ctx, const flowie_protocol_session_row_t *row, const flowie_replaced_will_row_t *will);
 
+/* One queued append. Repeated entries for a session form a revision chain.
+ * The repository borrows both spans until the synchronous call returns. */
+typedef struct flowie_protocol_delivery_append_s {
+  flowie_mqtt_span_t client_id;
+  uint64_t expected_revision;
+  uint16_t previous_packet_id;
+  size_t inflight_count;
+  flowie_protocol_delivery_row_t delivery;
+} flowie_protocol_delivery_append_t;
+
+int flowie_protocol_repository_append_deliveries(flowie_protocol_repository_t *repository,
+                                                 const flowie_protocol_delivery_append_t *entries,
+                                                 size_t count);
+
 int flowie_protocol_repository_replace_session(flowie_protocol_repository_t *repository,
                                                const flowie_protocol_session_row_t *row,
                                                const flowie_replaced_will_row_t *will);

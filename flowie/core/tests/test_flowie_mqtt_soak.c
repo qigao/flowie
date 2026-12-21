@@ -166,7 +166,7 @@ static int flowie_soak_resource_snapshot(flowie_soak_resources_t *out) {
     PROCESS_MEMORY_COUNTERS memory = {0};
     DWORD handles = 0u;
     HANDLE snapshot;
-    THREADENTRY32 entry;
+    PROCESSENTRY32W entry;
     const DWORD process_id = GetCurrentProcessId();
     memory.cb = sizeof(memory);
     if (!GetProcessMemoryInfo(GetCurrentProcess(), &memory, sizeof(memory)) ||
@@ -174,16 +174,17 @@ static int flowie_soak_resource_snapshot(flowie_soak_resources_t *out) {
       return SALTS_EIO;
     out->rss_bytes = (size_t)memory.WorkingSetSize;
     out->handles = (size_t)handles;
-    snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0u);
+    /* Read this process's thread count without enumerating every thread
+     * on the host on each release-barrier sample. */
+    snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0u);
     if (snapshot == INVALID_HANDLE_VALUE) return SALTS_EIO;
     memset(&entry, 0, sizeof(entry));
     entry.dwSize = sizeof(entry);
-    if (Thread32First(snapshot, &entry)) {
-      do {
-        if (entry.th32OwnerProcessID == process_id) ++out->threads;
-      } while (Thread32Next(snapshot, &entry));
-    }
-    CloseHandle(snapshot);
+    BOOL available = Process32FirstW(snapshot, &entry);
+    while (available && entry.th32ProcessID != process_id)
+      available = Process32NextW(snapshot, &entry);
+    if (!CloseHandle(snapshot) || !available || !entry.cntThreads) return SALTS_EIO;
+    out->threads = entry.cntThreads;
   }
 #elif defined(__linux__)
   {
@@ -323,17 +324,15 @@ static int flowie_soak_warm_child(const char *program) {
   return rc;
 }
 
+/* Replace the caller's baseline only after this child has released its resources. */
 static int flowie_soak_run_child_args(const char *program, const char *const *args,
-                                      const char *description) {
+                                      const char *description, flowie_soak_resources_t *baseline) {
   process_options_t options;
   process_t *process = NULL;
   process_result_t result = {0};
-  flowie_soak_resources_t resources_before;
   flowie_soak_resources_t resources_after;
   int release_rc;
   int rc;
-  rc = flowie_soak_resource_snapshot(&resources_before);
-  if (rc != SALTS_OK) return rc;
   process_options_init(&options);
   options.program = program;
   options.args = args;
@@ -363,23 +362,42 @@ static int flowie_soak_run_child_args(const char *program, const char *const *ar
             description, rc);
   }
   process_destroy(process);
-  release_rc = flowie_soak_wait_for_process_release(&resources_before, &resources_after);
+  release_rc = flowie_soak_wait_for_process_release(baseline, &resources_after);
   if (release_rc != SALTS_OK) {
     fprintf(stderr,
             "SOAK_CHILD_RESOURCE_FAILURE program=%s command=\"%s\" "
             "handles_before=%zu handles_current=%zu threads_before=%zu threads_current=%zu "
             "settle_timeout_ms=%u\n",
-            program, description, resources_before.handles, resources_after.handles,
-            resources_before.threads, resources_after.threads,
+            program, description, baseline->handles, resources_after.handles,
+            baseline->threads, resources_after.threads,
             FLOWIE_SOAK_PROCESS_RELEASE_TIMEOUT_MS);
     if (rc == SALTS_OK) rc = release_rc;
   }
+  if (rc == SALTS_OK) *baseline = resources_after;
   return rc;
 }
 
-static int flowie_soak_run_child(const char *program, const char *filter) {
+static int flowie_soak_run_child(const char *program, const char *filter,
+                                 flowie_soak_resources_t *settled) {
   const char *args[] = {"--filter", filter, NULL};
-  return flowie_soak_run_child_args(program, args, filter);
+  return flowie_soak_run_child_args(program, args, filter, settled);
+}
+
+static int flowie_soak_check_series_resources(const char *case_id,
+                                               const flowie_soak_resources_t *baseline,
+                                               const flowie_soak_resources_t *current,
+                                               size_t rss_tolerance) {
+  if (current->handles <= baseline->handles && current->threads <= baseline->threads &&
+      (current->rss_bytes <= baseline->rss_bytes ||
+       current->rss_bytes - baseline->rss_bytes <= rss_tolerance))
+    return SALTS_OK;
+  fprintf(stderr,
+          "SOAK_RESOURCE_FAILURE id=%s rss_baseline=%zu rss_current=%zu "
+          "rss_tolerance=%zu handles_baseline=%zu handles_current=%zu "
+          "threads_baseline=%zu threads_current=%zu\n",
+          case_id, baseline->rss_bytes, current->rss_bytes, rss_tolerance, baseline->handles,
+          current->handles, baseline->threads, current->threads);
+  return SALTS_ENOSPC;
 }
 
 static int flowie_soak_run_series(const char *case_id, const char *const *programs,
@@ -390,7 +408,6 @@ static int flowie_soak_run_series(const char *case_id, const char *const *progra
   flowie_soak_resources_t baseline;
   flowie_soak_resources_t current;
   uint64_t random_state = seed ? seed : FLOWIE_SOAK_DEFAULT_SEED;
-  size_t failures = 0u;
   size_t completed = 0u;
   size_t latency_count = 0u;
   size_t rss_tolerance;
@@ -402,10 +419,15 @@ static int flowie_soak_run_series(const char *case_id, const char *const *progra
       iterations > FLOWIE_SOAK_MAX_ITERATIONS || duration_ms > FLOWIE_SOAK_MAX_DURATION_MS)
     return SALTS_EINVAL;
 
-  /* Warm process spawning and library initialization before taking the leak baseline. */
-  rc = flowie_soak_run_child(programs[0], filters[0]);
+  /* A filtered series may be the first user of child output capture.
+   * Initialize it just as the standalone process-release test does. */
+  rc = flowie_soak_warm_child(programs[0]);
   if (rc != SALTS_OK) return rc;
+  /* The resource barrier owns the post-child sample. A fresh pre-launch
+   * snapshot could silently raise the limit between two traces. */
   rc = flowie_soak_resource_snapshot(&baseline);
+  if (rc != SALTS_OK) return rc;
+  rc = flowie_soak_run_child(programs[0], filters[0], &baseline);
   if (rc != SALTS_OK) return rc;
   current = baseline;
   rss_tolerance = flowie_soak_env_size("FLOWIE_MQTT_SOAK_RSS_TOLERANCE_BYTES",
@@ -417,7 +439,8 @@ static int flowie_soak_run_series(const char *case_id, const char *const *progra
     const size_t trace = (size_t)(flowie_soak_random(&random_state) % trace_count);
     const uint64_t started_at = hrtime();
     uint64_t latency;
-    rc = flowie_soak_run_child(programs[trace], filters[trace]);
+    rc = flowie_soak_run_child(programs[trace], filters[trace], &current);
+    if (rc != SALTS_OK) return rc;
     latency = hrtime() - started_at;
     ++completed;
     if (latency_count < FLOWIE_SOAK_LATENCY_SAMPLES) {
@@ -426,33 +449,30 @@ static int flowie_soak_run_series(const char *case_id, const char *const *progra
       const size_t slot = (size_t)(flowie_soak_random(&random_state) % completed);
       if (slot < FLOWIE_SOAK_LATENCY_SAMPLES) latencies[slot] = latency;
     }
-    if (rc != SALTS_OK) ++failures;
-    if (flowie_soak_resource_snapshot(&current) != SALTS_OK) return SALTS_EIO;
-    if (current.handles > baseline.handles || current.threads > baseline.threads ||
-        current.rss_bytes > baseline.rss_bytes + rss_tolerance) {
-      fprintf(stderr,
-              "SOAK_RESOURCE_FAILURE id=%s rss_baseline=%zu rss_current=%zu "
-              "rss_tolerance=%zu handles_baseline=%zu handles_current=%zu "
-              "threads_baseline=%zu threads_current=%zu\n",
-              case_id, baseline.rss_bytes, current.rss_bytes, rss_tolerance, baseline.handles,
-              current.handles, baseline.threads, current.threads);
-      return SALTS_ENOSPC;
-    }
+    rc = flowie_soak_check_series_resources(case_id, &baseline, &current, rss_tolerance);
+    if (rc != SALTS_OK) return rc;
   }
+  /* Independently verify the whole series after the last child has exited. */
+  rc = flowie_soak_wait_for_process_release(&baseline, &current);
+  if (rc == SALTS_ENOSPC)
+    return flowie_soak_check_series_resources(case_id, &baseline, &current, rss_tolerance);
+  if (rc != SALTS_OK) return rc;
+  rc = flowie_soak_check_series_resources(case_id, &baseline, &current, rss_tolerance);
+  if (rc != SALTS_OK) return rc;
 
-  printf("SOAK_RESULT id=%s seed=%" PRIu64 " operations=%zu failures=%zu "
+  printf("SOAK_RESULT id=%s seed=%" PRIu64 " operations=%zu failures=0 "
          "duration_ns=%" PRIu64 " messages=%zu payload_distribution=trace-matrix "
          "concurrency=%zu backend_retries=%zu "
          "p50_ns=%" PRIu64 " p95_ns=%" PRIu64 " p99_ns=%" PRIu64
          " rss_baseline=%zu rss_final=%zu handles_baseline=%zu handles_final=%zu "
          "threads_baseline=%zu threads_final=%zu resource_monotonic_growth=false\n",
-         case_id, seed, completed, failures, hrtime() - series_started_at, completed,
+         case_id, seed, completed, hrtime() - series_started_at, completed,
          concurrency, backend_retries == SIZE_MAX ? completed : backend_retries,
          flowie_soak_percentile(latencies, latency_count, 50u),
          flowie_soak_percentile(latencies, latency_count, 95u),
          flowie_soak_percentile(latencies, latency_count, 99u), baseline.rss_bytes,
          current.rss_bytes, baseline.handles, current.handles, baseline.threads, current.threads);
-  return failures == 0u ? SALTS_OK : SALTS_EIO;
+  return SALTS_OK;
 }
 
 static int flowie_soak_index_cycle(size_t *publish_count_out) {
@@ -608,15 +628,20 @@ spec("Flowie MQTT scheduled soak") {
     size_t sample_count = 1u;
 
     check_equal(flowie_soak_warm_child(FLOWIE_SOAK_ENDURANCE_TEST), SALTS_OK);
-    check_equal(flowie_soak_run_child_args(FLOWIE_SOAK_ENDURANCE_TEST, args, "--list"), SALTS_OK);
     check_equal(flowie_soak_resource_snapshot(&first), SALTS_OK);
+    check_equal(flowie_soak_run_child_args(FLOWIE_SOAK_ENDURANCE_TEST, args, "--list", &first),
+                SALTS_OK);
+    sample = first;
     handles_min = handles_max = first.handles;
     threads_min = threads_max = first.threads;
 
+    /* Adjacent launches have no intervening work. The settled sample is also the
+     * next baseline, so no growth between launches can raise the allowed count. */
     for (size_t iteration = 0u; iteration < FLOWIE_SOAK_RESOURCE_REPRO_ITERATIONS; ++iteration) {
-      check_equal(flowie_soak_run_child_args(FLOWIE_SOAK_ENDURANCE_TEST, args, "--list"),
+      check_equal(flowie_soak_run_child_args(FLOWIE_SOAK_ENDURANCE_TEST, args, "--list", &sample),
                    SALTS_OK);
-      check_equal(flowie_soak_resource_snapshot(&sample), SALTS_OK);
+      check_less_equal(sample.handles, first.handles);
+      check_less_equal(sample.threads, first.threads);
       ++sample_count;
       if (sample.handles < handles_min) handles_min = sample.handles;
       if (sample.handles > handles_max) handles_max = sample.handles;

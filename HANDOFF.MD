@@ -1,21 +1,197 @@
 # 构建与依赖排障
 
+## 2026-12-21 · MQTT Soak 全套与单独运行的资源基线不同
+
+- **复现**　Windows x64 全套运行时，MQTT-SOAK-003 在子进程回收检查后又取一次快照，
+  句柄为 78，线程从 1 变为 3。单独筛选该用例时，第一次启动子进程后句柄从 69 变为 72。
+  两次都返回 `SALTS_ENOSPC`。新增线程的来源没有确认。
+- **修复**　各序列先独立运行一次 `--list` 预热，否则单独执行依赖其他用例初始化进程捕获。
+  以回收检查通过的样本作为下一轮上限，同时保留初始基线、最终独立复查和 1000 ms 回收期限。
+  Windows 在[进程快照](https://learn.microsoft.com/en-us/windows/win32/api/tlhelp32/nf-tlhelp32-createtoolhelp32snapshot)
+  中查找本进程的 [cntThreads](https://learn.microsoft.com/en-us/windows/win32/api/tlhelp32/ns-tlhelp32-processentry32w)，
+  不再逐个枚举全机线程。读不到本进程或计数为零均报错。
+- **验证**　`slate test --preset windows-llvm-mingw-x64 --build-dir build/broker-cpp17-retained --filter test_flowie_mqtt_soak`。
+  全部 7 项、797 个断言通过，持续增长反例仍报告资源超限。两次实测中 256 轮子进程检查
+  分别耗时 290.68 秒和 83.01 秒。主机负载未隔离，这组数据只用于定位采样成本。
+
+## 2026-12-21 · 扇出基准中慢订阅者和 32 路场景的峰值完全相同
+
+- **复现**　在 Windows 运行 `benchmark_flowie_mqtt_fanout` 的四个场景，每场发布 65 条。
+  `wide` 和紧随其后的 `slow` 均报告 `process_peak_bytes=22282240`。
+- **原因与处理**　工作集峰值覆盖进程从启动到采样时的整个生命周期。清空端点、释放夹具
+  都无法重置该值。用同一可执行文件的 `--filter wide` 和 `--filter slow` 分别启动进程，
+  每个进程核对恰好一例通过且仅输出一行 `FANOUT_METRIC`。跨用例共用进程只用于功能验证。
+- **验证**　按[配对步骤](docs/BROKER_CPP17_TODO.md#扇出基准)分进程复验，T02 两场的峰值
+  中位数分别为 20.936 和 9.746 MiB，均包含测试客户端。
+
+## 2026-12-21 · 双向 Packet ID 相同的会话写入成功，FSES 恢复失败
+
+- **复现**　保留入站 QoS 2 等待 PUBREL 和出站 QoS 1 等待 PUBACK，两个方向均使用 ID 1。
+  会话可以保存，但旧读取器在读取出站记录时返回 `SALTS_EPROTO`（-4042）。
+- **原因与处理**　旧读取器同时查询入站记录和出站索引。保留共享槽位上限，改为只在各自方向判重。
+  回退时保留该修复，原始 B04 即使读取自己编码的这类记录也会失败。无需转换快照。
+- **验证**　`test_flowie_endpoint` 的 MQTT-OWNER-013 覆盖满额重传与独立释放，
+  另有同向重复 ID 拒绝用例和迁移前 FSES 1.3 字节样本。见[迁移记录](docs/BROKER_CPP17_TODO.md)。
+
+## 2026-12-21 · Broker 引入 C++17 临时对象后 DLL 多出两个依赖
+
+- **复现**　LLVM-MinGW Clang 23.1.4 构建的 FanoutBatch 通过功能测试，但
+  `llvm-readobj --coff-imports` 显示 `libflowie.dll` 的直接依赖由 17 增至 19。
+  `libc++.dll` 与 `libunwind.dll` 分别提供 `__gxx_personality_seh0` 和 `_Unwind_Resume`。
+- **处理**　批次存活期间的间接调用原先允许异常展开。确认三项 C 适配函数以状态码报告错误后，
+  在私有头的 C++ 声明中标注无异常回调，同时标注批次入口和实现。保留显式回滚及原工具链选项。
+  有抛出可能的操作必须先在 C++ 内处理错误，不能仅添加 `noexcept`。
+- **验证**　[迁移记录](docs/BROKER_CPP17_TODO.md)中的 63 项定向测试通过。
+  重新安装后 144 项导出及序号、17 项依赖和 691 个头文件的内容与迁移前一致。
+
+## 2026-12-21 · 持久会话只确认第一条后重放顺序颠倒
+
+- **复现**　同一订阅者依次收到三条 QoS 1 消息，仅确认第一条。随后发送 PINGREQ，
+  收到 PINGRESP 后再断开，排除 PUBACK 尚未处理的时序影响。恢复原会话时曾先收到第三条。
+- **原因与处理**　会话投递向量同时决定重放顺序。用末项填补删除位置会改变剩余消息的相对顺序，
+  即使 Packet ID 索引仍然正确。单项删除改为按序移动并修正索引，批量过期一次压紧。
+- **验证**　Windows 下运行 `slate test --preset windows-llvm-mingw-x64 --build-dir build/mqtt-session-fixes --targets test_flowie_mqtt_endurance test_flowie_session_delivery_index`。
+  ENDURANCE-015 观察到第二条、第三条按序重放，原 Packet ID 和 DUP 均符合预期。单项和批量过期用例通过。
+
+## 2026-12-21 · Windows Workbench 的 240 秒超时
+
+- **本轮补充**　临时工作树测得首例的工作区创建和三次新增标签合计约 25.91 秒。
+  这些同步窗口调用在 `pump_until` 的 8 秒期限之外。试过每次分派后检查期限，
+  处理定时器后重新检查条件，仍然超时且出现三次连接就绪断言失败，已经撤回。
+  [完整复验结果](docs/BROKER_CPP17_TODO.md#平台发布验证)保留正式门槛和主机限制。
+
+- **复现**　`slate test --preset windows-llvm-mingw-x64 --build-dir build/sdk-018-020`
+  两次在不同用例超时，分别完成 4 和 33 项。单独运行也出现过超时，不能归因于某一条断言。
+- **对照**　同一构建目录中直接运行 `bin/test_flowie_workbench.exe`，52 项通过，
+  耗时 136.48 秒。在正常调度优先级的临时终端中用上述 Slate 命令加
+  `--target test_flowie_workbench`，52 项、1117 个断言通过，耗时 210.75 秒。
+  正常优先级下也观察到超时，根因未确定。没有修改 Workbench 或放宽正式测试时限。
+
+## 2026-12-21 · Windows 下 MQTT 子进程压力测试重复采样
+
+- **复现**　完整回归与单独运行 `test_flowie_mqtt_soak` 时，首项分别在 301.22 和
+  301.38 秒报告 `SOAK_CHILD_RESOURCE_FAILURE`。两次句柄数均保持原值，线程数都由
+  1 升到 3，在 1000 ms 内未恢复。线程来源未确定。
+- **采样**　Windows 每次采样均遍历线程快照。连续 256 轮此前每轮采集启动前、销毁后、
+  记录统计三份样本。现在用已确认恢复的样本记录统计并作为下一轮基线，每轮对照前一轮
+  及初始值，最后独立复查。无额外等待时，循环内快照由 `256 × 3` 降至 `256 × 1`。
+  保留原超时和持续增长反例，枚举出错直接失败。生产代码没有变化。
+- **验证**　`slate test --preset windows-llvm-mingw-x64 --build-dir build/sdk-018-020 --target test_flowie_mqtt_soak`
+  连同依赖共 5 个目标通过。首项耗时 163.91 秒，整个 soak 通过 7 项、797 个断言。
+  新记录覆盖相同轮数，未验证超过 300 秒时的线程变化是否仍会出现。
+
+## 2026-12-21 · 外部 HTTPS 慢响应测试在握手阶段提前超时
+
+- **触发**　`test_flowie_control_external_https_authenticator` 两次得到预期的
+  `SALTS_EIO`，但服务端 `peer_verified` 为假，无法证明已进入响应等待阶段。
+- **原因**　`control_external_https_authenticator.c` 将同一 `timeout_ms` 用于连接、
+  TLS 握手和读写。测试设置的 50 ms 在本机负载下也可能使握手失败。
+  `tests/support/mtls_test_server.h` 只在收到完整请求后才延迟发送响应。
+- **修复与验证**　沿用该组测试的 3000 ms 预算，服务端延迟 3250 ms，
+  同时断言证书已验证、请求完整、认证失败并计入传输错误。生产配置不变。
+  Windows LLVM-MinGW x64 的 `test_flowie_control_external_https_authenticator`
+  通过 17 项、156 个断言。
+
+## 2026-12-21 · TurboDB 0.1.18 下 SQLite 自动回滚后日志仍可用
+
+- **触发**　旧版 `test_flowie_control_release_manifest` 等待子进程写出
+  `journal fenced before close`，升级后该断言失败。下方 12 月 13 日的结论只适用于旧驱动。
+- **原因**　[SQLite 驱动的事务语义](https://github.com/qigao/turbodb/blob/v0.1.18/orm/readme.md#L1468-L1476)
+  已变更。触发器的 `RAISE(ROLLBACK)` 结束整个事务，驱动允许调用者确认已完成的回滚。
+  `flowie_release_transaction_end` 仍向上返回写入错误，仅在回滚本身失败时将日志设为不可用。
+- **验证**　对第一份负载触发回滚，确认入队返回 `SALTS_EIO`、去重回执和待办均为空，
+  使用相同 exchange 再入队能领取序号 1 和正确负载。关闭时不再预期进程终止。
+  `slate test --preset rulesforge-live --compiler llvm-mingw --build-dir build/sdk-018-020-live --target test_flowie_control_release_manifest`
+  通过 17 项。该触发器无法模拟底层回滚本身失败。
+
+## 2026-12-21 · 同一版本的 SDK 重发后恢复报摘要不符
+
+- **触发**　恢复 TurboDB 0.1.18 时，先在 SaltsBase 0.1.17 遇到
+  `Release archive size/digest mismatch: salts-base-0.1.17-manifest.json`。
+  旧清单为 7933 字节，发布清单为 7930 字节。Windows LLVM-MinGW x64 的 SDK
+  归档 SHA-256 前缀也从 `3ae8f64c08af` 变为 `7caeef823397`。只按文件名和版本选缓存会命中旧资产。
+- **处理**　`restore-native-sdks.py` 以发布资产的摘要前缀区分归档和安装目录，
+  校验完整摘要、大小、生产者和安装回执，保留旧目录。若同一摘要目录仍报错，
+  核对对应 Release 和本地回执，不能跳过校验。
+  [TurboDB 0.1.18 重发版](https://github.com/qigao/turbodb/releases/tag/v0.1.18)
+  对应 `e4b34079d732`，统一使用 `TURBODB_ABI_VERSION=1`。在新目录重建应用，
+  配套更换 ORM 运行库与驱动。CHttp 0.2.9 和该版 TurboDB 共用 CMeta 0.1.18 与 SaltsUtils 0.1.19。
+- **验证**　在父进程中提供 GitHub 凭据，执行 `slate exec prepare-shared` 和
+  `slate exec restore-sdks -- --rid windows-x64 --profile windows-llvm-mingw-x64 --rulesforge-live-version 0.2.0`。
+  核对 `build/native-sdk-environment.json` 与本地选择一致。恢复脚本 32 项测试、
+  ORM 与持久化 5 个目标共 75 项测试通过。按 CI 选取 RulesForge 0.2.0 同包的 worker 和
+  Toad 插件，单独运行 `rulesforge-live` 的 `test_flowie_server_runtime`，13 项通过。
+
+## 2026-12-20 · MQTT 5 转发追加订阅标识后超过端点包长上限
+
+- **触发与复现**　`e6ee50d` 的单机 managed-session 端点设 `max_packet_size=1024`。
+  A、B 均以 MQTT 5 普通订阅 `end/m`，均未设置 Maximum Packet Size，仅 B 带
+  Subscription Identifier 1。QoS 0、无属性的 PUBLISH 使用 1011 字节正文时两端均收到。
+  正文增至 1013 字节后，入站包长为 1024，B 的出站包长为 1026。实测仅 A 收到，
+  发布者断开，`fanout_skipped_size_limited` 仍为 0。此路径补充了下方 12 月 14 日的分诊结论。
+- **原因**　`flowie/core/src/endpoint.c` 的 `flowie_fanout_delivery_build` 按客户端上限编码。
+  追加标识后，端点上限到 `flowie_reply_packet_validate` 才生效，超长被转换为
+  `SALTS_EPROTO`，最终由 `flowie_reply_drain_task` 关闭发布者。
+- **持久化边界**　修复编码后，满长 QoS 1 投递仍会超时。TurboDB 0.1.15
+  的 `orm/src/abi/orm_plan.c` 对单条语句的 TEXT/BLOB 参数累计计费。原仓库只预留了
+  一个报文的空间，写入同一行的 Client ID 也需要空间。排查时区分 MQTT 报文上限、
+  SQL 参数总量和发送队列预算。
+- **修复**　编码容量取端点与当前接收方上限的较小值，超长只跳过该副本。仓库
+  `repo_parameter_budget` 按会话键与最宽字段组合核算，溢出返回 `SALTS_ERANGE`。
+  `flowie_fanout_batch_admit` 先取得所有在线副本预算，再按批提交 QoS 状态。
+  预算失败不会推进订阅端 Packet ID 或写入新投递。保留消息和会话各有独立提交边界。
+- **验证**　`slate test --preset windows-llvm-mingw-x64 --build-dir build/fanout-admission --targets test_flowie_mqtt_endurance test_flowie_protocol_repository`。
+  `ENDURANCE-009` 至 `012` 用 SQLite 核对 QoS 0/1/2 满长包、预算失败重连、
+  保留与离线重放、同一会话的普通和共享匹配。仓库测试覆盖两处参数预算溢出。
+  Windows LLVM MinGW x64 实测耐久测试 17 项、仓库测试 8 项全部通过。
+
+## 2026-12-20 · 发送预算通过后第二份 QoS 投递写入失败
+
+- **触发**　`ENDURANCE-013` 使用临时 SQLite 文件，在第二份投递插入时触发
+  `RAISE(ABORT)`。原先逐会话提交，发布连接断开后，首个订阅者的状态仍已推进。
+  修改前的会话检查返回 `SALTS_EPROTO`，其余 15 项通过。
+- **处理**　新投递在同一事务内更新各会话的修订号和 Packet ID 并插入报文。
+  写入失败时按相反顺序撤销内存追加。检查 `delivery_store_failures`、错误码和
+  `session_undo_status`，同时区分提交前的批次失败与提交后的连接隔离。
+- **验证**　复用上节命令。013 确认没有部分写入或错误重放，014 用触发器制造同一
+  离线会话的修订号冲突，确认前一批可重放、失败批次被撤销、新一批可继续提交。
+
+## 2026-12-20 · RulesForge 联测等待 journal 行返回 5
+
+- **定位**　与 MQTT soak 同时运行 `rulesforge-live` 时，
+  `test_flowie_server_runtime.c` 在关闭 HTTPS sink、重启服务后，等待 generation 2、
+  sequence 2 的失败终态行。一次实测返回 5，预期 100。
+  `flowie/control/include/control_database.h` 将二者定义为 `FLOWIE_CONTROL_DB_BUSY`
+  和 `FLOWIE_CONTROL_DB_ROW`。这是测试查询返回码，不能据此判断业务投递的 status。
+- **复验**　按 `.github/workflows/native-sdk-pipeline.yml` 设置 worker 与 provider，
+  在 soak 完成后单独执行
+  `slate test --preset rulesforge-live --compiler llvm-mingw --build-dir build/fanout-admission-live --target test_flowie_server_runtime`，
+  13 项通过。保留 `server_test_wait_sql_row` 的 4 秒窗口和原始断言。
+  并行负载与本次数据库忙的因果关系尚未确认。
+
+## 2026-12-20 · 构建成功但安装缺少 NOTICE
+
+- **原因**　`flowie/core/module.json` 和 `deploy/server/Dockerfile.sdk` 均引用根目录
+  `NOTICE`。`e6ee50d` 删除该文件，编译和单元测试不能发现这项安装输入缺失。
+- **修复与验证**　从删除前的提交恢复原文。执行
+  `slate install --preset windows-llvm-mingw-x64 --build-dir build/fanout-admission --target flowie --components runtime,dev --prefix build/fanout-admission/stage`。
+  安装成功，`share/licenses/Flowie/NOTICE` 与仓库文件的 SHA-256 一致。未构建 Docker 镜像。
+
 ## 2026-12-14 · PUB 只投递到一个客户端（扇出分诊）
 
 - **触发**：现场报告 "PUB 时只有一个客户端收到"。用 1.0.10 构建复验 `ENDURANCE-001`：
   36 条发布 × 2 个订阅者 = 72 次投递、561 条断言全通过，说明 managed-session core 的
   扇出本身是全量投递，不是单目标；`test_flowie_transport_baseline` 20/20 通过。
-- **结论**：现象只能来自三类组合——`$share/` 共享订阅（每组设计上只投一个）、
-  慢订阅者被 `slow-subscriber-isolation` 断开、以及网关/集群两种组合下的投递缺口。
+- **当时的排查范围**　覆盖 `$share/` 共享订阅、慢订阅者隔离、网关与集群的投递边界。
+  还应检查逐目标包长、订阅授权、会话状态、过期和整批预算。
   判定树、代码位置与现场判别方法见
   [PUB/SUB 扇出诊断与设计评审](docs/MQTT_FANOUT_DIAGNOSIS.md)。
-- **两个 HIGH**：① 网关模式（`server_runtime.c` 的 `flowie_server_release_dispatch` →
+- **历史发现与进展**　① 网关模式（`server_runtime.c` 的 `flowie_server_release_dispatch` →
   `control_release_mqtt.c` 的 `handled=1`）不会把命中规则 source 的普通 PUBLISH 扇出，
   规则输出只有 HTTPS sink（ACL-only 包与 Will 会回退扇出，source 上的 retained 被拒）；
-  ② cluster/external-session 模式强制要求 `manage_sessions=1` 且 `endpoint.c:7022` 未拦截
-  `cluster_enabled`，调用 `flowie_endpoint_core_send_message` 发送 PUBLISH 会查空本地
-  `subscription_index` 并静默 0 投递（`!manage_sessions` 模式才返回 `SALTS_ENOTSUP`），
-  缺少跨节点订阅路由与发布扇出编排。
+  ② 旧版 cluster/external-session 模式曾查询空本地索引。`e6ee50d` 已在
+  `flowie_endpoint_core_send_message` 的提交路径对集群 PUBLISH 返回 `SALTS_ENOTSUP`。
+  跨节点订阅路由与发布扇出仍未实现。
 - **可直接复用的排查事实**：不带 `--config` 的 `flowie_server` 拒绝 serve（实测），
   带 `--config` 必须先有 signed Domain release；因此现场只有 IoT 网关一种服务形态。
   排障先看 `slow-subscriber-isolation` 日志（注意按断开总数的 2 的幂次抽样，无新日志不能
@@ -1429,3 +1605,79 @@ Windows Release 完整 CTest 75 项通过、1 项禁用。适配后的 MQTT 5 TC
   `rulesforge-live` 在模拟 503 后将两条连接空闲 3.2 秒，再检查状态、投递次数和日志。
   本地 `slate test --preset rulesforge-live --compiler llvm-mingw --target test_flowie_server_runtime`
   通过 13 项、554 个断言。
+
+## Core 混编后新增 libc++.dll 依赖（2026-12-21）
+
+- Windows LLVM-MinGW x64 下，订阅匹配测试全部通过，安装的 `libflowie.dll` 却多出
+  `libc++.dll`。用 `llvm-readobj --coff-imports` 查看导入，再按构建目录的
+  `compile_commands.json` 找到 `subscription_match.cpp` 的对象文件。
+  `llvm-nm --undefined-only` 显示 `_ZSt9terminatev`、`__cxa_begin_catch` 和
+  `__gxx_personality_seh0`。
+- 该路径只有返回错误码的 C 操作。带析构清理的局部对象和调用 C API 的 `noexcept`
+  方法使编译器生成异常处理引用。匹配器在唯一返回点显式释放临时索引，保持 C 状态码契约。
+  使用同一预设重新构建和安装后，直接依赖从 18 恢复为 17，导出和头文件与基线相同。
+  复验命令与结果见 [Broker 迁移记录](docs/BROKER_CPP17_TODO.md#验证记录)。
+
+## Linux 安装时 libdata_bind.so 目标冲突（2026-12-21）
+
+- **HIGH** Linux Clang x64 能编译和运行测试，但 `slate install --components runtime,dev`
+  在原生与容器配置均报告 `lib/libdata_bind.so` 冲突。检查 `install-plan.json` 的来源，
+  TurboDB 0.1.18 的 `turbo_orm` 清单同时链接自己携带的文件和 SaltsUtils 0.1.19
+  的 `data_bind` 目标。两份文件的 SHA-256 均为
+  `e1cd5924c4eb3f17a700491b8f92ac227531fe3ec80dfff26ab1f60063c139bd`。
+- [依赖清单](slates/Dependencies.json)在 Linux 保留 `turbo_orm` 的传递依赖，
+  只显式链接 `libturbo_orm.so`。检查安装计划中 `libdata_bind.so` 仅来自 SaltsUtils。
+  上游修复重复声明后的移除条件见 [SDK 迁移说明](docs/ADR_PROJECT_LAYOUT.md#slate-构建与-sdk-迁移)。
+
+## MQTT 耐久测试的两处时序问题（2026-12-21）
+
+- **MED** EU 的 `ENDURANCE-013` 检查回滚时偶发 `SALTS_ENOBUFS`。
+  [连接释放](flowie/core/src/endpoint.c)先更新连接数，再持久化会话关闭。
+  [仓库](flowie/core/include/flowie/protocol_repository.h)要求调用方串行访问。
+  在单 owner 测试中，010 和 013 等连接数降到 2 后，要求在线订阅者收到 PINGRESP，
+  再访问仓库。保留回滚、revision、队列和错误计数断言。
+- **MED** `MQTT-SOAK-001` 的子用例 `ENDURANCE-002` 在接管后读取首条消息时
+  返回 `SALTS_EPROTO`，单跑 1,000 轮也能复现。旧连接写出 PUBACK 后，新连接的
+  CONNECT 可能先被处理。[用例](flowie/core/tests/test_flowie_mqtt_endurance.c)
+  在旧连接上等一次 PINGRESP，再接管。020 继续验证未确认消息的 DUP 重放。
+  用 `FLOWIE_MQTT_ENDURANCE_TAKEOVERS=1000 build/qual/bin/test_flowie_mqtt_endurance --filter ENDURANCE-002`
+  复验通过，2,000 次发布和送达，停止后连接、在途消息与队列均为零。
+
+## Windows Workbench 超时定位（2026-12-21）
+
+- **MED** 先区分 Slate 对整个目标的 240 秒时限与界面测试中 `pump_until` 的 8 秒期限。
+  用 `test_flowie_workbench.exe --filter "keeps close buttons within visible tab headers"`
+  单测离线窗口，再筛选 `"closes an inactive tab by its own button"` 对照本机 MQTT 回环。
+- 旧实现要等队列排空才检查就绪条件。持续到达的消息会延迟检查。测试改为分批分派，
+  并在分派后检查期限。空闲的 MQTT 面板不再反复切换 TLS 控件，隐藏面板在激活时布局。
+  旧实现上的三项失败均已复验通过，Workbench 两轮各通过 54 项。排查按钮未恢复时，
+  同时检查 `Session::available()`，订阅确认和自动 PING 都可能只改变操作可用性。
+  若再现，在慢现场分别采集窗口创建、消息分派和回环收发耗时，避免仅凭界面就绪断言判断网络故障。
+  详见 [Workbench 复验记录](docs/BROKER_CPP17_TODO.md#2026-12-21--r02--windows-workbench-超时复验)。
+
+## Linux RulesForge 0.2.0 签名包校验返回 422（2026-12-21）
+
+- **HIGH** 在 Linux x64 上，直接运行 SDK 的 `bin/rulesforge_stream_worker` 时，
+  已签名的有效规则包可能无法激活。EU 的 `rulesforge-live` 首轮 10 项通过、3 项失败。
+  其中 `flowie_rulesforge_package_prepare` 返回 `-4042`，另外两处校验返回 HTTP 422。
+- [stage_provider](flowie/server/src/rulesforge_package.c) 将可信插件复制到每个包的私有目录。
+  在原 SDK 目录执行 `ldd` 可以找到依赖，但复制后插件的 `$ORIGIN/../lib` 已改变。
+  用 `LD_DEBUG=libs` 和 `LD_DEBUG_OUTPUT` 在隔离环境按进程查看加载器记录，
+  可以看到 worker 从暂存目录和系统目录搜索 `libtoad_script.so`，没有找到 SDK 中的库。
+- 保留 SDK 原有布局和只读权限，使用[镜像内置脚本](deploy/server/flowie-rulesforge-worker.sh)
+  仅对 worker 设置 `LD_LIBRARY_PATH=/opt/rulesforge/lib` 并用 `exec` 启动它。
+  避免改变 Broker 自身的 Salts 和 DataBind 库解析顺序。
+  用同一份二进制复验，SQLite 服务端 13 项、Redis 服务端 13 项和 Redis 队列 7 项全部通过。
+- **MED** BJ、SH 上 Docker 20.10.24 将 Redis 镜像的 `/data` 挂载为 tmpfs 时，
+  目录仍为 `root:root 0755`。非 root Redis 报 `Can't open or create append-only dir`。
+  联测使用独立 tmpfs，挂载到 `/rf-test`，指定 Redis 7.4.11 镜像中用户的
+  `uid=999,gid=999,mode=0700` 和 `--dir /rf-test` 后通过。换镜像时重新核对 UID/GID。
+  临时文件系统只用于回环联测，无法证明主机掉电后数据可恢复。
+
+## RulesForge 订单回放的 SQLite 对账（2026-12-21）
+
+- **MED** 如果 mTLS 投递计数正确但第一条日志就不匹配，先核对
+  [Control 数据库封装](flowie/control/src/control_database.c)的列类型。
+  `topic` 和 `output_key` 是 TEXT，`payload` 和 `body` 是 BLOB，ORM 的两种读取接口不能混用。
+  [回放校验](flowie/server/tests/rulesforge_orders.h)按列类型取值，按实际字节数比较。
+  Windows 366 日和 EU 1,096 日回放均通过。

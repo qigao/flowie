@@ -163,11 +163,15 @@ Use `slate build --preset release --target flowie_client` to build just the clie
 
 ## Upstream dependency versions
 
-The environment template pins CHttp 0.2.7 and TurboDB 0.1.15 with their common SaltsBase 0.1.17, CMeta 0.1.17, SaltsCNet 0.1.31, SaltsUtils 0.1.18 and vcpkg-cache 0.1.9. Windows OpenWTL is pinned by version and SHA-256. [Environment template](.env.example) · [CHttp release](https://github.com/qigao/chttp/releases/tag/v0.2.7) · [TurboDB release](https://github.com/qigao/turbodb/releases/tag/v0.1.15)
+The [environment template](.env.example) pins [CHttp 0.2.9](https://github.com/qigao/chttp/releases/tag/v0.2.9) and [TurboDB 0.1.18](https://github.com/qigao/turbodb/releases/tag/v0.1.18) with their common SaltsBase 0.1.17, CMeta 0.1.18, SaltsCNet 0.1.31, SaltsUtils 0.1.19 and vcpkg-cache 0.1.9. Windows OpenWTL is pinned by version and SHA-256.
+
+Use the reissued TurboDB 0.1.18 SDK from commit `e4b34079d732`. Rebuild Flowie and deploy the matching ORM core and driver plugins together. Restore selects separate archive and SDK paths by release digest, so earlier artifacts with the same version can remain on disk. Use a fresh build directory and installation prefix when changing SDKs. See the [ABI migration notes](docs/ADR_PROJECT_LAYOUT.md#slate-构建与-sdk-迁移).
 
 The shared restore resolves the vcpkg release lock and stages the host Re2c and Lemon packages from the same [vcpkg-cache release](https://github.com/qigao/vcpkg-cache/releases/tag/v0.1.9), including the matching Lemon template. SDK restoration checks release identities, platform, size and SHA-256 before updating the selected roots in `.env`. Restore each compiler and triplet into its own SDK roots. The optional `cluster` preset requires TurboRaft 0.3.4 for the selected toolchain. Its Windows LLVM-MinGW restore helper requires an update for CNet 0.1.31. [Cluster build constraints](docs/FEATURE_TURBORAFT_CNET_CONTROL_PLANE.md#building-the-windows-llvm-mingw-sdk)
 
-CI retains eleven profiles. Use the profile name as the Slate preset. Native profiles run the registered tests. Windows LLVM-MinGW x64 also qualifies signed releases using the RulesForge SDK pinned by `RULESFORGE_LIVE_VERSION`. Android checks the installed ELF architecture and 16 KiB load alignment.
+CI retains eleven profiles. Use the profile name as the Slate preset. Native profiles run the registered tests. Android checks the installed ELF architecture and 16 KiB load alignment.
+
+Windows LLVM-MinGW x64 also qualifies signed releases using [RulesForge 0.2.0](https://github.com/qigao/RulesForge/releases/tag/v0.2.0). To run this optional check, append `--rulesforge-live-version 0.2.0` to the restore command above, matching `RULESFORGE_LIVE_VERSION` in `.env`. Follow the [native CI workflow](.github/workflows/native-sdk-pipeline.yml) to select the worker and Toad plugin from the same SDK and run `rulesforge-live` after the native tests.
 
 | Target | Release profiles |
 | --- | --- |

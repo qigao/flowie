@@ -12,13 +12,18 @@
 #include "cluster.h"
 #include "connection.h"
 #include "endpoint.h"
+#include "endpoint_directory.h"
 #include "endpoint_owner_lane.h"
+#include "fanout_batch.h"
 #include "flowie/execution.h"
 #include "ingress.h"
 #include "protocol_repository.h"
 #include "proxy_protocol.h"
+#include "reply_request.h"
+#include "retained_store.h"
 #include "security/security.h"
 #include "session.h"
+#include "subscription_match.h"
 #include "task_group.h"
 #include "topic_index.h"
 #include <cnet/websocket.h>
@@ -55,7 +60,6 @@
 #define FLOWIE_MQTT_REASON_SERVER_BUSY UINT8_C(0x89)
 #define FLOWIE_MQTT_CONNECT_RETURN_SERVER_UNAVAILABLE UINT8_C(0x03)
 #define FLOWIE_MQTT_REASON_SESSION_TAKEN_OVER UINT8_C(0x8e)
-#define FLOWIE_MQTT_REASON_QUOTA_EXCEEDED UINT8_C(0x97)
 #define FLOWIE_MQTT_REASON_TOPIC_ALIAS_INVALID UINT8_C(0x94)
 #define FLOWIE_MQTT_REASON_RECEIVE_MAXIMUM_EXCEEDED UINT8_C(0x93)
 #define FLOWIE_CLUSTER_SUBACK_OWNER_REASON ((char)-1)
@@ -63,57 +67,22 @@
 static atomic_uint_fast64_t flowie_next_endpoint_instance_id = 0u;
 
 typedef struct flowie_endpoint_s flowie_endpoint_t;
-typedef struct flowie_endpoint_session_s flowie_endpoint_session_t;
-typedef struct flowie_endpoint_connection_s flowie_endpoint_connection_t;
 
 typedef struct flowie_topic_alias_entry_s {
   uint16_t alias;
   tstr topic;
 } flowie_topic_alias_entry_t;
 
-typedef enum flowie_reply_request_kind_e {
-  FLOWIE_REPLY_PACKET = 1,
-  FLOWIE_REPLY_PROTOCOL_SETTLEMENT,
-  FLOWIE_REPLY_PUBLISH_FANOUT
-} flowie_reply_request_kind_t;
-
-typedef struct flowie_reply_request_s {
-  flowie_reply_request_kind_t kind;
-  flowie_protocol_route_t route;
-  flowie_protocol_settlement_request_t settlement;
-  tstr packet;
-  mem_buffer_t *packet_buffer;
-  size_t packet_offset;
-  size_t packet_size;
-  struct flowie_reply_request_s *next;
-  size_t reserved_bytes;
-  size_t connection_reserved_bytes;
-  int close_after_send;
-  int preserve_on_terminal_error;
-  int subscriber_delivery;
-  int qos_delivery;
-  int first_delivery_attempt;
-  int broker_will;
-  int durable_replay;
-  uint64_t publisher_session_id;
-  flowie_endpoint_session_t *delivery_session;
-  uint16_t delivery_packet_id;
-  uint64_t expiry_at_epoch_seconds;
-  flowie_mqtt_version_t protocol_version;
-} flowie_reply_request_t;
-
 struct flowie_endpoint_connection_s {
   flowie_endpoint_t *endpoint;
   flowie_endpoint_owner_lane_t *runtime_owner;
-  flowie_connection network;
+  flowie_endpoint_link_t link;
   flowie_ingress_t *ingress;
   char remote_address[FLOWIE_NET_PEER_TEXT_CAPACITY];
   char transport_peer_address[FLOWIE_NET_PEER_TEXT_CAPACITY];
   char peer_certificate_sha256[CNET_TLS_PEER_CERTIFICATE_SHA256_CAPACITY];
   tstr proxy_tlvs;
-  flowie_protocol_route_t route;
   flowie_mqtt_version_t version;
-  flowie_endpoint_session_t *session;
   coro_executor_await_t cluster_await;
   tstr cluster_client_id;
   tstr mqtt_username;
@@ -139,7 +108,6 @@ struct flowie_endpoint_connection_s {
   int processing_input;
   int connack_admitted;
   int connack_sent;
-  int closing;
   int final_stream_write_pending;
   int session_takeover;
   int close_when_replies_drain;
@@ -176,54 +144,14 @@ static void flowie_connection_cluster_subscribe_reset(flowie_endpoint_connection
   connection->cluster_subscribe_packet_id = 0u;
 }
 
-typedef struct flowie_subscription_member_s {
-  flowie_endpoint_session_t *session;
-  uint64_t session_id;
-  uint8_t qos;
-  uint8_t no_local;
-  uint8_t retain_as_published;
-  uint32_t subscription_identifier;
-} flowie_subscription_member_t;
-
-typedef struct flowie_subscription_entry_s {
-  tstr filter;
-  vec_t members;
-  hash_map_t member_index;
-  flowie_bitmap_index_t *session_ids;
-  flowie_pattern_selector_t selector;
-  flowie_topic_index_binding_t topic_binding;
-  uint8_t shared;
-  uint8_t active;
-} flowie_subscription_entry_t;
-
-typedef struct flowie_fanout_target_s {
-  flowie_endpoint_session_t *session;
-  uint8_t qos;
-  uint8_t retain_as_published;
-  vec_t *subscription_identifiers;
-} flowie_fanout_target_t;
-
-typedef struct flowie_fanout_delivery_s {
-  flowie_endpoint_session_t *session;
-  flowie_reply_request_t *request;
-  uint16_t packet_id;
-  uint8_t online;
-} flowie_fanout_delivery_t;
-
-typedef struct flowie_retained_message_s {
-  tstr topic;
-  tstr packet;
-  flowie_mqtt_version_t version;
-  uint64_t publisher_session_id;
-  uint64_t expiry_at_epoch_seconds;
-  uint64_t revision;
-} flowie_retained_message_t;
-
 struct flowie_endpoint_session_s {
   flowie_session_owner_t *owner;
+  /* Owner-lane scratch, only while encoding one fanout. A session can match
+   * both ordinary and shared subscriptions in the same batch. */
+  size_t planned_qos_deliveries;
   flowie_endpoint_owner_lane_t *runtime_owner;
   flowie_cluster_owner_token_t cluster_owner;
-  flowie_endpoint_connection_t *connection;
+  flowie_endpoint_link_t *active;
   tstr client_id_owned;
   vstr client_id;
   flowie_security_principal_t principal;
@@ -249,16 +177,12 @@ struct flowie_endpoint_s {
   void *application_dispatch_ctx;
   flowie_endpoint_owner_lane_t *owner_lanes;
   size_t owner_lane_count;
-  vec_t clients;
-  hash_map_t routes;
-  vec_t sessions;
-  hash_map_t session_index;
+  flowie_endpoint_directory_t directory;
   vec_t subscription_index;
   vec_t subscription_free_slots;
   hash_map_t subscription_filter_index;
   flowie_topic_index_t subscription_topics;
-  vec_t retained_messages;
-  hash_map_t retained_index;
+  flowie_retained_store_t retained;
   tstr host;
   tstr path;
   tstr tls_client_ca_file;
@@ -271,7 +195,6 @@ struct flowie_endpoint_s {
   size_t send_hwm_bytes;
   uint32_t max_connections;
   size_t max_sessions;
-  size_t max_retained_messages;
   size_t max_subscriptions_per_session;
   size_t max_inflight_per_session;
   uint16_t topic_alias_maximum;
@@ -315,12 +238,13 @@ struct flowie_endpoint_s {
   atomic_int last_management_status;
   atomic_uint_fast64_t generation;
   atomic_size_t sessions_current;
-  atomic_size_t retained_current;
   atomic_uint_fast64_t slow_subscriber_disconnects;
   atomic_uint_fast64_t fanout_skipped_size_limited;
   atomic_uint_fast64_t fanout_skipped_offline;
   atomic_uint_fast64_t fanout_skipped_offline_full;
   atomic_uint_fast64_t fanout_skipped_expired;
+  atomic_uint_fast64_t deliveries_expired;
+  atomic_uint_fast64_t delivery_store_failures;
   atomic_uint_fast64_t subscription_index_rebuilds;
   flowie_connection_status_t connection;
   flowie_task_group_t tasks;
@@ -331,11 +255,8 @@ struct flowie_endpoint_s {
   int send_queue_initialized;
   int send_budget_initialized;
   int send_drain_active;
-  int routes_initialized;
-  int sessions_initialized;
   int subscription_index_initialized;
   int subscription_index_valid;
-  int retained_initialized;
   coro_executor_await_t expiry_await;
   int expiry_await_active;
   int expiry_task_active;
@@ -449,29 +370,10 @@ static native_io_backend_kind flowie_native_io_backend(void) {
 #endif
 }
 
-static size_t flowie_session_key_hash(const void *key, size_t key_size, void *ctx) {
-  const vstr *client_id = (const vstr *)key;
-  (void)key_size;
-  (void)ctx;
-  return hash_bytes(client_id->data, client_id->len, NULL);
-}
-
-static bool flowie_session_key_equal(const void *left, const void *right, size_t key_size,
-                                     void *ctx) {
-  const vstr *a = (const vstr *)left;
-  const vstr *b = (const vstr *)right;
-  (void)key_size;
-  (void)ctx;
-  return a->len == b->len && (a->len == 0u || memcmp(a->data, b->data, a->len) == 0);
-}
-
 static flowie_endpoint_session_t *flowie_session_find(flowie_endpoint_t *endpoint,
                                                       flowie_mqtt_span_t client_id) {
   vstr key = vstr_from_buf((const char *)client_id.data, client_id.size);
-  flowie_endpoint_session_t *const *found;
-  if (!endpoint || !endpoint->sessions_initialized) return NULL;
-  found = (flowie_endpoint_session_t *const *)hash_map_get_const(&endpoint->session_index, &key);
-  return found ? *found : NULL;
+  return endpoint ? flowie_directory_find_session(&endpoint->directory, key) : NULL;
 }
 
 static int flowie_subscription_is_shared(flowie_mqtt_span_t filter) {
@@ -534,7 +436,7 @@ static int flowie_subscription_index_rebuild(flowie_endpoint_t *endpoint) {
   }
   rc = flowie_stl_error(hash_map_init_bytes(
       &staged_filter_index, sizeof(vstr), _Alignof(vstr), sizeof(size_t), _Alignof(size_t),
-      SIZE_MAX, flowie_session_key_hash, flowie_session_key_equal, NULL));
+      SIZE_MAX, flowie_directory_key_hash, flowie_directory_key_equal, NULL));
   if (rc != SALTS_OK) {
     vec_destroy(&staged_free_slots);
     vec_destroy(&staged);
@@ -547,22 +449,21 @@ static int flowie_subscription_index_rebuild(flowie_endpoint_t *endpoint) {
     vec_destroy(&staged);
     return rc;
   }
-  for (size_t session_index = 0u; session_index < vec_size(&endpoint->sessions); ++session_index) {
-    flowie_endpoint_session_t *const *slot =
-        (flowie_endpoint_session_t *const *)vec_at_const(&endpoint->sessions, session_index);
+  for (size_t i = 0u; i < flowie_directory_session_count(&endpoint->directory); ++i) {
+    flowie_endpoint_session_t *session = flowie_directory_session_at(&endpoint->directory, i);
     flowie_session_snapshot_t snapshot = FLOWIE_SESSION_SNAPSHOT_INIT;
-    if (!slot || !*slot) {
+    if (!session) {
       rc = SALTS_EPROTO;
       goto fail;
     }
-    rc = flowie_session_owner_snapshot((*slot)->owner, &snapshot);
+    rc = flowie_session_owner_snapshot(session->owner, &snapshot);
     if (rc != SALTS_OK) goto fail;
     for (size_t subscription_index = 0u; subscription_index < snapshot.subscription_count;
          ++subscription_index) {
       flowie_session_subscription_t subscription = FLOWIE_SESSION_SUBSCRIPTION_INIT;
       flowie_subscription_member_t member;
       flowie_subscription_entry_t *entry;
-      rc = flowie_session_owner_subscription_at((*slot)->owner, subscription_index, &subscription);
+      rc = flowie_session_owner_subscription_at(session->owner, subscription_index, &subscription);
       if (rc != SALTS_OK) goto fail;
       entry = flowie_subscription_entry_lookup(&staged, &staged_filter_index, subscription.filter,
                                                NULL);
@@ -633,7 +534,7 @@ static int flowie_subscription_index_rebuild(flowie_endpoint_t *endpoint) {
         if (rc != SALTS_OK) goto fail;
       }
       memset(&member, 0, sizeof(member));
-      member.session = *slot;
+      member.session = session;
       member.session_id = snapshot.session_id;
       member.qos = subscription.qos;
       member.no_local = subscription.no_local;
@@ -939,100 +840,21 @@ static void flowie_session_destroy(flowie_endpoint_session_t *session) {
   free(session);
 }
 
-static void flowie_session_remove_owned(flowie_endpoint_t *endpoint,
-                                        flowie_endpoint_session_t *session) {
-  size_t count;
-  if (!endpoint || !session || !endpoint->sessions_initialized) return;
+static int flowie_session_remove(flowie_endpoint_t *endpoint, flowie_endpoint_session_t *session) {
+  if (session->active) return SALTS_EBUSY;
+  const int rc = flowie_directory_remove_session(&endpoint->directory, session->client_id, session);
+  if (rc != SALTS_OK) return rc;
   if (flowie_subscription_session_remove(endpoint, session) != SALTS_OK)
     endpoint->subscription_index_valid = 0;
-  (void)flowie_stl_error(hash_map_remove(&endpoint->session_index, &session->client_id, NULL));
-  count = vec_size(&endpoint->sessions);
-  for (size_t i = 0u; i < count; ++i) {
-    flowie_endpoint_session_t **slot = (flowie_endpoint_session_t **)vec_at(&endpoint->sessions, i);
-    if (!slot || *slot != session) continue;
-    if (i + 1u < count) {
-      flowie_endpoint_session_t *const *last =
-          (flowie_endpoint_session_t *const *)vec_at_const(&endpoint->sessions, count - 1u);
-      *slot = last ? *last : NULL;
-    }
-    (void)flowie_stl_error(vec_resize(&endpoint->sessions, count - 1u));
-    break;
-  }
-  atomic_store_explicit(&endpoint->sessions_current, vec_size(&endpoint->sessions),
+  atomic_store_explicit(&endpoint->sessions_current, flowie_directory_session_count(&endpoint->directory),
                         memory_order_release);
   flowie_session_destroy(session);
-}
-
-static void flowie_session_remove(flowie_endpoint_t *endpoint, flowie_endpoint_session_t *session) {
-  flowie_session_remove_owned(endpoint, session);
+  return SALTS_OK;
 }
 
 static uint64_t flowie_security_now_epoch_seconds(void) {
   time_t now = time(NULL);
   return now < 0 ? 0u : (uint64_t)now;
-}
-
-static void flowie_retained_messages_destroy(flowie_endpoint_t *endpoint) {
-  if (!endpoint || !endpoint->retained_initialized) return;
-  for (size_t i = 0u; i < vec_size(&endpoint->retained_messages); ++i) {
-    flowie_retained_message_t *message =
-        (flowie_retained_message_t *)vec_at(&endpoint->retained_messages, i);
-    if (!message) continue;
-    tstr_freep(&message->topic);
-    tstr_freep(&message->packet);
-  }
-  hash_map_destroy(&endpoint->retained_index);
-  vec_destroy(&endpoint->retained_messages);
-  atomic_store_explicit(&endpoint->retained_current, 0u, memory_order_release);
-  endpoint->retained_initialized = 0;
-}
-
-static flowie_retained_message_t *flowie_retained_message_find(flowie_endpoint_t *endpoint,
-                                                               flowie_mqtt_span_t topic,
-                                                               size_t *index_out) {
-  vstr key;
-  size_t *index;
-  if (!endpoint || !endpoint->retained_initialized || !topic.data || topic.size == 0u) return NULL;
-  key.data = (const char *)topic.data;
-  key.len = topic.size;
-  index = (size_t *)hash_map_get(&endpoint->retained_index, &key);
-  if (!index) return NULL;
-  if (index_out) *index_out = *index;
-  return (flowie_retained_message_t *)vec_at(&endpoint->retained_messages, *index);
-}
-
-static int flowie_retained_message_remove_memory(flowie_endpoint_t *endpoint,
-                                                 flowie_mqtt_span_t topic) {
-  flowie_retained_message_t removed;
-  flowie_retained_message_t *moved;
-  size_t index;
-  size_t count;
-  vstr key;
-  int rc;
-  if (!endpoint || !endpoint->retained_initialized) return SALTS_EINVAL;
-  if (!flowie_retained_message_find(endpoint, topic, &index)) return SALTS_OK;
-  key.data = (const char *)topic.data;
-  key.len = topic.size;
-  rc = flowie_stl_error(hash_map_remove(&endpoint->retained_index, &key, NULL));
-  if (rc != SALTS_OK) return rc;
-  count = vec_size(&endpoint->retained_messages);
-  memset(&removed, 0, sizeof(removed));
-  rc = flowie_stl_error(vec_swap_remove(&endpoint->retained_messages, index, &removed));
-  if (rc != SALTS_OK) return rc;
-  atomic_store_explicit(&endpoint->retained_current, vec_size(&endpoint->retained_messages),
-                        memory_order_release);
-  tstr_freep(&removed.topic);
-  tstr_freep(&removed.packet);
-  if (index + 1u >= count) return SALTS_OK;
-  moved = (flowie_retained_message_t *)vec_at(&endpoint->retained_messages, index);
-  if (!moved || !moved->topic) return SALTS_EPROTO;
-  key = tstr_to_v(moved->topic);
-  {
-    size_t *moved_index = (size_t *)hash_map_get(&endpoint->retained_index, &key);
-    if (!moved_index) return SALTS_EPROTO;
-    *moved_index = index;
-  }
-  return SALTS_OK;
 }
 
 static int flowie_publish_expiry_at(const flowie_mqtt_publish_view_t *publish,
@@ -1049,112 +871,11 @@ static int flowie_publish_expiry_at(const flowie_mqtt_publish_view_t *publish,
     if (property.identifier == FLOWIE_MQTT_PROPERTY_MESSAGE_EXPIRY_INTERVAL) {
       uint64_t now = flowie_security_now_epoch_seconds();
       if (now == 0u) return SALTS_EIO;
-      *expiry_at_epoch_seconds =
-          now > UINT64_MAX - property.integer ? UINT64_MAX : now + property.integer;
+      if (now > UINT64_MAX - property.integer) return SALTS_ERANGE;
+      *expiry_at_epoch_seconds = now + property.integer;
     }
   }
   return rc == FLOWIE_MQTT_PARSE_NEED_MORE ? SALTS_OK : SALTS_EPROTO;
-}
-
-static int flowie_retained_store_put(flowie_endpoint_t *endpoint,
-                                     const flowie_retained_message_t *retained,
-                                     uint64_t expected_revision);
-static int flowie_retained_store_delete(flowie_endpoint_t *endpoint,
-                                        const flowie_retained_message_t *retained);
-
-static int flowie_retained_message_remove(flowie_endpoint_t *endpoint, flowie_mqtt_span_t topic) {
-  flowie_retained_message_t *existing;
-  int rc;
-  if (!endpoint) return SALTS_EINVAL;
-  existing = flowie_retained_message_find(endpoint, topic, NULL);
-  if (!existing) return SALTS_OK;
-  rc = flowie_retained_store_delete(endpoint, existing);
-  if (rc != SALTS_OK) return rc;
-  return flowie_retained_message_remove_memory(endpoint, topic);
-}
-
-static int flowie_retained_message_apply(flowie_endpoint_t *endpoint, uint64_t publisher_session_id,
-                                         const flowie_mqtt_packet_view_t *packet,
-                                         const flowie_mqtt_publish_view_t *publish) {
-  flowie_retained_message_t *existing;
-  flowie_retained_message_t added;
-  flowie_retained_message_t staged;
-  tstr replacement;
-  uint64_t expiry_at = 0u;
-  size_t index;
-  vstr key;
-  int rc;
-  if (!endpoint || publisher_session_id == 0u || !packet || !publish || !publish->retain)
-    return SALTS_EINVAL;
-  if (publish->payload.size == 0u) return flowie_retained_message_remove(endpoint, publish->topic);
-  rc = flowie_publish_expiry_at(publish, &expiry_at);
-  if (rc != SALTS_OK) return rc;
-  replacement = tstr_new_len(packet->packet.data, packet->packet.size);
-  if (!replacement) return SALTS_ENOMEM;
-  existing = flowie_retained_message_find(endpoint, publish->topic, &index);
-  if (existing) {
-    staged = *existing;
-    staged.packet = replacement;
-    staged.version = packet->version;
-    staged.publisher_session_id = publisher_session_id;
-    staged.expiry_at_epoch_seconds = expiry_at;
-    if (endpoint->persistence_enabled) {
-      if (existing->revision == 0u || existing->revision >= (uint64_t)INT64_MAX) {
-        tstr_free(replacement);
-        return SALTS_ERANGE;
-      }
-      staged.revision = existing->revision + 1u;
-    }
-    rc = flowie_retained_store_put(endpoint, &staged, existing->revision);
-    if (rc != SALTS_OK) {
-      tstr_free(replacement);
-      return rc;
-    }
-    tstr_freep(&existing->packet);
-    existing->packet = staged.packet;
-    existing->version = staged.version;
-    existing->publisher_session_id = staged.publisher_session_id;
-    existing->expiry_at_epoch_seconds = staged.expiry_at_epoch_seconds;
-    existing->revision = staged.revision;
-    return SALTS_OK;
-  }
-  if (vec_size(&endpoint->retained_messages) >= endpoint->max_retained_messages) {
-    tstr_free(replacement);
-    return SALTS_ENOSPC;
-  }
-  memset(&added, 0, sizeof(added));
-  added.topic = tstr_new_len(publish->topic.data, publish->topic.size);
-  added.packet = replacement;
-  added.version = packet->version;
-  added.expiry_at_epoch_seconds = expiry_at;
-  added.revision = endpoint->persistence_enabled ? 1u : 0u;
-  if (!added.topic) {
-    tstr_free(added.packet);
-    return SALTS_ENOMEM;
-  }
-  added.publisher_session_id = publisher_session_id;
-  rc = flowie_stl_error(vec_push(&endpoint->retained_messages, &added));
-  if (rc != SALTS_OK) goto fail;
-  index = vec_size(&endpoint->retained_messages) - 1u;
-  key = tstr_to_v(added.topic);
-  rc = flowie_stl_error(hash_map_put(&endpoint->retained_index, &key, &index));
-  if (rc == SALTS_OK) {
-    flowie_retained_message_t *inserted =
-        (flowie_retained_message_t *)vec_at(&endpoint->retained_messages, index);
-    rc = inserted ? flowie_retained_store_put(endpoint, inserted, 0u) : SALTS_EPROTO;
-    if (rc != SALTS_OK) {
-      (void)flowie_retained_message_remove_memory(endpoint, publish->topic);
-      return rc;
-    }
-    atomic_store_explicit(&endpoint->retained_current, vec_size(&endpoint->retained_messages),
-                          memory_order_release);
-    return SALTS_OK;
-  }
-  (void)flowie_stl_error(vec_resize(&endpoint->retained_messages, index));
-fail:
-  tstr_freep(&added.topic);
-  tstr_freep(&added.packet);
-  return rc;
 }
 
 static int flowie_security_principal_same_owner(const flowie_security_principal_t *left,
@@ -1162,49 +883,6 @@ static int flowie_security_principal_same_owner(const flowie_security_principal_
   return left && right && strcmp(left->principal_id, right->principal_id) == 0 &&
          strcmp(left->principal_type, right->principal_type) == 0 &&
          strcmp(left->domain_id, right->domain_id) == 0;
-}
-
-static int flowie_retained_store_put(flowie_endpoint_t *endpoint,
-                                     const flowie_retained_message_t *retained,
-                                     uint64_t expected_revision) {
-  flowie_protocol_retained_row_t row = FLOWIE_PROTOCOL_RETAINED_ROW_INIT;
-  flowie_mqtt_parse_options_t options = FLOWIE_MQTT_PARSE_OPTIONS_INIT;
-  flowie_mqtt_packet_view_t packet = FLOWIE_MQTT_PACKET_VIEW_INIT;
-  flowie_mqtt_publish_view_t publish = FLOWIE_MQTT_PUBLISH_VIEW_INIT;
-  size_t consumed = 0u;
-  int rc;
-  if (!endpoint || !retained || !retained->topic || !retained->packet) return SALTS_EINVAL;
-  if (!endpoint->persistence_enabled) return SALTS_OK;
-  if (!endpoint->protocol_repository || retained->revision <= expected_revision)
-    return SALTS_EPROTO;
-  options.version = retained->version;
-  options.max_packet_size = tstr_len(retained->packet);
-  rc = flowie_mqtt_packet_parse((const uint8_t *)retained->packet, tstr_len(retained->packet),
-                                &options, &packet, &consumed, NULL);
-  if (rc != FLOWIE_MQTT_PARSE_OK || consumed != tstr_len(retained->packet) ||
-      flowie_mqtt_publish_parse(&packet, &publish) != FLOWIE_MQTT_PARSE_OK || !publish.retain)
-    return SALTS_EPROTO;
-  row.topic = (flowie_mqtt_span_t){(const uint8_t *)retained->topic, tstr_len(retained->topic)};
-  row.expected_revision = expected_revision;
-  row.revision = retained->revision;
-  row.publisher_session_id = retained->publisher_session_id;
-  row.expiry_at_epoch_seconds = retained->expiry_at_epoch_seconds;
-  row.mqtt_version = retained->version;
-  row.qos = publish.qos;
-  row.properties = publish.properties.values;
-  row.payload = publish.payload;
-  return flowie_protocol_repository_retained_save(endpoint->protocol_repository, &row);
-}
-
-static int flowie_retained_store_delete(flowie_endpoint_t *endpoint,
-                                        const flowie_retained_message_t *retained) {
-  flowie_mqtt_span_t topic;
-  if (!endpoint || !retained || !retained->topic) return SALTS_EINVAL;
-  if (!endpoint->persistence_enabled) return SALTS_OK;
-  if (!endpoint->protocol_repository || retained->revision == 0u) return SALTS_EPROTO;
-  topic = (flowie_mqtt_span_t){(const uint8_t *)retained->topic, tstr_len(retained->topic)};
-  return flowie_protocol_repository_retained_delete(endpoint->protocol_repository, topic,
-                                                    retained->revision);
 }
 
 static int flowie_session_record_put(flowie_endpoint_t *endpoint,
@@ -1418,21 +1096,21 @@ static int flowie_security_authorize_span(flowie_endpoint_connection_t *connecti
   flowie_mqtt_validated_security_context_t context = FLOWIE_MQTT_VALIDATED_SECURITY_CONTEXT_INIT;
   tstr copied;
   int rc;
-  if (!connection || !connection->endpoint || !connection->session || !resource.data ||
+  if (!connection || !connection->endpoint || !connection->link.session || !resource.data ||
       resource.size == 0u)
     return SALTS_EINVAL;
   if (!connection->endpoint->security_enabled) return SALTS_OK;
-  copied = tstr_cpy_len(connection->session->security_resource, (const char *)resource.data,
+  copied = tstr_cpy_len(connection->link.session->security_resource, (const char *)resource.data,
                         resource.size);
   if (!copied) return SALTS_ENOMEM;
-  connection->session->security_resource = copied;
+  connection->link.session->security_resource = copied;
   rc = flowie_mqtt_validated_security_context_init(&context, kind, copied);
   if (rc != SALTS_OK) return rc;
   context.public_context.username = (flowie_mqtt_span_t){(const uint8_t *)connection->mqtt_username,
                                                          tstr_len(connection->mqtt_username)};
   context.public_context.client_id = (flowie_mqtt_span_t){
-      (const uint8_t *)connection->session->client_id.data, connection->session->client_id.len};
-  return flowie_security_authorize(connection->endpoint, &connection->session->principal, action,
+      (const uint8_t *)connection->link.session->client_id.data, connection->link.session->client_id.len};
+  return flowie_security_authorize(connection->endpoint, &connection->link.session->principal, action,
                                    FLOWIE_SECURITY_RESOURCE_MQTT_TOPIC, copied, &context);
 }
 
@@ -1483,7 +1161,7 @@ static int flowie_session_create(flowie_endpoint_t *endpoint,
   int rc;
   if (!endpoint || !connect || !decision || !out) return SALTS_EINVAL;
   *out = NULL;
-  if (vec_size(&endpoint->sessions) >= endpoint->max_sessions) return SALTS_ENOSPC;
+  if (flowie_directory_session_count(&endpoint->directory) >= endpoint->max_sessions) return SALTS_ENOSPC;
   if (endpoint->next_route_id == UINT64_MAX) return SALTS_ERANGE;
   session = (flowie_endpoint_session_t *)calloc(1u, sizeof(*session));
   if (!session) return SALTS_ENOMEM;
@@ -1543,21 +1221,13 @@ static int flowie_session_create(flowie_endpoint_t *endpoint,
     return SALTS_ENOMEM;
   }
   session->client_id = vstr_from_buf(session->client_id_owned, tstr_len(session->client_id_owned));
-  rc = flowie_stl_error(vec_push(&endpoint->sessions, &session));
-  if (rc == SALTS_OK)
-    rc = flowie_stl_error(hash_map_put(&endpoint->session_index, &session->client_id, &session));
+  rc = flowie_directory_add_session(&endpoint->directory, session->client_id, session);
   if (rc != SALTS_OK) {
-    if (vec_size(&endpoint->sessions) != 0u) {
-      flowie_endpoint_session_t *const *last = (flowie_endpoint_session_t *const *)vec_at_const(
-          &endpoint->sessions, vec_size(&endpoint->sessions) - 1u);
-      if (last && *last == session)
-        (void)flowie_stl_error(vec_resize(&endpoint->sessions, vec_size(&endpoint->sessions) - 1u));
-    }
     flowie_session_destroy(session);
     return rc;
   }
   *out = session;
-  atomic_store_explicit(&endpoint->sessions_current, vec_size(&endpoint->sessions),
+  atomic_store_explicit(&endpoint->sessions_current, flowie_directory_session_count(&endpoint->directory),
                         memory_order_release);
   return SALTS_OK;
 }
@@ -1845,7 +1515,7 @@ static int flowie_principal_expiry_disconnect(flowie_endpoint_connection_t *conn
   reply.version = FLOWIE_MQTT_VERSION_5;
   reply.type = FLOWIE_MQTT_PACKET_DISCONNECT;
   reply.reason_code = FLOWIE_MQTT_REASON_NOT_AUTHORIZED;
-  rc = flowie_reply_control_request_create(connection->endpoint, &connection->route, &reply, 1, 0,
+  rc = flowie_reply_control_request_create(connection->endpoint, &connection->link.route, &reply, 1, 0,
                                            &request);
   if (rc == SALTS_OK) {
     rc = flowie_connection_reply_enqueue(connection, request);
@@ -1868,10 +1538,9 @@ static void flowie_expiry_task(coro_t *co, void *arg) {
     uint64_t wait_ms;
     size_t index = 0u;
     int wait_rc;
-    for (size_t i = 0u; i < vec_size(&endpoint->clients); ++i) {
-      flowie_endpoint_connection_t **slot = vec_at(&endpoint->clients, i);
-      flowie_endpoint_connection_t *connection = *slot;
-      if (!connection || connection->closing || connection->close_when_replies_drain ||
+    for (size_t i = 0u; i < flowie_directory_client_count(&endpoint->directory); ++i) {
+      flowie_endpoint_connection_t *connection = flowie_directory_client_at(&endpoint->directory, i);
+      if (!connection || connection->link.closing || connection->close_when_replies_drain ||
           connection->keep_alive_deadline_ns == 0u)
         continue;
       if (connection->keep_alive_deadline_ns <= now) {
@@ -1880,12 +1549,10 @@ static void flowie_expiry_task(coro_t *co, void *arg) {
         earliest = connection->keep_alive_deadline_ns;
       }
     }
-    while (index < vec_size(&endpoint->sessions)) {
-      flowie_endpoint_session_t **slot =
-          (flowie_endpoint_session_t **)vec_at(&endpoint->sessions, index);
+    while (index < flowie_directory_session_count(&endpoint->directory)) {
       flowie_session_snapshot_t snapshot = FLOWIE_SESSION_SNAPSHOT_INIT;
-      flowie_endpoint_session_t *session;
-      if (!slot || !(session = *slot)) {
+      flowie_endpoint_session_t *session = flowie_directory_session_at(&endpoint->directory, index);
+      if (!session) {
         ++index;
         continue;
       }
@@ -2023,7 +1690,12 @@ static void flowie_expiry_task(coro_t *co, void *arg) {
           ++index;
           continue;
         }
-        flowie_session_remove_owned(endpoint, session);
+        const int remove_rc = flowie_session_remove(endpoint, session);
+        if (remove_rc != SALTS_OK) {
+          SALTS_LOG_ERRORF(tlog_peek_default(), "Flowie.Endpoint",
+                           "expired-session-remove-failed status={}", remove_rc);
+          goto done;
+        }
         continue;
       }
       if (session->expiry_deadline_ns < earliest) earliest = session->expiry_deadline_ns;
@@ -2050,6 +1722,7 @@ static void flowie_expiry_task(coro_t *co, void *arg) {
     if (wait_rc == SALTS_ESHUTDOWN) break;
     if (wait_rc != SALTS_OK && wait_rc != SALTS_EINTR && wait_rc != SALTS_ETIMEDOUT) break;
   }
+done:
   endpoint->expiry_task_active = 0;
   flowie_task_end(endpoint);
 }
@@ -2185,7 +1858,7 @@ static int flowie_session_close_schedule(flowie_endpoint_t *endpoint,
 
   if (snapshot.session_expiry_interval == 0u && !snapshot.will_pending && !session->replaced_will) {
     rc = flowie_session_record_delete(endpoint, session);
-    if (rc == SALTS_OK) flowie_session_remove(endpoint, session);
+    if (rc == SALTS_OK) rc = flowie_session_remove(endpoint, session);
     goto done;
   }
   if (snapshot.session_expiry_interval == 0u) {
@@ -2235,7 +1908,7 @@ done:
 static void flowie_connection_usage(flowie_endpoint_t *endpoint) {
   flowie_io_budget_snapshot_t budget = {0};
   (void)flowie_io_budget_snapshot(&endpoint->send_budget, &budget);
-  flowie_connection_status_set_usage(&endpoint->connection, vec_size(&endpoint->clients),
+  flowie_connection_status_set_usage(&endpoint->connection, flowie_directory_client_count(&endpoint->directory),
                                      budget.messages, budget.bytes);
 }
 
@@ -2296,13 +1969,14 @@ static int flowie_client_add(flowie_endpoint_t *endpoint,
       !peer || network.slot == 0u || network.generation == 0u || !out)
     return SALTS_EINVAL;
   *out = NULL;
-  if (vec_size(&endpoint->clients) >= endpoint->max_connections) return SALTS_ENOBUFS;
+  if (flowie_directory_client_count(&endpoint->directory) >= endpoint->max_connections) return SALTS_ENOBUFS;
   if (endpoint->next_route_id == UINT64_MAX) return SALTS_ERANGE;
   connection = (flowie_endpoint_connection_t *)calloc(1, sizeof(*connection));
   if (!connection) return SALTS_ENOMEM;
   connection->endpoint = endpoint;
   connection->runtime_owner = runtime_owner;
-  connection->network = network;
+  connection->link.client = connection;
+  connection->link.network = network;
   rc = flowie_peer_format(peer, connection->remote_address, sizeof(connection->remote_address));
   if (rc != SALTS_OK) {
     free(connection);
@@ -2312,12 +1986,12 @@ static int flowie_client_add(flowie_endpoint_t *endpoint,
                  "%s", connection->remote_address);
   memcpy(connection->peer_certificate_sha256, peer->peer_certificate_sha256,
          sizeof(connection->peer_certificate_sha256));
-  connection->route = (flowie_protocol_route_t)FLOWIE_PROTOCOL_ROUTE_INIT;
-  connection->route.protocol = FLOWIE_PROTOCOL_MQTT;
-  connection->route.owner_instance_id = endpoint->instance_id;
-  connection->route.session_id = ++endpoint->next_route_id;
+  connection->link.route = (flowie_protocol_route_t)FLOWIE_PROTOCOL_ROUTE_INIT;
+  connection->link.route.protocol = FLOWIE_PROTOCOL_MQTT;
+  connection->link.route.owner_instance_id = endpoint->instance_id;
+  connection->link.route.session_id = ++endpoint->next_route_id;
   generation = atomic_load_explicit(&endpoint->generation, memory_order_acquire);
-  connection->route.session_generation = generation ? generation : 1u;
+  connection->link.route.session_generation = generation ? generation : 1u;
   connection->client_maximum_packet_size = FLOWIE_MQTT_MAX_WIRE_PACKET_SIZE;
   connection->client_receive_maximum = UINT16_MAX;
   connection->cluster_principal = (flowie_security_principal_t)FLOWIE_SECURITY_PRINCIPAL_INIT;
@@ -2358,19 +2032,8 @@ static int flowie_client_add(flowie_endpoint_t *endpoint,
     free(connection);
     return rc;
   }
-  rc = flowie_stl_error(vec_push(&endpoint->clients, &connection));
+  rc = flowie_directory_add_client(&endpoint->directory, &connection->link);
   if (rc != SALTS_OK) {
-    flowie_io_budget_destroy(&connection->send_budget);
-    deque_destroy(&connection->send_queue);
-    flowie_connection_topic_aliases_destroy(connection);
-    tstr_free(connection->proxy_tlvs);
-    free(connection);
-    return rc;
-  }
-  rc =
-      flowie_stl_error(hash_map_put(&endpoint->routes, &connection->route.session_id, &connection));
-  if (rc != SALTS_OK) {
-    (void)flowie_stl_error(vec_resize(&endpoint->clients, vec_size(&endpoint->clients) - 1u));
     flowie_io_budget_destroy(&connection->send_budget);
     deque_destroy(&connection->send_queue);
     flowie_connection_topic_aliases_destroy(connection);
@@ -2383,130 +2046,28 @@ static int flowie_client_add(flowie_endpoint_t *endpoint,
   return rc;
 }
 
-static void flowie_client_remove(flowie_endpoint_t *endpoint,
-                                 flowie_endpoint_connection_t *connection) {
-  size_t count = vec_size(&endpoint->clients);
-  for (size_t i = 0u; i < count; ++i) {
-    flowie_endpoint_connection_t **slot =
-        (flowie_endpoint_connection_t **)vec_at(&endpoint->clients, i);
-    if (!slot || *slot != connection) continue;
-    {
-      flowie_endpoint_connection_t **mapped = (flowie_endpoint_connection_t **)hash_map_get(
-          &endpoint->routes, &connection->route.session_id);
-      if (mapped && *mapped == connection)
-        (void)hash_map_remove(&endpoint->routes, &connection->route.session_id, NULL);
-    }
-    if (i + 1u < count) {
-      flowie_endpoint_connection_t *const *last =
-          (flowie_endpoint_connection_t *const *)vec_at_const(&endpoint->clients, count - 1u);
-      *slot = last ? *last : NULL;
-    }
-    (void)flowie_stl_error(vec_resize(&endpoint->clients, count - 1u));
-    flowie_connection_usage(endpoint);
-    return;
-  }
-}
-
-static flowie_endpoint_connection_t *flowie_connection_find_network(flowie_endpoint_t *endpoint,
-                                                                    flowie_connection network) {
-  if (endpoint == NULL || network.slot == 0u || network.generation == 0u) return NULL;
-  for (size_t index = 0u; index < vec_size(&endpoint->clients); ++index) {
-    flowie_endpoint_connection_t *const *slot =
-        (flowie_endpoint_connection_t *const *)vec_at_const(&endpoint->clients, index);
-    if (slot != NULL && *slot != NULL && (*slot)->network.slot == network.slot &&
-        (*slot)->network.generation == network.generation)
-      return *slot;
-  }
-  return NULL;
-}
-
 static flowie_endpoint_connection_t *flowie_connection_find(flowie_endpoint_t *endpoint,
                                                             const flowie_protocol_route_t *route) {
-  flowie_endpoint_connection_t **slot;
-  flowie_endpoint_connection_t *connection;
-  flowie_pattern_route_t requested = FLOWIE_PATTERN_ROUTE_INIT;
-  flowie_pattern_route_t candidate = FLOWIE_PATTERN_ROUTE_INIT;
-  if (!endpoint || !route || route->protocol != FLOWIE_PROTOCOL_MQTT ||
-      route->owner_instance_id != endpoint->instance_id)
-    return NULL;
-  slot = (flowie_endpoint_connection_t **)hash_map_get(&endpoint->routes, &route->session_id);
-  connection = slot ? *slot : NULL;
-  if (!connection || connection->closing) return NULL;
-  requested.route_id = route->session_id;
-  requested.generation = route->session_generation;
-  candidate.route_id = connection->route.session_id;
-  candidate.generation = connection->route.session_generation;
-  return flowie_pattern_routes_match(&requested, &candidate) ? connection : NULL;
+  return endpoint ? flowie_directory_find_route(&endpoint->directory, route) : NULL;
 }
 
-static const char *flowie_reply_packet_data(const flowie_reply_request_t *request) {
-  if (!request) return NULL;
-  if (request->packet) return request->packet;
-  return request->packet_buffer
-             ? (const char *)mem_buffer_const_data(request->packet_buffer) + request->packet_offset
-             : NULL;
-}
-
-static size_t flowie_reply_packet_size(const flowie_reply_request_t *request) {
-  if (!request) return 0u;
-  return request->packet ? tstr_len(request->packet) : request->packet_size;
-}
-
-static void flowie_reply_external_packet_free(void *data, void *user_data) {
-  (void)user_data;
-  tstr_free((tstr)data);
-}
-
-static int flowie_reply_request_make_retainable(flowie_reply_request_t *request) {
-  mem_buffer_t *buffer;
-  size_t bytes;
-  if (request == NULL) return SALTS_EINVAL;
-  if (request->packet_buffer != NULL) return SALTS_OK;
-  if (request->packet == NULL || (bytes = tstr_len(request->packet)) == 0u) return SALTS_EINVAL;
-  buffer = mem_wrap_external(request->packet, bytes, flowie_reply_external_packet_free, NULL);
-  if (buffer == NULL) return SALTS_ENOMEM;
-  request->packet_buffer = buffer;
-  request->packet_offset = 0u;
-  request->packet_size = bytes;
-  request->packet = NULL;
-  return SALTS_OK;
-}
-
-static void flowie_reply_request_release(flowie_endpoint_t *endpoint,
-                                         flowie_reply_request_t *request) {
-  if (!request) return;
-  tstr_freep(&request->packet);
-  mem_buffer_release(request->packet_buffer);
-  request->packet_buffer = NULL;
-  request->packet_offset = 0u;
-  request->packet_size = 0u;
-  if (request->reserved_bytes != 0u)
-    (void)flowie_io_budget_release(&endpoint->send_budget, request->reserved_bytes);
-  free(request);
-}
-
-static void flowie_connection_reply_request_release(flowie_endpoint_connection_t *connection,
-                                                    flowie_reply_request_t *request) {
-  if (!connection || !request) return;
-  if (request->preserve_on_terminal_error && connection->terminal_reply_count != 0u)
-    connection->terminal_reply_count -= 1u;
-  if (request->connection_reserved_bytes != 0u) {
-    (void)flowie_io_budget_release(&connection->send_budget, request->connection_reserved_bytes);
-    request->connection_reserved_bytes = 0u;
-  }
-  flowie_reply_request_release(connection->endpoint, request);
+static void flowie_reply_request_release(flowie_reply_request_t *request) {
+  const int rc = flowie_reply_request_dispose(request);
+  if (rc != SALTS_OK)
+    SALTS_LOG_ERRORF(tlog_peek_default(), "Flowie.Endpoint",
+                     "reply-reservation-release-failed status={} reason={}", rc, error_code_string(rc));
 }
 
 static void flowie_connection_fail_reply_queue(flowie_endpoint_connection_t *connection) {
   flowie_reply_request_t *request = NULL;
   if (!connection || !connection->send_queue_initialized) return;
   while (deque_pop_front(&connection->send_queue, &request) == STL_OK)
-    flowie_connection_reply_request_release(connection, request);
+    flowie_reply_request_release(request);
   connection->queued_control_replies = 0u;
 }
 
 static void flowie_connection_mark_closing(flowie_endpoint_connection_t *connection, int status) {
-  connection->closing = 1;
+  connection->link.closing = 1;
   if (connection->send_budget_initialized) flowie_io_budget_close(&connection->send_budget);
   if (connection->cluster_await_active)
     (void)coro_executor_await_complete(flowie_connection_execution(connection)->executor,
@@ -2517,8 +2078,8 @@ static void flowie_connection_mark_closing(flowie_endpoint_connection_t *connect
 static void flowie_connection_close(flowie_endpoint_connection_t *connection, int status) {
   if (!connection) return;
   flowie_connection_mark_closing(connection, status);
-  if (connection->network.slot != 0u)
-    (void)flowie_server_close(flowie_connection_server(connection), connection->network, status);
+  if (connection->link.network.slot != 0u)
+    (void)flowie_server_close(flowie_connection_server(connection), connection->link.network, status);
 }
 
 static void flowie_connection_close_after_terminal_replies(flowie_endpoint_connection_t *connection,
@@ -2532,12 +2093,14 @@ static void flowie_connection_close_after_terminal_replies(flowie_endpoint_conne
   connection->close_when_replies_drain_status = status;
 }
 
-static int flowie_endpoint_counter_inc(atomic_uint_fast64_t *counter, uint_fast64_t *out_total) {
+static int flowie_endpoint_counter_add(atomic_uint_fast64_t *counter, uint_fast64_t count,
+                                       uint_fast64_t *out_total) {
   uint_fast64_t current = atomic_load_explicit(counter, memory_order_relaxed);
   while (current != UINT_FAST64_MAX) {
-    if (atomic_compare_exchange_weak_explicit(counter, &current, current + 1u,
+    const uint_fast64_t next = count > UINT_FAST64_MAX - current ? UINT_FAST64_MAX : current + count;
+    if (atomic_compare_exchange_weak_explicit(counter, &current, next,
                                               memory_order_release, memory_order_relaxed)) {
-      if (out_total) *out_total = current + 1u;
+      if (out_total) *out_total = next;
       return 1;
     }
   }
@@ -2545,11 +2108,41 @@ static int flowie_endpoint_counter_inc(atomic_uint_fast64_t *counter, uint_fast6
   return 0;
 }
 
+static int flowie_endpoint_counter_inc(atomic_uint_fast64_t *counter, uint_fast64_t *out_total) {
+  return flowie_endpoint_counter_add(counter, 1u, out_total);
+}
+
+static void flowie_delivery_expired(flowie_endpoint_t *endpoint, size_t count, const char *stage) {
+  uint_fast64_t total;
+  if (count && flowie_endpoint_counter_add(&endpoint->deliveries_expired, count, &total) &&
+      (total & (total - 1u)) == 0u)
+    SALTS_LOG_DEBUGF(tlog_peek_default(), "Flowie.Endpoint",
+                     "fanout-skip reason=expired stage={} unit=delivery total={} count={}",
+                     stage, (unsigned long long)total, (unsigned long long)count);
+}
+
+static void flowie_delivery_size_limited(flowie_endpoint_t *endpoint, const char *stage,
+                                         uint8_t qos, const flowie_mqtt_publish_view_t *publish) {
+  uint_fast64_t total;
+  if (!flowie_endpoint_counter_inc(&endpoint->fanout_skipped_size_limited, &total) ||
+      (total & (total - 1u)) != 0u)
+    return;
+  if (publish) {
+    SALTS_LOG_DEBUGF(tlog_peek_default(), "Flowie.Endpoint",
+                     "fanout-skip reason=size-limited total={} target_qos={} publish_qos={} stage={}",
+                     (unsigned long long)total, (unsigned int)qos, (unsigned int)publish->qos, stage);
+  } else {
+    SALTS_LOG_DEBUGF(tlog_peek_default(), "Flowie.Endpoint",
+                     "fanout-skip reason=size-limited stage={} total={} delivery_qos={}",
+                     stage, (unsigned long long)total, (unsigned int)qos);
+  }
+}
+
 static void flowie_slow_subscriber_disconnect(flowie_endpoint_connection_t *connection,
                                               int status) {
   uint_fast64_t total = 0u;
   int incremented;
-  if (!connection || connection->closing) return;
+  if (!connection || connection->link.closing) return;
   incremented = flowie_endpoint_counter_inc(&connection->endpoint->slow_subscriber_disconnects,
                                             &total);
   if (incremented && (total & (total - 1u)) == 0u)
@@ -2599,114 +2192,32 @@ static int flowie_reply_packet_validate(flowie_endpoint_connection_t *connection
   return SALTS_OK;
 }
 
-static int flowie_fanout_target_identifier_add(flowie_fanout_target_t *target,
-                                               uint32_t identifier) {
-  if (!target || !target->subscription_identifiers) return SALTS_EINVAL;
-  if (identifier == 0u) return SALTS_OK;
-  for (size_t i = 0u; i < vec_size(target->subscription_identifiers); ++i) {
-    const uint32_t *existing = (const uint32_t *)vec_at_const(target->subscription_identifiers, i);
-    if (existing && *existing == identifier) return SALTS_OK;
+static int flowie_shared_inspect(void *ctx, const flowie_endpoint_session_t *session,
+                                 int consider_offline, flowie_shared_candidate_t *out) {
+  flowie_endpoint_t *endpoint = ctx;
+  flowie_protocol_route_t route = FLOWIE_PROTOCOL_ROUTE_INIT;
+  int rc = flowie_session_owner_route(session->owner, &route);
+  if (rc == SALTS_OK && flowie_connection_find(endpoint, &route)) {
+    *out = FLOWIE_SHARED_ONLINE;
+    return SALTS_OK;
   }
-  return flowie_stl_error(vec_push(target->subscription_identifiers, &identifier));
-}
-
-static int flowie_fanout_target_identifiers_init(flowie_fanout_target_t *target) {
-  int rc;
-  if (!target || target->subscription_identifiers) return SALTS_EINVAL;
-  target->subscription_identifiers = (vec_t *)calloc(1u, sizeof(vec_t));
-  if (!target->subscription_identifiers) return SALTS_ENOMEM;
-  rc = flowie_stl_error(vec_init_bytes(target->subscription_identifiers, sizeof(uint32_t),
-                                       _Alignof(uint32_t), SIZE_MAX));
-  if (rc != SALTS_OK) {
-    free(target->subscription_identifiers);
-    target->subscription_identifiers = NULL;
-  }
-  return rc;
-}
-
-static void flowie_fanout_target_identifiers_destroy(flowie_fanout_target_t *target) {
-  if (!target || !target->subscription_identifiers) return;
-  vec_destroy(target->subscription_identifiers);
-  free(target->subscription_identifiers);
-  target->subscription_identifiers = NULL;
-}
-
-static void flowie_fanout_targets_destroy(vec_t *targets) {
-  if (!targets) return;
-  for (size_t i = 0u; i < vec_size(targets); ++i) {
-    flowie_fanout_target_t *target = (flowie_fanout_target_t *)vec_at(targets, i);
-    flowie_fanout_target_identifiers_destroy(target);
-  }
-  vec_destroy(targets);
-}
-
-static int flowie_fanout_target_add(vec_t *targets, flowie_bitmap_index_t *selected,
-                                    hash_map_t *target_index,
-                                    const flowie_subscription_member_t *member, int merge) {
-  flowie_fanout_target_t *existing;
-  flowie_fanout_target_t target;
-  size_t index;
-  int rc;
-  int selected_contains = 0;
-  if (!targets || !member || !member->session) return SALTS_EINVAL;
-  existing = NULL;
-  if (merge && selected) {
-    rc = flowie_bitmap_index_contains(selected, member->session_id, &selected_contains);
+  if (rc != SALTS_OK && rc != SALTS_EBUSY) return rc;
+  *out = FLOWIE_SHARED_UNAVAILABLE;
+  if (consider_offline) {
+    flowie_session_snapshot_t snapshot = FLOWIE_SESSION_SNAPSHOT_INIT;
+    rc = flowie_session_owner_snapshot(session->owner, &snapshot);
     if (rc != SALTS_OK) return rc;
+    if (snapshot.session_expiry_interval != 0u &&
+        snapshot.inflight_count < snapshot.inflight_capacity &&
+        (!session->expiry_deadline_ns || session->expiry_deadline_ns > hrtime()))
+      *out = FLOWIE_SHARED_OFFLINE;
   }
-  if (selected_contains) {
-    const size_t *found = (const size_t *)hash_map_get_const(target_index, &member->session_id);
-    if (!found) return SALTS_EPROTO;
-    existing = (flowie_fanout_target_t *)vec_at(targets, *found);
-    if (!existing || existing->session != member->session) return SALTS_EPROTO;
-  }
-  if (existing) {
-    if (member->qos > existing->qos) existing->qos = member->qos;
-    if (member->retain_as_published) existing->retain_as_published = 1u;
-    return flowie_fanout_target_identifier_add(existing, member->subscription_identifier);
-  }
-  memset(&target, 0, sizeof(target));
-  rc = flowie_fanout_target_identifiers_init(&target);
-  if (rc != SALTS_OK) return rc;
-  target.session = member->session;
-  target.qos = member->qos;
-  target.retain_as_published = member->retain_as_published;
-  rc = flowie_fanout_target_identifier_add(&target, member->subscription_identifier);
-  if (rc != SALTS_OK) {
-    flowie_fanout_target_identifiers_destroy(&target);
-    return rc;
-  }
-  rc = flowie_stl_error(vec_push(targets, &target));
-  if (rc != SALTS_OK) {
-    flowie_fanout_target_identifiers_destroy(&target);
-    return rc;
-  }
-  if (!merge) return SALTS_OK;
-  index = vec_size(targets) - 1u;
-  rc = flowie_stl_error(hash_map_put(target_index, &member->session_id, &index));
-  if (rc != SALTS_OK) {
-    flowie_fanout_target_t *stored = (flowie_fanout_target_t *)vec_at(targets, index);
-    flowie_fanout_target_identifiers_destroy(stored);
-    (void)flowie_stl_error(vec_resize(targets, index));
-    return rc;
-  }
-  rc = flowie_bitmap_index_add(selected, member->session_id);
-  if (rc == SALTS_OK) return SALTS_OK;
-  (void)flowie_stl_error(hash_map_remove(target_index, &member->session_id, NULL));
-  {
-    flowie_fanout_target_t *stored = (flowie_fanout_target_t *)vec_at(targets, index);
-    flowie_fanout_target_identifiers_destroy(stored);
-  }
-  (void)flowie_stl_error(vec_resize(targets, index));
-  return rc;
+  return SALTS_OK;
 }
 
 static int flowie_fanout_select(flowie_endpoint_t *endpoint, uint64_t publisher_session_id,
                                 flowie_mqtt_span_t topic, uint8_t publish_qos, vec_t *targets) {
   int rc;
-  flowie_bitmap_index_t *normal_selected = NULL;
-  hash_map_t target_index = {0};
-  vec_t matched_entries = {0};
   if (!endpoint || !topic.data || topic.size == 0u || !targets) return SALTS_EINVAL;
   if (!endpoint->subscription_index_valid) {
     uint_fast64_t total = 0u;
@@ -2718,146 +2229,14 @@ static int flowie_fanout_select(flowie_endpoint_t *endpoint, uint64_t publisher_
                       "subscription-index-rebuild total_rebuilds={} sessions={} entries={} "
                       "status={} reason={}",
                       (unsigned long long)total,
-                      (unsigned long long)vec_size(&endpoint->sessions),
+                      (unsigned long long)flowie_directory_session_count(&endpoint->directory),
                       (unsigned long long)vec_size(&endpoint->subscription_index), rc,
                       error_code_string(rc));
     if (rc != SALTS_OK) return rc;
   }
-  rc = flowie_bitmap_index_create(endpoint->max_sessions, &normal_selected);
-  if (rc != SALTS_OK) return rc;
-  rc = flowie_stl_error(hash_map_init_bytes(&target_index, sizeof(uint64_t), _Alignof(uint64_t),
-                                            sizeof(size_t), _Alignof(size_t), SIZE_MAX, hash_bytes,
-                                            hash_key_equal, NULL));
-  if (rc != SALTS_OK) {
-    flowie_bitmap_index_destroy(normal_selected);
-    return rc;
-  }
-  rc = flowie_stl_error(
-      vec_init_bytes(&matched_entries, sizeof(size_t), _Alignof(size_t), SIZE_MAX));
-  if (rc != SALTS_OK) {
-    hash_map_destroy(&target_index);
-    flowie_bitmap_index_destroy(normal_selected);
-    return rc;
-  }
-  rc = flowie_topic_index_match(&endpoint->subscription_topics, topic, &matched_entries);
-  if (rc != SALTS_OK) goto done;
-  for (size_t match_index = 0u; match_index < vec_size(&matched_entries); ++match_index) {
-    const size_t *entry_index = (const size_t *)vec_at_const(&matched_entries, match_index);
-    flowie_subscription_entry_t *entry =
-        entry_index
-            ? (flowie_subscription_entry_t *)vec_at(&endpoint->subscription_index, *entry_index)
-            : NULL;
-    flowie_mqtt_span_t filter;
-    int matched = 0;
-    if (!entry || !entry->filter || !entry->session_ids) {
-      rc = SALTS_EPROTO;
-      goto done;
-    }
-    filter.data = (const uint8_t *)entry->filter;
-    filter.size = tstr_len(entry->filter);
-    rc = flowie_mqtt_topic_matches(filter, topic, &matched);
-    if (rc != FLOWIE_MQTT_PARSE_OK) {
-      rc = SALTS_EPROTO;
-      goto done;
-    }
-    if (!matched) continue;
-    if (!entry->shared) {
-      flowie_pattern_selection_iterator_t selection = FLOWIE_PATTERN_SELECTION_ITERATOR_INIT;
-      size_t member_index;
-      rc = flowie_pattern_selection_begin(&entry->selector, FLOWIE_PATTERN_SELECT_FAN_OUT,
-                                          vec_size(&entry->members), &selection);
-      if (rc == SALTS_ENOENT) continue;
-      if (rc != SALTS_OK) goto done;
-      while ((rc = flowie_pattern_selection_next(&selection, &member_index)) == SALTS_OK) {
-        const flowie_subscription_member_t *member =
-            (const flowie_subscription_member_t *)vec_at_const(&entry->members, member_index);
-        int present = 0;
-        if (!member || !member->session ||
-            flowie_bitmap_index_contains(entry->session_ids, member->session_id, &present) !=
-                SALTS_OK ||
-            !present) {
-          rc = SALTS_EPROTO;
-          goto done;
-        }
-        if (member->no_local && member->session_id == publisher_session_id) continue;
-        rc = flowie_fanout_target_add(targets, normal_selected, &target_index, member, 1);
-        if (rc != SALTS_OK) goto done;
-      }
-      if (rc != SALTS_ENOENT) goto done;
-      rc = SALTS_OK;
-    } else {
-      const flowie_subscription_member_t *selected = NULL;
-      const flowie_subscription_member_t *offline = NULL;
-      size_t member_count = 0u;
-      flowie_pattern_selection_iterator_t selection = FLOWIE_PATTERN_SELECTION_ITERATOR_INIT;
-      size_t candidate_index;
-      rc = flowie_bitmap_index_count(entry->session_ids, &member_count);
-      if (rc != SALTS_OK) goto done;
-      if (member_count == 0u) continue;
-      rc = flowie_pattern_selection_begin(&entry->selector, FLOWIE_PATTERN_SELECT_ROUND_ROBIN,
-                                          member_count, &selection);
-      if (rc != SALTS_OK) goto done;
-      while ((rc = flowie_pattern_selection_next(&selection, &candidate_index)) == SALTS_OK) {
-        uint64_t session_id;
-        const size_t *member_index;
-        const flowie_subscription_member_t *member = NULL;
-        flowie_protocol_route_t route = FLOWIE_PROTOCOL_ROUTE_INIT;
-        int route_status;
-        if (flowie_bitmap_index_select(entry->session_ids, candidate_index, &session_id) !=
-            SALTS_OK) {
-          rc = SALTS_EPROTO;
-          goto done;
-        }
-        member_index = (const size_t *)hash_map_get_const(&entry->member_index, &session_id);
-        if (member_index)
-          member =
-              (const flowie_subscription_member_t *)vec_at_const(&entry->members, *member_index);
-        if (!member || !member->session || member->session_id != session_id) {
-          rc = SALTS_EPROTO;
-          goto done;
-        }
-        if (member->no_local && member->session_id == publisher_session_id) continue;
-        route_status = flowie_session_owner_route(member->session->owner, &route);
-        if (route_status == SALTS_OK) {
-          if (flowie_connection_find(endpoint, &route)) {
-            selected = member;
-            break;
-          }
-        } else if (route_status != SALTS_EBUSY) {
-          rc = route_status;
-          goto done;
-        }
-        if (!offline && publish_qos != 0u && member->qos != 0u) {
-          flowie_session_snapshot_t snapshot = FLOWIE_SESSION_SNAPSHOT_INIT;
-          rc = flowie_session_owner_snapshot(member->session->owner, &snapshot);
-          if (rc != SALTS_OK) goto done;
-          if (snapshot.session_expiry_interval != 0u &&
-              snapshot.inflight_count < snapshot.inflight_capacity &&
-              (member->session->expiry_deadline_ns == 0u ||
-               member->session->expiry_deadline_ns > hrtime()))
-            offline = member;
-        }
-      }
-      if (rc == SALTS_ENOENT) rc = SALTS_OK;
-      if (rc != SALTS_OK) goto done;
-      if (!selected) selected = offline;
-      if (selected) {
-        rc = flowie_fanout_target_add(targets, NULL, NULL, selected, 0);
-        if (rc != SALTS_OK) goto done;
-      }
-    }
-  }
-  {
-    size_t selected_count = 0u;
-    rc = flowie_bitmap_index_count(normal_selected, &selected_count);
-    if (rc == SALTS_OK && selected_count != hash_map_size(&target_index)) rc = SALTS_EPROTO;
-  }
-
-done:
-  vec_destroy(&matched_entries);
-  hash_map_destroy(&target_index);
-  flowie_bitmap_index_destroy(normal_selected);
-  return rc;
+  return flowie_subscription_match(&endpoint->subscription_topics, &endpoint->subscription_index,
+                                   endpoint->max_sessions, publisher_session_id, topic,
+                                   publish_qos, flowie_shared_inspect, endpoint, targets);
 }
 
 static int flowie_publish_forward_properties(const flowie_mqtt_publish_view_t *publish,
@@ -2913,16 +2292,12 @@ static int flowie_publish_forward_properties(const flowie_mqtt_publish_view_t *p
   return SALTS_OK;
 }
 
-static void flowie_fanout_deliveries_release(flowie_endpoint_t *endpoint, vec_t *deliveries,
-                                             int cancel) {
+static void flowie_fanout_deliveries_release(vec_t *deliveries) {
   if (!deliveries) return;
   for (size_t i = 0u; i < vec_size(deliveries); ++i) {
     flowie_fanout_delivery_t *delivery = (flowie_fanout_delivery_t *)vec_at(deliveries, i);
     if (!delivery) continue;
-    if (cancel && delivery->request && !endpoint->persistence_enabled &&
-        delivery->packet_id != 0u && delivery->session)
-      (void)flowie_session_owner_delivery_cancel(delivery->session->owner, delivery->packet_id);
-    if (delivery->request) flowie_reply_request_release(endpoint, delivery->request);
+    if (delivery->request) flowie_reply_request_release(delivery->request);
   }
   vec_destroy(deliveries);
 }
@@ -2984,15 +2359,13 @@ static int flowie_fanout_delivery_build(flowie_endpoint_t *endpoint,
   flowie_mqtt_publish_packet_t outbound = FLOWIE_MQTT_PUBLISH_PACKET_INIT;
   flowie_endpoint_connection_t *connection = NULL;
   flowie_session_owner_t *owner;
-  flowie_session_owner_t *staged = NULL;
   tstr outbound_properties = NULL;
   flowie_reply_request_t *request = NULL;
   size_t capacity;
   size_t written = 0u;
-  uint16_t packet_id = 0u;
   uint8_t qos;
   int online;
-  int client_size_limited;
+  size_t packet_limit;
   int rc;
   if (!endpoint || !target || !packet || !publish || !delivery) return SALTS_EINVAL;
   owner = target->session->owner;
@@ -3020,13 +2393,13 @@ static int flowie_fanout_delivery_build(flowie_endpoint_t *endpoint,
     goto fail;
   }
   capacity = packet->packet.size + vec_size(target->subscription_identifiers) * 5u + 8u;
-  client_size_limited = connection && capacity > connection->client_maximum_packet_size;
-  if (client_size_limited) capacity = connection->client_maximum_packet_size;
-  request = (flowie_reply_request_t *)calloc(1u, sizeof(*request));
-  if (!request) {
-    rc = SALTS_ENOMEM;
-    goto fail;
-  }
+  /* The outbound properties can expand the packet beyond either limit. */
+  packet_limit = endpoint->max_packet_size;
+  if (connection && connection->client_maximum_packet_size < packet_limit)
+    packet_limit = connection->client_maximum_packet_size;
+  if (capacity > packet_limit) capacity = packet_limit;
+  rc = flowie_reply_request_create(NULL, 0u, &request);
+  if (rc != SALTS_OK) goto fail;
   request->packet = tstr_new_len(NULL, capacity);
   if (!request->packet) {
     rc = SALTS_ENOMEM;
@@ -3038,7 +2411,7 @@ static int flowie_fanout_delivery_build(flowie_endpoint_t *endpoint,
   outbound.packet_id = qos != 0u ? 1u : 0u;
   outbound.topic = publish->topic;
   outbound.payload = publish->payload;
-  if (snapshot.version == FLOWIE_MQTT_VERSION_5 && packet->version == FLOWIE_MQTT_VERSION_5) {
+  if (snapshot.version == FLOWIE_MQTT_VERSION_5) {
     rc = flowie_fanout_properties(target, forwarded_properties, &outbound_properties);
     if (rc != SALTS_OK) goto fail;
     outbound.properties.data = (const uint8_t *)outbound_properties;
@@ -3047,63 +2420,88 @@ static int flowie_fanout_delivery_build(flowie_endpoint_t *endpoint,
   rc = flowie_mqtt_publish_packet_encode(&outbound, (uint8_t *)request->packet, capacity, &written);
   tstr_freep(&outbound_properties);
   if (rc != FLOWIE_MQTT_PARSE_OK || !tstr_set_len_checked(request->packet, written)) {
-    rc = client_size_limited && rc == FLOWIE_MQTT_PARSE_TOO_LARGE ? SALTS_EMSGSIZE : SALTS_EPROTO;
+    rc = rc == FLOWIE_MQTT_PARSE_TOO_LARGE && capacity == packet_limit ? SALTS_EMSGSIZE
+                                                                       : SALTS_EPROTO;
     goto fail;
   }
   if (qos != 0u) {
     size_t remaining_length_end = 1u;
-    size_t packet_id_offset;
-    /* Size admission precedes reserving a real ID or changing persistent state. */
-    if (endpoint->persistence_enabled) {
-      staged = flowie_session_owner_clone(owner);
-      if (!staged) {
-        rc = SALTS_ENOMEM;
-        goto fail;
-      }
-      owner = staged;
+    if (snapshot.inflight_count >= snapshot.inflight_capacity ||
+        target->session->planned_qos_deliveries >= snapshot.inflight_capacity - snapshot.inflight_count) {
+      rc = SALTS_ENOSPC;
+      goto fail;
     }
-    rc = flowie_session_owner_delivery_reserve(owner, qos, &packet_id);
-    if (rc != SALTS_OK) goto fail;
     /* The encoder already validated the Remaining Length and topic. */
     while (((uint8_t)request->packet[remaining_length_end] & UINT8_C(0x80)) != 0u)
       ++remaining_length_end;
-    packet_id_offset = (remaining_length_end + 1u) + (2u + outbound.topic.size);
-    request->packet[packet_id_offset] = (char)(packet_id >> 8u);
-    request->packet[packet_id_offset + 1u] = (char)packet_id;
-    rc = flowie_session_owner_delivery_commit_queued(
-        owner, packet_id, (flowie_mqtt_span_t){(const uint8_t *)request->packet, written},
-        expiry_at_epoch_seconds);
-    if (rc != SALTS_OK) goto fail;
-    if (staged) {
-      rc = flowie_session_commit_staged(endpoint, target->session, staged, NULL,
-                                        target->session->expiry_at_epoch_seconds,
-                                        target->session->will_at_epoch_seconds);
-      if (rc != SALTS_OK) goto fail;
-      staged = NULL;
-    }
+    delivery->packet_id_offset = (remaining_length_end + 1u) + (2u + outbound.topic.size);
   }
   request->kind = FLOWIE_REPLY_PACKET;
   request->subscriber_delivery = 1;
-  request->qos_delivery = packet_id != 0u;
+  request->qos_delivery = qos != 0u;
   request->first_delivery_attempt = request->qos_delivery;
   request->delivery_session = target->session;
-  request->delivery_packet_id = packet_id;
   request->expiry_at_epoch_seconds = expiry_at_epoch_seconds;
   request->protocol_version = snapshot.version;
   request->route = route;
   request->route.size = sizeof(request->route);
   delivery->session = target->session;
   delivery->request = request;
-  delivery->packet_id = packet_id;
+  delivery->qos = qos;
   delivery->online = (uint8_t)online;
-  flowie_session_owner_destroy(staged);
   return SALTS_OK;
 
 fail:
   tstr_freep(&outbound_properties);
-  flowie_reply_request_release(endpoint, request);
-  if (packet_id != 0u && owner) (void)flowie_session_owner_delivery_cancel(owner, packet_id);
-  flowie_session_owner_destroy(staged);
+  flowie_reply_request_release(request);
+  return rc;
+}
+
+static int flowie_fanout_delivery_stage(flowie_fanout_delivery_t *delivery,
+                                         flowie_protocol_delivery_append_t *entry) {
+  flowie_reply_request_t *request = delivery->request;
+  int rc = flowie_session_owner_delivery_stage(
+      delivery->session->owner, delivery->qos, (uint8_t *)request->packet,
+      tstr_len(request->packet), delivery->packet_id_offset, request->expiry_at_epoch_seconds,
+      entry);
+  if (rc != SALTS_OK) return rc;
+  delivery->packet_id = entry->delivery.packet_id;
+  request->delivery_packet_id = delivery->packet_id;
+  return SALTS_OK;
+}
+
+static int flowie_fanout_delivery_undo(flowie_fanout_delivery_t *delivery,
+                                        const flowie_protocol_delivery_append_t *entry) {
+  return flowie_session_owner_delivery_undo(delivery->session->owner, entry);
+}
+
+static int flowie_fanout_delivery_append(flowie_protocol_repository_t *repository,
+                                         const flowie_protocol_delivery_append_t *entries,
+                                         size_t count) {
+  return flowie_protocol_repository_append_deliveries(repository, entries, count);
+}
+
+/* The owner runs to completion here. No connection can consume a staged
+ * packet until all QoS appends have committed, including offline copies. */
+static int flowie_fanout_deliveries_commit(flowie_endpoint_t *endpoint,
+                                           flowie_fanout_delivery_t *deliveries, size_t count) {
+  static const flowie_fanout_batch_ops_t ops = {
+      flowie_fanout_delivery_stage, flowie_fanout_delivery_undo, flowie_fanout_delivery_append};
+  flowie_fanout_batch_result_t result;
+  const int rc = flowie_fanout_batch_commit(deliveries, count, endpoint->persistence_enabled,
+                                           endpoint->protocol_repository, &ops, &result);
+  if (rc != SALTS_OK) {
+    uint_fast64_t total = 0u;
+    if (result.store_failed) flowie_endpoint_counter_inc(&endpoint->delivery_store_failures, &total);
+    if (result.undo_status != SALTS_OK || (total && (total & (total - 1u)) == 0u)) {
+      SALTS_LOG_ERRORF(tlog_peek_default(), "Flowie.Endpoint",
+                       "delivery-batch-failed stage={} status={} reason={} qos_copies={} "
+                       "session_undo_status={} store_failures={}",
+                       result.store_failed ? "store" : "stage", result.status,
+                       error_code_string(result.status), (unsigned long long)result.qos_count,
+                       result.undo_status, (unsigned long long)total);
+    }
+  }
   return rc;
 }
 
@@ -3130,14 +2528,13 @@ static int flowie_session_subscription_exists(const flowie_session_owner_t *owne
 
 static int flowie_retained_delivery_enqueue(flowie_endpoint_t *endpoint,
                                             flowie_fanout_delivery_t *delivery) {
-  size_t bytes;
   int rc;
   if (!endpoint || !delivery || !delivery->request || !flowie_reply_packet_data(delivery->request))
     return SALTS_EINVAL;
-  bytes = flowie_reply_packet_size(delivery->request);
-  rc = flowie_io_budget_acquire(&endpoint->send_budget, bytes);
+  rc = flowie_reply_reserve_endpoint(delivery->request, &endpoint->send_budget);
   if (rc != SALTS_OK) goto fail;
-  delivery->request->reserved_bytes = bytes;
+  rc = flowie_fanout_deliveries_commit(endpoint, delivery, 1u);
+  if (rc != SALTS_OK) goto fail;
   rc = flowie_reply_enqueue(endpoint, delivery->request);
   if (rc == SALTS_OK) {
     delivery->request = NULL;
@@ -3147,16 +2544,9 @@ static int flowie_retained_delivery_enqueue(flowie_endpoint_t *endpoint,
 fail:
   if (!endpoint->persistence_enabled && delivery->packet_id != 0u && delivery->session)
     (void)flowie_session_owner_delivery_cancel(delivery->session->owner, delivery->packet_id);
-  if (delivery->request) flowie_reply_request_release(endpoint, delivery->request);
+  if (delivery->request) flowie_reply_request_release(delivery->request);
   delivery->request = NULL;
   return rc;
-}
-
-static const uint8_t flowie_system_version_topic[] = "$SYS/broker/version";
-
-static int flowie_system_topic_is_version(flowie_mqtt_span_t topic) {
-  return topic.size == sizeof(flowie_system_version_topic) - 1u &&
-         memcmp(topic.data, flowie_system_version_topic, topic.size) == 0;
 }
 
 static int flowie_system_version_replay(flowie_endpoint_connection_t *connection,
@@ -3185,9 +2575,11 @@ static int flowie_system_version_replay(flowie_endpoint_connection_t *connection
   rc = flowie_mqtt_publish_packet_encode(&publish, wire, sizeof(wire), &written);
   if (rc != FLOWIE_MQTT_PARSE_OK) return SALTS_EPROTO;
   if (written > connection->client_maximum_packet_size ||
-      written > connection->endpoint->max_packet_size)
+      written > connection->endpoint->max_packet_size) {
+    flowie_delivery_size_limited(connection->endpoint, "system", 0u, NULL);
     return SALTS_OK;
-  rc = flowie_reply_wire_request_create(connection->endpoint, &connection->route,
+  }
+  rc = flowie_reply_wire_request_create(connection->endpoint, &connection->link.route,
                                         (flowie_mqtt_span_t){wire, written}, 0, NULL, 0u, 0u,
                                         publish.version, 0, &request);
   if (rc != SALTS_OK) return rc;
@@ -3202,7 +2594,7 @@ static int flowie_retained_replay_subscription(flowie_endpoint_connection_t *con
   uint64_t now;
   size_t index = 0u;
   int rc = SALTS_OK;
-  if (!connection || !connection->session || !subscription) return SALTS_EINVAL;
+  if (!connection || !connection->link.session || !subscription) return SALTS_EINVAL;
   endpoint = connection->endpoint;
   if (subscription->filter.size >= sizeof("$share/") - 1u &&
       memcmp(subscription->filter.data, "$share/", sizeof("$share/") - 1u) == 0)
@@ -3213,37 +2605,18 @@ static int flowie_retained_replay_subscription(flowie_endpoint_connection_t *con
   if (rc != SALTS_OK) return rc;
   now = flowie_security_now_epoch_seconds();
   if (now == 0u) return SALTS_EIO;
-  while (index < vec_size(&endpoint->retained_messages)) {
-    flowie_retained_message_t *retained =
-        (flowie_retained_message_t *)vec_at(&endpoint->retained_messages, index);
+  for (;;) {
+    const flowie_retained_message_t *retained = NULL;
     flowie_mqtt_parse_options_t options = FLOWIE_MQTT_PARSE_OPTIONS_INIT;
     flowie_mqtt_packet_view_t packet = FLOWIE_MQTT_PACKET_VIEW_INIT;
     flowie_mqtt_publish_view_t publish = FLOWIE_MQTT_PUBLISH_VIEW_INIT;
     flowie_fanout_target_t target;
     flowie_fanout_delivery_t delivery;
-    flowie_mqtt_span_t retained_topic;
     tstr properties = NULL;
     size_t consumed = 0u;
-    int matched = 0;
-    if (!retained || !retained->topic || !retained->packet) return SALTS_EPROTO;
-    retained_topic =
-        (flowie_mqtt_span_t){(const uint8_t *)retained->topic, tstr_len(retained->topic)};
-    if (retained->expiry_at_epoch_seconds != 0u && retained->expiry_at_epoch_seconds <= now) {
-      rc = flowie_retained_message_remove(endpoint, retained_topic);
-      if (rc != SALTS_OK) return rc;
-      continue;
-    }
-    if (flowie_system_topic_is_version(retained_topic)) {
-      ++index;
-      continue;
-    }
-    rc = flowie_mqtt_topic_matches(subscription->filter, retained_topic, &matched);
-    if (rc != FLOWIE_MQTT_PARSE_OK) return SALTS_EPROTO;
-    if (!matched || (subscription->no_local &&
-                     retained->publisher_session_id == connection->route.session_id)) {
-      ++index;
-      continue;
-    }
+    rc = flowie_retained_store_next(&endpoint->retained, &index, subscription,
+                                    connection->link.route.session_id, now, &retained);
+    if (rc != SALTS_OK || !retained) return rc;
     options.version = retained->version;
     options.max_packet_size = endpoint->max_packet_size;
     rc = flowie_mqtt_packet_parse((const uint8_t *)retained->packet, tstr_len(retained->packet),
@@ -3260,16 +2633,9 @@ static int flowie_retained_replay_subscription(flowie_endpoint_connection_t *con
     }
     if (rc != SALTS_OK) return rc;
     memset(&target, 0, sizeof(target));
-    rc = flowie_fanout_target_identifiers_init(&target);
+    rc = flowie_fanout_target_init(&target, connection->link.session, subscription->qos, 0u,
+                                   subscription_identifier);
     if (rc != SALTS_OK) {
-      tstr_freep(&properties);
-      return rc;
-    }
-    target.session = connection->session;
-    target.qos = subscription->qos;
-    rc = flowie_fanout_target_identifier_add(&target, subscription_identifier);
-    if (rc != SALTS_OK) {
-      flowie_fanout_target_identifiers_destroy(&target);
       tstr_freep(&properties);
       return rc;
     }
@@ -3279,7 +2645,7 @@ static int flowie_retained_replay_subscription(flowie_endpoint_connection_t *con
     flowie_fanout_target_identifiers_destroy(&target);
     tstr_freep(&properties);
     if (rc == SALTS_EMSGSIZE) {
-      ++index;
+      flowie_delivery_size_limited(endpoint, "retained", target.qos, &publish);
       continue;
     }
     if (rc == SALTS_ENOSPC) {
@@ -3289,37 +2655,35 @@ static int flowie_retained_replay_subscription(flowie_endpoint_connection_t *con
     if (rc != SALTS_OK) return rc;
     rc = flowie_retained_delivery_enqueue(endpoint, &delivery);
     if (rc != SALTS_OK) return rc;
-    ++index;
   }
-  return SALTS_OK;
 }
 
 static int flowie_fanout_batch_admit(flowie_endpoint_t *endpoint, flowie_reply_request_t *fanout,
                                      vec_t *deliveries) {
-  size_t count = vec_size(deliveries);
-  int first_error = SALTS_OK;
+  int first_error;
   if (!endpoint || !fanout || !deliveries) return SALTS_EINVAL;
-  (void)flowie_io_budget_release(&endpoint->send_budget, fanout->reserved_bytes);
-  fanout->reserved_bytes = 0u;
+  const size_t count = vec_size(deliveries);
+  first_error = flowie_reply_return_endpoint(fanout);
+  if (first_error != SALTS_OK) return first_error;
 
-  /* The endpoint reservation is atomic for the batch. Peer HWM decisions are
-   * deliberately local and happen only after every delivery owns its aggregate slot. */
+  /* Each request owns its reservation. Batch cleanup releases all of them
+   * on admission failure, before any subscriber packet ID has been allocated. */
   for (size_t i = 0u; i < count; ++i) {
     flowie_fanout_delivery_t *delivery = (flowie_fanout_delivery_t *)vec_at(deliveries, i);
-    size_t bytes;
     if (!delivery || !delivery->request || !flowie_reply_packet_data(delivery->request))
       return SALTS_EPROTO;
     if (!delivery->online) continue;
-    bytes = flowie_reply_packet_size(delivery->request);
-    first_error = flowie_io_budget_acquire(&endpoint->send_budget, bytes);
+    first_error = flowie_reply_reserve_endpoint(delivery->request, &endpoint->send_budget);
     if (first_error != SALTS_OK) return first_error;
-    delivery->request->reserved_bytes = bytes;
   }
+
+  first_error = flowie_fanout_deliveries_commit(endpoint, vec_data(deliveries), count);
+  if (first_error != SALTS_OK) return first_error;
 
   for (size_t i = 0u; i < count; ++i) {
     flowie_fanout_delivery_t *delivery = (flowie_fanout_delivery_t *)vec_at(deliveries, i);
     if (!delivery->online) {
-      flowie_reply_request_release(endpoint, delivery->request);
+      flowie_reply_request_release(delivery->request);
       delivery->request = NULL;
       continue;
     }
@@ -3335,7 +2699,7 @@ static int flowie_fanout_batch_admit(flowie_endpoint_t *endpoint, flowie_reply_r
       handed_off = 1;
       rc = flowie_connection_reply_enqueue(connection, delivery->request);
     }
-    if (!handed_off) flowie_reply_request_release(endpoint, delivery->request);
+    if (!handed_off) flowie_reply_request_release(delivery->request);
     delivery->request = NULL;
     if (rc == SALTS_OK) continue;
     if (!endpoint->persistence_enabled && delivery->packet_id != 0u && delivery->session)
@@ -3372,12 +2736,13 @@ static int flowie_fanout_apply(flowie_endpoint_t *endpoint, flowie_reply_request
   rc = flowie_mqtt_publish_parse(&packet, &publish);
   if (rc != FLOWIE_MQTT_PARSE_OK || publish.topic.size == 0u) return SALTS_ENOTSUP;
   if (flowie_system_topic_is_version(publish.topic)) return SALTS_EPERM;
-  if (publish.retain) {
-    rc = flowie_retained_message_apply(endpoint, publisher_session_id, &packet, &publish);
-    if (rc != SALTS_OK) return rc;
-  }
   rc = flowie_publish_expiry_at(&publish, &expiry_at_epoch_seconds);
   if (rc != SALTS_OK) return rc;
+  if (publish.retain) {
+    rc = flowie_retained_store_apply(&endpoint->retained, publisher_session_id, &packet, &publish,
+                                     expiry_at_epoch_seconds);
+    if (rc != SALTS_OK) return rc;
+  }
   if (expiry_at_epoch_seconds != 0u &&
       expiry_at_epoch_seconds <= flowie_security_now_epoch_seconds()) {
     uint_fast64_t total = 0u;
@@ -3409,13 +2774,7 @@ static int flowie_fanout_apply(flowie_endpoint_t *endpoint, flowie_reply_request
     rc = flowie_fanout_delivery_build(endpoint, target, &packet, &publish, properties, 0,
                                       expiry_at_epoch_seconds, &delivery);
     if (rc == SALTS_EMSGSIZE) {
-      uint_fast64_t total = 0u;
-      if (flowie_endpoint_counter_inc(&endpoint->fanout_skipped_size_limited, &total) &&
-          (total & (total - 1u)) == 0u)
-        SALTS_LOG_DEBUGF(tlog_peek_default(), "Flowie.Endpoint",
-                         "fanout-skip reason=size-limited total={} target_qos={} publish_qos={}",
-                         (unsigned long long)total, (unsigned int)target->qos,
-                         (unsigned int)publish.qos);
+      flowie_delivery_size_limited(endpoint, "fanout", target->qos, &publish);
       rc = SALTS_OK;
       continue;
     }
@@ -3446,21 +2805,25 @@ static int flowie_fanout_apply(flowie_endpoint_t *endpoint, flowie_reply_request
       rc = SALTS_OK;
       continue;
     }
-    if (rc != SALTS_OK) goto done;
+    if (rc != SALTS_OK) break;
     rc = flowie_stl_error(vec_push(&deliveries, &delivery));
     if (rc != SALTS_OK) {
-      if (!endpoint->persistence_enabled && delivery.packet_id != 0u)
-        (void)flowie_session_owner_delivery_cancel(delivery.session->owner, delivery.packet_id);
-      flowie_reply_request_release(endpoint, delivery.request);
-      goto done;
+      flowie_reply_request_release(delivery.request);
+      break;
     }
+    if (delivery.qos != 0u) ++delivery.session->planned_qos_deliveries;
   }
-  rc = flowie_fanout_batch_admit(endpoint, request, &deliveries);
+  /* Clear the plan on every exit from encoding, before repository or socket I/O. */
+  for (size_t i = 0u; i < vec_size(&deliveries); ++i) {
+    const flowie_fanout_delivery_t *delivery = vec_at_const(&deliveries, i);
+    if (delivery->qos != 0u) --delivery->session->planned_qos_deliveries;
+  }
+  if (rc == SALTS_OK) rc = flowie_fanout_batch_admit(endpoint, request, &deliveries);
 
 done:
   tstr_freep(&properties);
   flowie_fanout_targets_destroy(&targets);
-  flowie_fanout_deliveries_release(endpoint, &deliveries, rc != SALTS_OK);
+  flowie_fanout_deliveries_release(&deliveries);
   return rc;
 }
 
@@ -3625,11 +2988,10 @@ static int flowie_session_will_publish(flowie_endpoint_t *endpoint,
   return rc;
 }
 
-static void flowie_reply_request_list_release(flowie_endpoint_t *endpoint,
-                                              flowie_reply_request_t *head) {
+static void flowie_reply_request_list_release(flowie_reply_request_t *head) {
   while (head) {
     flowie_reply_request_t *next = head->next;
-    flowie_reply_request_release(endpoint, head);
+    flowie_reply_request_release(head);
     head = next;
   }
 }
@@ -3646,7 +3008,7 @@ static void flowie_fail_reply_queue(flowie_endpoint_t *endpoint) {
     tail = request;
   }
   sync_mutex_unlock(&endpoint->send_queue_mutex);
-  flowie_reply_request_list_release(endpoint, head);
+  flowie_reply_request_list_release(head);
 }
 
 static int flowie_reply_settlement_apply(flowie_endpoint_connection_t *connection,
@@ -3658,10 +3020,10 @@ static int flowie_reply_settlement_apply(flowie_endpoint_connection_t *connectio
   uint8_t encoded[32];
   size_t written = 0u;
   int rc;
-  if (!connection || !connection->session || !request ||
+  if (!connection || !connection->link.session || !request ||
       request->kind != FLOWIE_REPLY_PROTOCOL_SETTLEMENT)
     return SALTS_EINVAL;
-  owner = connection->session->owner;
+  owner = connection->link.session->owner;
   if (connection->endpoint->persistence_enabled) {
     staged = flowie_session_owner_clone(owner);
     if (!staged) return SALTS_ENOMEM;
@@ -3685,9 +3047,9 @@ static int flowie_reply_settlement_apply(flowie_endpoint_connection_t *connectio
     return SALTS_EPROTO;
   }
   if (staged) {
-    rc = flowie_session_commit_staged(connection->endpoint, connection->session, staged, NULL,
-                                      connection->session->expiry_at_epoch_seconds,
-                                      connection->session->will_at_epoch_seconds);
+    rc = flowie_session_commit_staged(connection->endpoint, connection->link.session, staged, NULL,
+                                      connection->link.session->expiry_at_epoch_seconds,
+                                      connection->link.session->will_at_epoch_seconds);
     if (rc != SALTS_OK) {
       flowie_session_owner_destroy(staged);
       return rc;
@@ -3717,6 +3079,7 @@ static int flowie_endpoint_session_deliveries_expire(flowie_endpoint_t *endpoint
                                       session->will_at_epoch_seconds);
     if (rc == SALTS_OK) staged = NULL;
   }
+  if (rc == SALTS_OK) flowie_delivery_expired(endpoint, removed_count, "replay");
   flowie_session_owner_destroy(staged);
   return rc;
 }
@@ -3739,7 +3102,8 @@ static int flowie_reply_request_expiry_prepare(flowie_endpoint_connection_t *con
     return flowie_mqtt_version_is_3x(request->protocol_version) ? SALTS_OK : SALTS_EPROTO;
   }
   if (request->delivery_packet_id != 0u) {
-    if (!request->delivery_session || !request->delivery_session->owner) return SALTS_EPROTO;
+    if (!connection->link.session || connection->link.session != request->delivery_session)
+      return SALTS_ENOTCONN;
     owner = request->delivery_session->owner;
     if (connection->endpoint->persistence_enabled) {
       staged = flowie_session_owner_clone(owner);
@@ -3768,7 +3132,7 @@ static int flowie_reply_request_expiry_prepare(flowie_endpoint_connection_t *con
 
 static int flowie_reply_first_delivery_start(flowie_endpoint_connection_t *connection,
                                              const flowie_reply_request_t *request) {
-  flowie_endpoint_session_t *session = connection->session;
+  flowie_endpoint_session_t *session = connection->link.session;
   flowie_session_owner_t *owner;
   int rc;
   if (!session || session != request->delivery_session) return SALTS_EPROTO;
@@ -3795,7 +3159,7 @@ static int flowie_connection_reply_send_batch(flowie_endpoint_connection_t *conn
 
   if (!flowie_transport_retained_sg(connection->endpoint->transport)) {
     for (request_index = 0u; request_index < request_count; ++request_index) {
-      rc = flowie_server_send(flowie_connection_server(connection), connection->network,
+      rc = flowie_server_send(flowie_connection_server(connection), connection->link.network,
                               flowie_reply_packet_data(requests[request_index]),
                               flowie_reply_packet_size(requests[request_index]));
       if (rc != SALTS_OK) return rc;
@@ -3812,7 +3176,7 @@ static int flowie_connection_reply_send_batch(flowie_endpoint_connection_t *conn
   for (request_index = 0u; request_index < request_count; ++request_index) {
     if (flowie_reply_request_make_retainable(requests[request_index]) != SALTS_OK) {
       for (request_index = 0u; request_index < request_count; ++request_index) {
-        rc = flowie_server_send(flowie_connection_server(connection), connection->network,
+        rc = flowie_server_send(flowie_connection_server(connection), connection->link.network,
                                 flowie_reply_packet_data(requests[request_index]),
                                 flowie_reply_packet_size(requests[request_index]));
         if (rc != SALTS_OK) return rc;
@@ -3845,7 +3209,7 @@ static int flowie_connection_reply_send_batch(flowie_endpoint_connection_t *conn
     }
 
     if (slice_count == 0u) return SALTS_EPROTO;
-    rc = flowie_server_send_slicev(flowie_connection_server(connection), connection->network,
+    rc = flowie_server_send_slicev(flowie_connection_server(connection), connection->link.network,
                                    slices, slice_count);
     for (size_t i = 0u; i < slice_count; ++i)
       mem_slice_release(&slices[i]);
@@ -3894,8 +3258,8 @@ static int flowie_connection_reply_drain(flowie_endpoint_connection_t *connectio
     int terminal_batch = 0;
     int rc;
     flowie_reply_request_t **next = deque_front(&connection->send_queue);
-    if (connection->closing || !next || !*next) {
-      if (connection->closing) flowie_connection_fail_reply_queue(connection);
+    if (connection->link.closing || !next || !*next) {
+      if (connection->link.closing) flowie_connection_fail_reply_queue(connection);
       connection->send_drain_active = 0;
       flowie_connection_usage(connection->endpoint);
       return result;
@@ -3907,17 +3271,9 @@ static int flowie_connection_reply_drain(flowie_endpoint_connection_t *connectio
       rc = flowie_reply_request_expiry_prepare(connection, *next, now_epoch_seconds, &expired);
       if (rc != SALTS_OK) return rc;
       if (!expired) break;
-      {
-        uint_fast64_t total = 0u;
-        if (flowie_endpoint_counter_inc(&connection->endpoint->fanout_skipped_expired, &total) &&
-            (total & (total - 1u)) == 0u)
-          SALTS_LOG_DEBUGF(tlog_peek_default(), "Flowie.Endpoint",
-                           "fanout-skip reason=expired stage=drain total={} expiry_at={}",
-                           (unsigned long long)total,
-                           (unsigned long long)(*next)->expiry_at_epoch_seconds);
-      }
+      flowie_delivery_expired(connection->endpoint, 1u, "drain");
       if (flowie_connection_reply_pop(connection, &requests[0]) != STL_OK) return SALTS_EPROTO;
-      flowie_connection_reply_request_release(connection, requests[0]);
+      flowie_reply_request_release(requests[0]);
       next = deque_front(&connection->send_queue);
     }
     if (!next || !*next) continue;
@@ -3967,18 +3323,20 @@ static int flowie_connection_reply_drain(flowie_endpoint_connection_t *connectio
                ? SALTS_OK
                : flowie_connection_reply_send_batch(connection, requests, request_count - 1u);
       if (rc == SALTS_OK)
-        rc = flowie_server_send_and_close(flowie_connection_server(connection), connection->network,
+        rc = flowie_server_send_and_close(flowie_connection_server(connection), connection->link.network,
                                           flowie_reply_packet_data(last),
                                           flowie_reply_packet_size(last), SALTS_ENOTCONN);
     } else {
       rc = flowie_connection_reply_send_batch(connection, requests, request_count);
     }
+    /* Transport may have yielded while another socket took over the session. */
+    if (rc == SALTS_OK && qos_delivery_count && !connection->link.session) rc = SALTS_ENOTCONN;
     if (rc == SALTS_OK) {
       connection->outbound_qos_inflight =
           (uint16_t)(connection->outbound_qos_inflight + qos_delivery_count);
       for (size_t i = 0u; i < request_count; ++i) {
         if (requests[i]->qos_delivery) {
-          rc = flowie_session_owner_delivery_mark_sent(connection->session->owner,
+          rc = flowie_session_owner_delivery_mark_sent(connection->link.session->owner,
                                                        requests[i]->delivery_packet_id);
           if (rc != SALTS_OK) break;
         }
@@ -3994,7 +3352,7 @@ static int flowie_connection_reply_drain(flowie_endpoint_connection_t *connectio
       }
     }
     for (size_t i = 0u; i < request_count; ++i)
-      flowie_connection_reply_request_release(connection, requests[i]);
+      flowie_reply_request_release(requests[i]);
     if (rc != SALTS_OK) {
       result = rc;
       flowie_connection_close(connection, rc);
@@ -4037,40 +3395,30 @@ static int flowie_connection_schedule_reply_drain(flowie_endpoint_connection_t *
 /* Owner-lane handoff. This function always consumes request, including failures. */
 static int flowie_connection_reply_enqueue(flowie_endpoint_connection_t *connection,
                                            flowie_reply_request_t *request) {
-  size_t queue_size;
-  size_t bytes;
   int rc;
   if (!connection || !request || !flowie_reply_packet_data(request) ||
-      flowie_reply_packet_size(request) == 0u)
+      flowie_reply_packet_size(request) == 0u) {
+    flowie_reply_request_release(request);
     return SALTS_EINVAL;
-  if (connection->closing || connection->close_when_replies_drain ||
-      !atomic_load_explicit(&connection->endpoint->started, memory_order_acquire)) {
-    flowie_reply_request_release(connection->endpoint, request);
-    return connection->closing || connection->close_when_replies_drain ? SALTS_ENOTCONN
-                                                                       : SALTS_ESHUTDOWN;
   }
-  bytes = flowie_reply_packet_size(request);
-  rc = flowie_io_budget_acquire(&connection->send_budget, bytes);
-  if (rc != SALTS_OK) {
-    if (rc == SALTS_ENOSPC && request->subscriber_delivery)
-      flowie_slow_subscriber_disconnect(connection, rc);
-    else if (rc == SALTS_ENOSPC) flowie_connection_close(connection, rc);
-    flowie_reply_request_release(connection->endpoint, request);
+  if (connection->link.closing || connection->close_when_replies_drain ||
+      !atomic_load_explicit(&connection->endpoint->started, memory_order_acquire)) {
+    rc = connection->link.closing || connection->close_when_replies_drain ? SALTS_ENOTCONN
+                                                                         : SALTS_ESHUTDOWN;
+    flowie_reply_request_release(request);
     return rc;
   }
-  request->connection_reserved_bytes = bytes;
-  queue_size = deque_size(&connection->send_queue);
-  rc = queue_size == SIZE_MAX
-           ? SALTS_ERANGE
-           : flowie_stl_error(deque_reserve(&connection->send_queue, queue_size + 1u));
-  if (rc == SALTS_OK) rc = flowie_stl_error(deque_push_back(&connection->send_queue, &request));
+  rc = flowie_reply_queue_push(request, &connection->send_queue, &connection->send_budget,
+                              &connection->terminal_reply_count);
   if (rc != SALTS_OK) {
-    flowie_connection_reply_request_release(connection, request);
-    flowie_connection_close(connection, rc);
+    const int budget_failure = !request->connection_charge.budget;
+    const int slow_subscriber = budget_failure && rc == SALTS_ENOSPC && request->subscriber_delivery;
+    flowie_reply_request_release(request);
+    if (slow_subscriber) flowie_slow_subscriber_disconnect(connection, rc);
+    else if (!budget_failure || rc == SALTS_ENOSPC) flowie_connection_close(connection, rc);
     return rc;
   }
   if (flowie_reply_bypasses_receive_maximum(request)) ++connection->queued_control_replies;
-  if (request->preserve_on_terminal_error) connection->terminal_reply_count += 1u;
   if (((uint8_t)flowie_reply_packet_data(request)[0] >> 4u) == FLOWIE_MQTT_PACKET_CONNACK)
     connection->connack_admitted = 1;
   rc = flowie_connection_schedule_reply_drain(connection);
@@ -4117,7 +3465,7 @@ static void flowie_reply_drain_task(coro_t *co, void *arg) {
       }
       if (rc != SALTS_OK && connection && !request->broker_will)
         flowie_connection_close(connection, rc);
-      flowie_reply_request_release(endpoint, request);
+      flowie_reply_request_release(request);
       flowie_connection_usage(endpoint);
       continue;
     }
@@ -4140,7 +3488,7 @@ static void flowie_reply_drain_task(coro_t *co, void *arg) {
       request = NULL;
     }
     if (rc != SALTS_OK && connection && request) flowie_connection_close(connection, rc);
-    if (request) flowie_reply_request_release(endpoint, request);
+    if (request) flowie_reply_request_release(request);
     flowie_connection_usage(endpoint);
   }
 }
@@ -4152,14 +3500,14 @@ static int flowie_reply_enqueue(flowie_endpoint_t *endpoint, flowie_reply_reques
   sync_mutex_lock(&endpoint->send_queue_mutex);
   if (!atomic_load_explicit(&endpoint->started, memory_order_acquire)) {
     sync_mutex_unlock(&endpoint->send_queue_mutex);
-    flowie_reply_request_release(endpoint, request);
+    flowie_reply_request_release(request);
     return SALTS_ESHUTDOWN;
   }
   if (!endpoint->send_drain_active) {
     rc = flowie_task_try_begin(endpoint);
     if (rc != SALTS_OK) {
       sync_mutex_unlock(&endpoint->send_queue_mutex);
-      flowie_reply_request_release(endpoint, request);
+      flowie_reply_request_release(request);
       return rc;
     }
     task_admitted = 1;
@@ -4172,7 +3520,7 @@ static int flowie_reply_enqueue(flowie_endpoint_t *endpoint, flowie_reply_reques
   if (rc != SALTS_OK && task_admitted) flowie_task_end(endpoint);
   sync_mutex_unlock(&endpoint->send_queue_mutex);
   if (rc != SALTS_OK) {
-    flowie_reply_request_release(endpoint, request);
+    flowie_reply_request_release(request);
     return rc;
   }
   if (!schedule) return SALTS_OK;
@@ -4210,29 +3558,21 @@ static int flowie_reply_control_request_create(flowie_endpoint_t *endpoint,
     if (encoded != local) free(encoded);
     return rc == FLOWIE_MQTT_PARSE_TOO_LARGE ? SALTS_EMSGSIZE : SALTS_EPROTO;
   }
-  rc = flowie_io_budget_acquire(&endpoint->send_budget, written);
+  rc = flowie_reply_request_create(&endpoint->send_budget, written, &request);
   if (rc != SALTS_OK) {
     if (encoded != local) free(encoded);
     return rc;
   }
-  request = (flowie_reply_request_t *)calloc(1u, sizeof(*request));
-  if (!request) {
-    if (encoded != local) free(encoded);
-    (void)flowie_io_budget_release(&endpoint->send_budget, written);
-    return SALTS_ENOMEM;
-  }
   request->route = *route;
   request->route.size = sizeof(request->route);
   request->kind = FLOWIE_REPLY_PACKET;
-  request->packet = tstr_new_len(encoded, written);
+  rc = flowie_reply_request_set_payload(request, NULL, encoded, written);
   if (encoded != local) free(encoded);
-  request->reserved_bytes = written;
   request->close_after_send = close_after_send;
   request->preserve_on_terminal_error = preserve_on_terminal_error;
-  if (!request->packet) {
-    free(request);
-    (void)flowie_io_budget_release(&endpoint->send_budget, written);
-    return SALTS_ENOMEM;
+  if (rc != SALTS_OK) {
+    flowie_reply_request_release(request);
+    return rc;
   }
   *out = request;
   return SALTS_OK;
@@ -4259,7 +3599,7 @@ static int flowie_connection_protocol_disconnect(flowie_endpoint_connection_t *c
   control.version = FLOWIE_MQTT_VERSION_5;
   control.type = FLOWIE_MQTT_PACKET_DISCONNECT;
   control.reason_code = reason_code;
-  rc = flowie_reply_control_request_create(connection->endpoint, &connection->route, &control, 1, 0,
+  rc = flowie_reply_control_request_create(connection->endpoint, &connection->link.route, &control, 1, 0,
                                            &request);
   if (rc != SALTS_OK) return rc;
   rc = flowie_connection_reply_enqueue(connection, request);
@@ -4277,7 +3617,7 @@ static int flowie_connection_fence_session_takeover(flowie_endpoint_session_t *s
   int has_pending_send;
   int rc;
   if (!session || !replacement) return SALTS_EINVAL;
-  old_connection = session->connection;
+  old_connection = session->active ? session->active->client : NULL;
   if (!old_connection || old_connection == replacement) return SALTS_OK;
   old_connection->session_takeover = 1;
   has_pending_send = old_connection->send_drain_active;
@@ -4287,12 +3627,12 @@ static int flowie_connection_fence_session_takeover(flowie_endpoint_session_t *s
     connack_only_pending = old_connection->connack_admitted && !old_connection->connack_sent &&
                            send_budget.messages == 1u;
   }
-  if (old_connection->version == FLOWIE_MQTT_VERSION_5 && !old_connection->closing &&
+  if (old_connection->version == FLOWIE_MQTT_VERSION_5 && !old_connection->link.closing &&
       (!has_pending_send || connack_only_pending)) {
     control.version = FLOWIE_MQTT_VERSION_5;
     control.type = FLOWIE_MQTT_PACKET_DISCONNECT;
     control.reason_code = FLOWIE_MQTT_REASON_SESSION_TAKEN_OVER;
-    rc = flowie_reply_control_request_create(old_connection->endpoint, &old_connection->route,
+    rc = flowie_reply_control_request_create(old_connection->endpoint, &old_connection->link.route,
                                              &control, 1, 0, &request);
     if (rc == SALTS_OK) rc = flowie_connection_reply_enqueue(old_connection, request);
     if (rc != SALTS_OK) {
@@ -4381,7 +3721,10 @@ static int flowie_session_reconnect(flowie_endpoint_t *endpoint, flowie_endpoint
   } else if (rc == SALTS_OK && principal) {
     session->principal = *principal;
   }
-  if (rc == SALTS_OK && replacement.clean_start) endpoint->subscription_index_valid = 0;
+  if (rc == SALTS_OK) {
+    flowie_delivery_expired(endpoint, expired_count, "connect");
+    if (replacement.clean_start) endpoint->subscription_index_valid = 0;
+  }
 
 done:
   if (replaced_will) {
@@ -4401,17 +3744,16 @@ static int flowie_reply_wire_request_create(
   int rc;
   if (out) *out = NULL;
   if (!endpoint || !route || !packet.data || packet.size == 0u || !out) return SALTS_EINVAL;
-  rc = flowie_io_budget_acquire(&endpoint->send_budget, packet.size);
+  rc = flowie_reply_request_create(&endpoint->send_budget, packet.size, &request);
   if (rc != SALTS_OK) return rc;
-  request = (flowie_reply_request_t *)calloc(1u, sizeof(*request));
-  if (!request) {
-    (void)flowie_io_budget_release(&endpoint->send_budget, packet.size);
-    return SALTS_ENOMEM;
-  }
   request->route = *route;
   request->route.size = sizeof(request->route);
   request->kind = FLOWIE_REPLY_PACKET;
-  request->packet = tstr_new_len(packet.data, packet.size);
+  rc = flowie_reply_request_set_payload(request, NULL, packet.data, packet.size);
+  if (rc != SALTS_OK) {
+    flowie_reply_request_release(request);
+    return rc;
+  }
   request->subscriber_delivery = subscriber_delivery != 0;
   request->qos_delivery =
       subscriber_delivery && (packet.data[0] >> 4u) == FLOWIE_MQTT_PACKET_PUBLISH;
@@ -4419,13 +3761,7 @@ static int flowie_reply_wire_request_create(
   request->delivery_packet_id = delivery_packet_id;
   request->expiry_at_epoch_seconds = expiry_at_epoch_seconds;
   request->protocol_version = version;
-  request->reserved_bytes = packet.size;
   request->close_after_send = close_after_send != 0;
-  if (!request->packet) {
-    free(request);
-    (void)flowie_io_budget_release(&endpoint->send_budget, packet.size);
-    return SALTS_ENOMEM;
-  }
   *out = request;
   return SALTS_OK;
 }
@@ -4454,24 +3790,17 @@ static int flowie_reply_settlement_enqueue(flowie_endpoint_t *endpoint,
   if (rc != SALTS_OK) return rc;
   rc = flowie_mqtt_control_packet_encode(&control, encoded, sizeof(encoded), &written);
   if (rc != FLOWIE_MQTT_PARSE_OK) return SALTS_EPROTO;
-  rc = flowie_io_budget_acquire(&endpoint->send_budget, written);
+  rc = flowie_reply_request_create(&endpoint->send_budget, written, &request);
   if (rc != SALTS_OK) return rc;
-  request = (flowie_reply_request_t *)calloc(1u, sizeof(*request));
-  if (!request) {
-    (void)flowie_io_budget_release(&endpoint->send_budget, written);
-    return SALTS_ENOMEM;
-  }
   request->kind = FLOWIE_REPLY_PROTOCOL_SETTLEMENT;
   request->route = *route;
   request->route.size = sizeof(request->route);
   request->settlement = *settlement;
   request->settlement.size = sizeof(request->settlement);
-  request->packet = tstr_new_len(encoded, written);
-  request->reserved_bytes = written;
-  if (!request->packet) {
-    free(request);
-    (void)flowie_io_budget_release(&endpoint->send_budget, written);
-    return SALTS_ENOMEM;
+  rc = flowie_reply_request_set_payload(request, NULL, encoded, written);
+  if (rc != SALTS_OK) {
+    flowie_reply_request_release(request);
+    return rc;
   }
   return flowie_reply_enqueue(endpoint, request);
 }
@@ -4502,7 +3831,6 @@ static int flowie_connection_bind_session(flowie_endpoint_connection_t *connecti
                                           flowie_endpoint_session_t *session,
                                           const flowie_protocol_route_t *route) {
   flowie_endpoint_t *endpoint;
-  flowie_protocol_route_t previous;
   uint64_t principal_deadline_ns = 0u;
   int rc;
   if (!connection || !ingress || !session || !route) return SALTS_EINVAL;
@@ -4515,23 +3843,9 @@ static int flowie_connection_bind_session(flowie_endpoint_connection_t *connecti
     rc = flowie_principal_deadline_compute(&session->principal, &principal_deadline_ns);
     if (rc != SALTS_OK) return rc;
   }
-  previous = connection->route;
-  (void)hash_map_remove(&endpoint->routes, &previous.session_id, NULL);
-  rc = flowie_stl_error(hash_map_put(&endpoint->routes, &route->session_id, &connection));
-  if (rc != SALTS_OK) {
-    (void)flowie_stl_error(hash_map_put(&endpoint->routes, &previous.session_id, &connection));
-    return rc;
-  }
-  rc = flowie_ingress_set_route(ingress, route);
-  if (rc != SALTS_OK) {
-    (void)hash_map_remove(&endpoint->routes, &route->session_id, NULL);
-    (void)flowie_stl_error(hash_map_put(&endpoint->routes, &previous.session_id, &connection));
-    return rc;
-  }
-  connection->route = *route;
-  connection->route.size = sizeof(connection->route);
-  connection->session = session;
-  session->connection = connection;
+  rc = flowie_directory_bind(&endpoint->directory, &connection->link, ingress, route, session,
+                             &session->active);
+  if (rc != SALTS_OK) return rc;
   connection->principal_expiry_pending = 0;
   flowie_principal_deadline_apply(endpoint, session, principal_deadline_ns);
   session->expiry_deadline_ns = 0u;
@@ -4555,7 +3869,7 @@ static int flowie_endpoint_ack_enqueue(flowie_endpoint_connection_t *connection,
   if (!connection || !ack) return SALTS_EINVAL;
   rc = flowie_session_ack_control_packet(ack, version, &control);
   if (rc != SALTS_OK) return rc;
-  rc = flowie_reply_control_request_create(connection->endpoint, &connection->route, &control, 0, 1,
+  rc = flowie_reply_control_request_create(connection->endpoint, &connection->link.route, &control, 0, 1,
                                            &request);
   if (rc != SALTS_OK) return rc;
   return flowie_connection_reply_enqueue(connection, request);
@@ -4566,13 +3880,13 @@ static int flowie_endpoint_delivery_replay_enqueue(flowie_endpoint_connection_t 
   size_t index = 0u;
   uint64_t now_epoch_seconds;
   int rc;
-  if (!connection || !connection->session) return SALTS_EINVAL;
-  rc = flowie_session_owner_snapshot(connection->session->owner, &snapshot);
+  if (!connection || !connection->link.session) return SALTS_EINVAL;
+  rc = flowie_session_owner_snapshot(connection->link.session->owner, &snapshot);
   if (rc != SALTS_OK || !flowie_mqtt_version_is_supported(snapshot.version))
     return rc != SALTS_OK ? rc : SALTS_EPROTO;
   now_epoch_seconds = flowie_security_now_epoch_seconds();
   if (now_epoch_seconds == 0u) return SALTS_EIO;
-  rc = flowie_endpoint_session_deliveries_expire(connection->endpoint, connection->session,
+  rc = flowie_endpoint_session_deliveries_expire(connection->endpoint, connection->link.session,
                                                  now_epoch_seconds);
   if (rc != SALTS_OK) return rc;
   for (;;) {
@@ -4581,14 +3895,16 @@ static int flowie_endpoint_delivery_replay_enqueue(flowie_endpoint_connection_t 
     uint16_t packet_id = 0u;
     uint64_t expiry_at_epoch_seconds = 0u;
     int queued = 0;
-    rc = flowie_session_owner_delivery_replay_at(connection->session->owner, index,
+    rc = flowie_session_owner_delivery_replay_at(connection->link.session->owner, index,
                                                  now_epoch_seconds, &packet, &packet_id,
                                                  &expiry_at_epoch_seconds, &queued);
     if (rc == SALTS_ENOENT) return SALTS_OK;
     if (rc != SALTS_OK) return rc;
-    if (packet.size > connection->client_maximum_packet_size &&
+    if ((packet.size > connection->client_maximum_packet_size ||
+         packet.size > connection->endpoint->max_packet_size) &&
         (packet.data[0] >> 4u) == FLOWIE_MQTT_PACKET_PUBLISH) {
-      flowie_endpoint_session_t *session = connection->session;
+      const uint8_t qos = (packet.data[0] >> 1u) & 3u;
+      flowie_endpoint_session_t *session = connection->link.session;
       flowie_session_owner_t *staged = NULL;
       flowie_session_owner_t *owner = session->owner;
       if (connection->endpoint->persistence_enabled) {
@@ -4605,10 +3921,11 @@ static int flowie_endpoint_delivery_replay_enqueue(flowie_endpoint_connection_t 
       }
       flowie_session_owner_destroy(staged);
       if (rc != SALTS_OK) return rc;
+      flowie_delivery_size_limited(connection->endpoint, "replay", qos, NULL);
       continue;
     }
-    rc = flowie_reply_wire_request_create(connection->endpoint, &connection->route, packet, 1,
-                                          connection->session, packet_id, expiry_at_epoch_seconds,
+    rc = flowie_reply_wire_request_create(connection->endpoint, &connection->link.route, packet, 1,
+                                          connection->link.session, packet_id, expiry_at_epoch_seconds,
                                           snapshot.version, 0, &request);
     if (rc != SALTS_OK) return rc;
     request->first_delivery_attempt = queued;
@@ -4625,8 +3942,8 @@ static int flowie_endpoint_prepare_delivery_ack(flowie_endpoint_connection_t *co
   flowie_session_owner_t *staged = NULL;
   int quota_released;
   int rc;
-  if (!connection || !connection->session || !packet) return SALTS_EINVAL;
-  owner = connection->session->owner;
+  if (!connection || !connection->link.session || !packet) return SALTS_EINVAL;
+  owner = connection->link.session->owner;
   if (connection->endpoint->persistence_enabled) {
     staged = flowie_session_owner_clone(owner);
     if (!staged) return SALTS_ENOMEM;
@@ -4642,9 +3959,9 @@ static int flowie_endpoint_prepare_delivery_ack(flowie_endpoint_connection_t *co
     return rc;
   }
   if (staged) {
-    rc = flowie_session_commit_staged(connection->endpoint, connection->session, staged, NULL,
-                                      connection->session->expiry_at_epoch_seconds,
-                                      connection->session->will_at_epoch_seconds);
+    rc = flowie_session_commit_staged(connection->endpoint, connection->link.session, staged, NULL,
+                                      connection->link.session->expiry_at_epoch_seconds,
+                                      connection->link.session->will_at_epoch_seconds);
     if (rc != SALTS_OK) {
       flowie_session_owner_destroy(staged);
       return rc;
@@ -4694,7 +4011,7 @@ flowie_subscription_index_apply_subscribe(flowie_endpoint_connection_t *connecti
   size_t count = 0u;
   uint32_t subscription_identifier = 0u;
   int rc;
-  if (!connection || !connection->session || !packet || !subscribe) return SALTS_EINVAL;
+  if (!connection || !connection->link.session || !packet || !subscribe) return SALTS_EINVAL;
   if (packet->version == FLOWIE_MQTT_VERSION_5 && subscribe->properties.values.size != 0u) {
     flowie_mqtt_property_iterator_t property_iterator = FLOWIE_MQTT_PROPERTY_ITERATOR_INIT;
     flowie_mqtt_property_view_t property = FLOWIE_MQTT_PROPERTY_VIEW_INIT;
@@ -4718,7 +4035,7 @@ flowie_subscription_index_apply_subscribe(flowie_endpoint_connection_t *connecti
     subscription.retain_handling = view.retain_handling;
     subscription.subscription_identifier = subscription_identifier;
     rc =
-        flowie_subscription_member_upsert(connection->endpoint, connection->session, &subscription);
+        flowie_subscription_member_upsert(connection->endpoint, connection->link.session, &subscription);
     if (rc != SALTS_OK) return rc;
     ++count;
   }
@@ -4733,12 +4050,12 @@ flowie_subscription_index_apply_unsubscribe(flowie_endpoint_connection_t *connec
   flowie_mqtt_span_t filter;
   size_t count = 0u;
   int rc;
-  if (!connection || !connection->session || !unsubscribe) return SALTS_EINVAL;
+  if (!connection || !connection->link.session || !unsubscribe) return SALTS_EINVAL;
   rc = flowie_mqtt_topic_filter_iterator_init(unsubscribe, &iterator);
   if (rc != FLOWIE_MQTT_PARSE_OK) return SALTS_EPROTO;
   while ((rc = flowie_mqtt_topic_filter_iterator_next(&iterator, &filter)) ==
          FLOWIE_MQTT_PARSE_OK) {
-    rc = flowie_subscription_member_remove(connection->endpoint, connection->session, filter);
+    rc = flowie_subscription_member_remove(connection->endpoint, connection->link.session, filter);
     if (rc != SALTS_OK) return rc;
     ++count;
   }
@@ -4826,7 +4143,7 @@ static int flowie_endpoint_prepare_subscribe(flowie_endpoint_connection_t *conne
       rc = authorization;
       goto done;
     }
-    rc = flowie_session_subscription_exists(connection->session->owner, entry.filter, &was_present);
+    rc = flowie_session_subscription_exists(connection->link.session->owner, entry.filter, &was_present);
     if (rc != SALTS_OK) goto done;
     authorized[index] = 1u;
     existed[index] = (char)(was_present != 0);
@@ -4872,7 +4189,7 @@ static int flowie_endpoint_prepare_subscribe(flowie_endpoint_connection_t *conne
     effective_packet = &filtered_packet;
     effective_subscribe = &filtered_subscribe;
   }
-  staged = flowie_session_owner_clone(connection->session->owner);
+  staged = flowie_session_owner_clone(connection->link.session->owner);
   if (!staged) {
     rc = SALTS_ENOMEM;
     goto done;
@@ -4880,9 +4197,9 @@ static int flowie_endpoint_prepare_subscribe(flowie_endpoint_connection_t *conne
   rc = flowie_session_owner_subscribe(staged, effective_packet, effective_subscribe, &result);
   if (rc == SALTS_OK) {
     if (result.changed) {
-      rc = flowie_session_commit_staged(connection->endpoint, connection->session, staged, NULL,
-                                        connection->session->expiry_at_epoch_seconds,
-                                        connection->session->will_at_epoch_seconds);
+      rc = flowie_session_commit_staged(connection->endpoint, connection->link.session, staged, NULL,
+                                        connection->link.session->expiry_at_epoch_seconds,
+                                        connection->link.session->will_at_epoch_seconds);
       if (rc != SALTS_OK) goto done;
       staged = NULL;
     }
@@ -4907,7 +4224,7 @@ encode_reply:
   reply.type = FLOWIE_MQTT_PACKET_SUBACK;
   reply.packet_id = subscribe.packet_id;
   reply.reason_codes = (flowie_mqtt_span_t){(const uint8_t *)reasons, subscribe.entry_count};
-  rc = flowie_reply_control_enqueue(connection->endpoint, &connection->route, &reply, 0);
+  rc = flowie_reply_control_enqueue(connection->endpoint, &connection->link.route, &reply, 0);
   if (rc != SALTS_OK || !subscribed) goto done;
   rc = flowie_mqtt_subscription_iterator_init(packet, &subscribe, &iterator);
   if (rc != FLOWIE_MQTT_PARSE_OK) {
@@ -4956,7 +4273,7 @@ static int flowie_endpoint_prepare_unsubscribe(flowie_endpoint_connection_t *con
     reasons = tstr_new_len(NULL, unsubscribe.filter_count);
     if (!reasons) return SALTS_ENOMEM;
   }
-  staged = flowie_session_owner_clone(connection->session->owner);
+  staged = flowie_session_owner_clone(connection->link.session->owner);
   if (!staged) {
     tstr_free(reasons);
     return SALTS_ENOMEM;
@@ -4969,9 +4286,9 @@ static int flowie_endpoint_prepare_unsubscribe(flowie_endpoint_connection_t *con
     return rc;
   }
   if (result.changed) {
-    rc = flowie_session_commit_staged(connection->endpoint, connection->session, staged, NULL,
-                                      connection->session->expiry_at_epoch_seconds,
-                                      connection->session->will_at_epoch_seconds);
+    rc = flowie_session_commit_staged(connection->endpoint, connection->link.session, staged, NULL,
+                                      connection->link.session->expiry_at_epoch_seconds,
+                                      connection->link.session->will_at_epoch_seconds);
     if (rc != SALTS_OK) {
       flowie_session_owner_destroy(staged);
       tstr_free(reasons);
@@ -4987,7 +4304,7 @@ static int flowie_endpoint_prepare_unsubscribe(flowie_endpoint_connection_t *con
   reply.type = FLOWIE_MQTT_PACKET_UNSUBACK;
   reply.packet_id = unsubscribe.packet_id;
   reply.reason_codes = result.reason_codes;
-  rc = flowie_reply_control_enqueue(connection->endpoint, &connection->route, &reply, 0);
+  rc = flowie_reply_control_enqueue(connection->endpoint, &connection->link.route, &reply, 0);
   tstr_free(reasons);
   return rc;
 }
@@ -5137,7 +4454,7 @@ static int flowie_prepare_publish_properties(flowie_endpoint_connection_t *conne
   *stop_pump = 1;
   reply.version = packet->version;
   reply.type = FLOWIE_MQTT_PACKET_DISCONNECT;
-  return flowie_reply_control_enqueue(connection->endpoint, &connection->route, &reply, 1);
+  return flowie_reply_control_enqueue(connection->endpoint, &connection->link.route, &reply, 1);
 }
 
 static int flowie_endpoint_prepare_publish(flowie_endpoint_connection_t *connection,
@@ -5176,9 +4493,7 @@ static int flowie_endpoint_prepare_publish(flowie_endpoint_connection_t *connect
     if (rc != SALTS_OK) return rc;
   }
   if (publish.retain && publish.payload.size != 0u &&
-      !flowie_retained_message_find(connection->endpoint, publish.topic, NULL) &&
-      vec_size(&connection->endpoint->retained_messages) >=
-          connection->endpoint->max_retained_messages) {
+      flowie_retained_store_full_for(&connection->endpoint->retained, publish.topic)) {
     *publish_packet = 0;
     if (packet->version == FLOWIE_MQTT_VERSION_5 && publish.qos != 0u) {
       ack.kind = publish.qos == 1u ? FLOWIE_SESSION_ACK_PUBACK : FLOWIE_SESSION_ACK_PUBREC;
@@ -5188,7 +4503,7 @@ static int flowie_endpoint_prepare_publish(flowie_endpoint_connection_t *connect
     }
     return packet->version == FLOWIE_MQTT_VERSION_5 ? SALTS_OK : SALTS_ENOSPC;
   }
-  owner = connection->session->owner;
+  owner = connection->link.session->owner;
   if (connection->endpoint->persistence_enabled) {
     staged = flowie_session_owner_clone(owner);
     if (!staged) return SALTS_ENOMEM;
@@ -5196,9 +4511,9 @@ static int flowie_endpoint_prepare_publish(flowie_endpoint_connection_t *connect
   }
   rc = flowie_session_owner_publish_begin(owner, &publish, &begin);
   if (rc == SALTS_OK && staged && begin.admit_application && publish.qos != 0u) {
-    rc = flowie_session_commit_staged(connection->endpoint, connection->session, staged, NULL,
-                                      connection->session->expiry_at_epoch_seconds,
-                                      connection->session->will_at_epoch_seconds);
+    rc = flowie_session_commit_staged(connection->endpoint, connection->link.session, staged, NULL,
+                                      connection->link.session->expiry_at_epoch_seconds,
+                                      connection->link.session->will_at_epoch_seconds);
     if (rc == SALTS_OK) staged = NULL;
   }
   flowie_session_owner_destroy(staged);
@@ -5209,14 +4524,14 @@ static int flowie_endpoint_prepare_publish(flowie_endpoint_connection_t *connect
     reply.version = packet->version;
     reply.type = FLOWIE_MQTT_PACKET_DISCONNECT;
     reply.reason_code = FLOWIE_MQTT_REASON_RECEIVE_MAXIMUM_EXCEEDED;
-    return flowie_reply_control_enqueue(connection->endpoint, &connection->route, &reply, 1);
+    return flowie_reply_control_enqueue(connection->endpoint, &connection->link.route, &reply, 1);
   }
   if (rc != SALTS_OK) return rc;
   *publish_packet = begin.admit_application != 0u;
   if (begin.has_ack) return flowie_endpoint_ack_enqueue(connection, packet->version, &begin.ack);
   if (*publish_packet && connection->endpoint->application_dispatch &&
       connection->endpoint->security_enabled)
-    flowie_ingress_set_publish_context(ingress, &connection->session->principal, begin.exchange);
+    flowie_ingress_set_publish_context(ingress, &connection->link.session->principal, begin.exchange);
   if (!begin.admit_application || publish.qos == 0u) return SALTS_OK;
   settlement.message = begin.message.metadata;
   settlement.point = publish.qos == 1u ? connection->endpoint->settlement.qos1
@@ -5241,17 +4556,17 @@ static int flowie_endpoint_prepare_publish(flowie_endpoint_connection_t *connect
     connection->settlement_pending = 1;
     return SALTS_OK;
   }
-  owner = connection->session->owner;
+  owner = connection->link.session->owner;
   if (connection->endpoint->persistence_enabled) {
     staged = flowie_session_owner_clone(owner);
     if (!staged) return SALTS_ENOMEM;
     owner = staged;
   }
-  rc = flowie_session_owner_publish_settle(owner, &connection->route, &settlement, &ack);
+  rc = flowie_session_owner_publish_settle(owner, &connection->link.route, &settlement, &ack);
   if (rc == SALTS_OK && staged) {
-    rc = flowie_session_commit_staged(connection->endpoint, connection->session, staged, NULL,
-                                      connection->session->expiry_at_epoch_seconds,
-                                      connection->session->will_at_epoch_seconds);
+    rc = flowie_session_commit_staged(connection->endpoint, connection->link.session, staged, NULL,
+                                      connection->link.session->expiry_at_epoch_seconds,
+                                      connection->link.session->will_at_epoch_seconds);
     if (rc == SALTS_OK) staged = NULL;
   }
   flowie_session_owner_destroy(staged);
@@ -5292,23 +4607,24 @@ static int flowie_endpoint_publish_complete(void *ctx, flowie_ingress_t *ingress
   settlement.attempt = message && message->execution_attempt ? message->execution_attempt : 1u;
   if (connection->endpoint->cluster_enabled)
     return flowie_connection_cluster_submit_settlement(connection, &settlement);
+  if (!connection->link.session) return SALTS_ENOTCONN;
   if (settlement.message.retain && connection->endpoint->persistence_enabled) {
     /* Application dispatch admits retained fanout before this completion. Both
      * requests run in order on the owner lane, including on repository failure. */
     if (settlement.status != SALTS_OK) return settlement.status;
-    return flowie_reply_settlement_enqueue(connection->endpoint, &connection->route, &settlement);
+    return flowie_reply_settlement_enqueue(connection->endpoint, &connection->link.route, &settlement);
   }
-  owner = connection->session->owner;
+  owner = connection->link.session->owner;
   if (connection->endpoint->persistence_enabled) {
     staged = flowie_session_owner_clone(owner);
     if (!staged) return SALTS_ENOMEM;
     owner = staged;
   }
-  rc = flowie_session_owner_publish_settle(owner, &connection->route, &settlement, &ack);
+  rc = flowie_session_owner_publish_settle(owner, &connection->link.route, &settlement, &ack);
   if (rc == SALTS_OK && staged) {
-    rc = flowie_session_commit_staged(connection->endpoint, connection->session, staged, NULL,
-                                      connection->session->expiry_at_epoch_seconds,
-                                      connection->session->will_at_epoch_seconds);
+    rc = flowie_session_commit_staged(connection->endpoint, connection->link.session, staged, NULL,
+                                      connection->link.session->expiry_at_epoch_seconds,
+                                      connection->link.session->will_at_epoch_seconds);
     if (rc == SALTS_OK) staged = NULL;
   }
   flowie_session_owner_destroy(staged);
@@ -5329,13 +4645,13 @@ static int flowie_endpoint_prepare_pubrel(flowie_endpoint_connection_t *connecti
   flowie_session_owner_t *staged = NULL;
   int rc = flowie_mqtt_control_packet_parse(packet, &release);
   if (rc != FLOWIE_MQTT_PARSE_OK) return SALTS_EPROTO;
-  owner = connection->session->owner;
+  owner = connection->link.session->owner;
   if (connection->endpoint->persistence_enabled) {
     staged = flowie_session_owner_clone(owner);
     if (!staged) return SALTS_ENOMEM;
     owner = staged;
   }
-  rc = flowie_session_owner_qos2_release(owner, &connection->route, release.packet_id, &ack);
+  rc = flowie_session_owner_qos2_release(owner, &connection->link.route, release.packet_id, &ack);
   if (rc == SALTS_ENOENT) {
     flowie_session_owner_destroy(staged);
     staged = NULL;
@@ -5345,9 +4661,9 @@ static int flowie_endpoint_prepare_pubrel(flowie_endpoint_connection_t *connecti
     rc = SALTS_OK;
   }
   if (rc == SALTS_OK && staged) {
-    rc = flowie_session_commit_staged(connection->endpoint, connection->session, staged, NULL,
-                                      connection->session->expiry_at_epoch_seconds,
-                                      connection->session->will_at_epoch_seconds);
+    rc = flowie_session_commit_staged(connection->endpoint, connection->link.session, staged, NULL,
+                                      connection->link.session->expiry_at_epoch_seconds,
+                                      connection->link.session->will_at_epoch_seconds);
     if (rc == SALTS_OK) staged = NULL;
   }
   flowie_session_owner_destroy(staged);
@@ -5367,7 +4683,7 @@ static int flowie_endpoint_prepare_disconnect(flowie_endpoint_connection_t *conn
   if (!stop_pump) return SALTS_EINVAL;
   rc = flowie_mqtt_control_packet_parse(packet, &disconnect);
   if (rc != FLOWIE_MQTT_PARSE_OK) return SALTS_EPROTO;
-  owner = connection->session->owner;
+  owner = connection->link.session->owner;
   if (connection->endpoint->persistence_enabled) {
     rc = flowie_session_owner_snapshot(owner, &before);
     if (rc != SALTS_OK) return rc;
@@ -5379,17 +4695,17 @@ static int flowie_endpoint_prepare_disconnect(flowie_endpoint_connection_t *conn
   if (rc == SALTS_OK && staged) {
     rc = flowie_session_owner_snapshot(staged, &after);
     if (rc == SALTS_OK && after.resource_generation != before.resource_generation) {
-      rc = flowie_session_commit_staged(connection->endpoint, connection->session, staged, NULL,
-                                        connection->session->expiry_at_epoch_seconds,
-                                        connection->session->will_at_epoch_seconds);
+      rc = flowie_session_commit_staged(connection->endpoint, connection->link.session, staged, NULL,
+                                        connection->link.session->expiry_at_epoch_seconds,
+                                        connection->link.session->will_at_epoch_seconds);
       if (rc == SALTS_OK) staged = NULL;
     }
   }
   flowie_session_owner_destroy(staged);
   if (rc != SALTS_OK) return rc;
-  connection->closing = 1;
+  connection->link.closing = 1;
   *stop_pump = 1;
-  return flowie_server_close(flowie_connection_server(connection), connection->network,
+  return flowie_server_close(flowie_connection_server(connection), connection->link.network,
                              SALTS_ENOTCONN);
 }
 
@@ -5559,7 +4875,7 @@ static int flowie_auth_reply_enqueue(flowie_endpoint_connection_t *connection, u
     reply.version = FLOWIE_MQTT_VERSION_5;
     reply.type = FLOWIE_MQTT_PACKET_DISCONNECT;
     reply.reason_code = reason_code;
-    return flowie_reply_control_enqueue(connection->endpoint, &connection->route, &reply, 1);
+    return flowie_reply_control_enqueue(connection->endpoint, &connection->link.route, &reply, 1);
   }
   if (!method.data || method.size == 0u || method.size > UINT16_MAX || data_size > UINT16_MAX ||
       (data_size != 0u && !data))
@@ -5588,7 +4904,7 @@ static int flowie_auth_reply_enqueue(flowie_endpoint_connection_t *connection, u
   reply.type = close_after_send ? FLOWIE_MQTT_PACKET_DISCONNECT : FLOWIE_MQTT_PACKET_AUTH;
   reply.reason_code = reason_code;
   reply.properties = (flowie_mqtt_span_t){(const uint8_t *)properties, tstr_len(properties)};
-  rc = flowie_reply_control_enqueue(connection->endpoint, &connection->route, &reply,
+  rc = flowie_reply_control_enqueue(connection->endpoint, &connection->link.route, &reply,
                                     close_after_send);
   tstr_free(properties);
   return rc;
@@ -5680,8 +4996,8 @@ static int flowie_reauth_commit_principal(flowie_endpoint_connection_t *connecti
   flowie_session_owner_t *staged = NULL;
   uint64_t principal_deadline_ns;
   int rc;
-  if (!connection || !connection->session || !principal) return SALTS_EINVAL;
-  session = connection->session;
+  if (!connection || !connection->link.session || !principal) return SALTS_EINVAL;
+  session = connection->link.session;
   if (!flowie_security_principal_same_owner(&session->principal, principal)) return SALTS_EPERM;
   rc = flowie_security_authorize(connection->endpoint, principal, FLOWIE_SECURITY_ACTION_CONNECT,
                                  FLOWIE_SECURITY_RESOURCE_GENERIC, session->client_id_owned, NULL);
@@ -5715,7 +5031,7 @@ static int flowie_enhanced_reauth_begin(flowie_endpoint_connection_t *connection
   tstr method_text = NULL;
   void *exchange = NULL;
   int rc;
-  if (!connection || !connection->session || !result || !method.data || method.size == 0u)
+  if (!connection || !connection->link.session || !result || !method.data || method.size == 0u)
     return SALTS_EINVAL;
   if (!connection->endpoint->enhanced_auth_enabled ||
       method.size != tstr_len(connection->endpoint->security_auth_method) ||
@@ -5723,7 +5039,7 @@ static int flowie_enhanced_reauth_begin(flowie_endpoint_connection_t *connection
     return SALTS_ENOTSUP;
   method_text = tstr_new_len(method.data, method.size);
   if (!method_text) return SALTS_ENOMEM;
-  request.identity = connection->session->principal.principal_id;
+  request.identity = connection->link.session->principal.principal_id;
   request.method = method_text;
   request.data = data.data;
   request.data_size = data.size;
@@ -5764,7 +5080,7 @@ static int flowie_endpoint_principal_expiry_gate(flowie_endpoint_connection_t *c
   int status;
   if (!connection || !packet || !publish_packet || !stop_pump) return SALTS_EINVAL;
   if (!connection->endpoint->security_enabled ||
-      (!connection->session && !connection->cluster_connected))
+      (!connection->link.session && !connection->cluster_connected))
     return SALTS_OK;
   if (connection->principal_expiry_pending) {
     *publish_packet = 0;
@@ -5774,7 +5090,7 @@ static int flowie_endpoint_principal_expiry_gate(flowie_endpoint_connection_t *c
   if (packet->type == FLOWIE_MQTT_PACKET_AUTH || packet->type == FLOWIE_MQTT_PACKET_DISCONNECT)
     return SALTS_OK;
   principal = connection->endpoint->cluster_enabled ? &connection->cluster_principal
-                                                    : &connection->session->principal;
+                                                    : &connection->link.session->principal;
   if (principal->expires_at == 0u) return SALTS_OK;
   now = flowie_security_now_epoch_seconds();
   status = now == 0u ? SALTS_EIO : now >= principal->expires_at ? SALTS_EPERM : SALTS_OK;
@@ -5785,7 +5101,7 @@ static int flowie_endpoint_principal_expiry_gate(flowie_endpoint_connection_t *c
   reply.version = packet->version;
   reply.type = FLOWIE_MQTT_PACKET_DISCONNECT;
   reply.reason_code = FLOWIE_MQTT_REASON_NOT_AUTHORIZED;
-  return flowie_reply_control_enqueue(connection->endpoint, &connection->route, &reply, 1);
+  return flowie_reply_control_enqueue(connection->endpoint, &connection->link.route, &reply, 1);
 }
 
 static int flowie_endpoint_cluster_action_validate(const flowie_endpoint_connection_t *connection,
@@ -5815,7 +5131,7 @@ static int flowie_connection_cluster_action_apply(void *ctx,
     if (action->close_after_send) flowie_connection_close(connection, SALTS_ENOTCONN);
     return SALTS_OK;
   }
-  rc = flowie_reply_wire_request_create(connection->endpoint, &connection->route, action->packet, 0,
+  rc = flowie_reply_wire_request_create(connection->endpoint, &connection->link.route, action->packet, 0,
                                         NULL, 0u, 0u, action->mqtt_version,
                                         action->close_after_send, &request);
   if (rc != SALTS_OK) return rc;
@@ -5988,7 +5304,7 @@ static int flowie_connection_cluster_takeover_close(void *ctx) {
   int rc;
   if (!connection || !connection->endpoint->cluster_enabled || connection->cluster_detached)
     return SALTS_ENOTCONN;
-  if (connection->closing || connection->close_when_replies_drain) return SALTS_EALREADY;
+  if (connection->link.closing || connection->close_when_replies_drain) return SALTS_EALREADY;
   connection->session_takeover = 1;
   if (connection->version != FLOWIE_MQTT_VERSION_5) {
     flowie_connection_close(connection, SALTS_ENOTCONN);
@@ -5997,7 +5313,7 @@ static int flowie_connection_cluster_takeover_close(void *ctx) {
   control.version = FLOWIE_MQTT_VERSION_5;
   control.type = FLOWIE_MQTT_PACKET_DISCONNECT;
   control.reason_code = FLOWIE_MQTT_REASON_SESSION_TAKEN_OVER;
-  rc = flowie_reply_control_request_create(connection->endpoint, &connection->route, &control, 1, 0,
+  rc = flowie_reply_control_request_create(connection->endpoint, &connection->link.route, &control, 1, 0,
                                            &request);
   if (rc != SALTS_OK) return rc;
   return flowie_connection_reply_enqueue(connection, request);
@@ -6006,8 +5322,8 @@ static int flowie_connection_cluster_takeover_close(void *ctx) {
 static void flowie_connection_cluster_detach(flowie_endpoint_connection_t *connection) {
   if (!connection || !connection->endpoint->cluster_enabled || connection->cluster_detached) return;
   connection->endpoint->cluster_binding.detach(connection->endpoint->cluster_binding.ctx,
-                                               connection->route.session_id,
-                                               connection->route.session_generation);
+                                               connection->link.route.session_id,
+                                               connection->link.route.session_generation);
   flowie_connection_cluster_subscribe_reset(connection);
   connection->cluster_detached = 1;
 }
@@ -6097,8 +5413,8 @@ static int flowie_connection_cluster_submit_connect(flowie_endpoint_connection_t
   connection->cluster_pending_command = FLOWIE_ENDPOINT_CLUSTER_COMMAND_NONE;
   connection->cluster_status = SALTS_EBUSY;
   rc = connection->endpoint->cluster_binding.connect(
-      connection->endpoint->cluster_binding.ctx, connection->route.session_id,
-      connection->route.session_generation, connect, principal, &ingress, &socket_port,
+      connection->endpoint->cluster_binding.ctx, connection->link.route.session_id,
+      connection->link.route.session_generation, connect, principal, &ingress, &socket_port,
       flowie_connection_cluster_complete, connection);
   if (rc != SALTS_OK) {
     flowie_connection_cluster_await_abort(connection);
@@ -6127,8 +5443,8 @@ static int flowie_connection_cluster_submit_command(flowie_endpoint_connection_t
   connection->cluster_pending_command = command;
   connection->cluster_status = SALTS_EBUSY;
   rc = connection->endpoint->cluster_binding.command(
-      connection->endpoint->cluster_binding.ctx, connection->route.session_id,
-      connection->route.session_generation, command, packet->version, client_id, packet->packet,
+      connection->endpoint->cluster_binding.ctx, connection->link.route.session_id,
+      connection->link.route.session_generation, command, packet->version, client_id, packet->packet,
       flowie_connection_cluster_complete, connection);
   if (rc != SALTS_OK) {
     flowie_connection_cluster_await_abort(connection);
@@ -6148,7 +5464,7 @@ static int flowie_connection_cluster_submit_settlement(
       connection->cluster_pending || !connection->cluster_client_id ||
       settlement->message.protocol != FLOWIE_PROTOCOL_MQTT ||
       settlement->message.protocol_version != (uint32_t)connection->version ||
-      settlement->message.session_generation != connection->route.session_generation)
+      settlement->message.session_generation != connection->link.route.session_generation)
     return SALTS_EINVAL;
   client_id = (flowie_mqtt_span_t){(const uint8_t *)connection->cluster_client_id,
                                    tstr_len(connection->cluster_client_id)};
@@ -6158,8 +5474,8 @@ static int flowie_connection_cluster_submit_settlement(
   connection->cluster_pending_command = FLOWIE_ENDPOINT_CLUSTER_COMMAND_PUBLISH_SETTLE;
   connection->cluster_status = SALTS_EBUSY;
   rc = connection->endpoint->cluster_binding.settle(
-      connection->endpoint->cluster_binding.ctx, connection->route.session_id,
-      connection->route.session_generation, connection->version, client_id, settlement,
+      connection->endpoint->cluster_binding.ctx, connection->link.route.session_id,
+      connection->link.route.session_generation, connection->version, client_id, settlement,
       flowie_connection_cluster_complete, connection);
   if (rc != SALTS_OK) {
     flowie_connection_cluster_await_abort(connection);
@@ -6230,7 +5546,7 @@ static int flowie_endpoint_prepare_cluster_publish(flowie_endpoint_connection_t 
   settlement.message.kind = FLOWIE_PROTOCOL_MESSAGE_DATA;
   settlement.message.qos = publish.qos;
   settlement.message.packet_id = publish.packet_id;
-  settlement.message.session_generation = connection->route.session_generation;
+  settlement.message.session_generation = connection->link.route.session_generation;
   settlement.message.duplicate = publish.duplicate;
   settlement.message.retain = publish.retain;
   settlement.point = publish.qos == 1u ? connection->endpoint->settlement.qos1
@@ -6331,7 +5647,7 @@ static int flowie_endpoint_prepare_cluster_subscribe(flowie_endpoint_connection_
     reply.type = FLOWIE_MQTT_PACKET_SUBACK;
     reply.packet_id = subscribe.packet_id;
     reply.reason_codes = (flowie_mqtt_span_t){(const uint8_t *)reasons, subscribe.entry_count};
-    rc = flowie_reply_control_enqueue(connection->endpoint, &connection->route, &reply, 0);
+    rc = flowie_reply_control_enqueue(connection->endpoint, &connection->link.route, &reply, 0);
     goto done;
   }
   effective_packet = *packet;
@@ -6411,6 +5727,7 @@ static int flowie_endpoint_session_prepare(void *ctx, flowie_ingress_t *ingress,
   *publish_packet = 1;
   *stop_pump = 0;
   endpoint = connection->endpoint;
+  if (connection->session_takeover && !endpoint->cluster_enabled) return SALTS_ENOTCONN;
   if (connection->connack_sent) {
     rc = flowie_connection_keep_alive_refresh(connection);
     if (rc != SALTS_OK) return rc;
@@ -6430,7 +5747,7 @@ static int flowie_endpoint_session_prepare(void *ctx, flowie_ingress_t *ingress,
       decision.reply.reason_code = UINT8_C(0x8c);
       *publish_packet = 0;
       *stop_pump = 1;
-      return flowie_reply_control_enqueue(endpoint, &connection->route, &decision.reply, 1);
+      return flowie_reply_control_enqueue(endpoint, &connection->link.route, &decision.reply, 1);
     }
     rc = flowie_connection_mqtt_username_set(connection, connect.username);
     if (rc != SALTS_OK) return rc;
@@ -6442,7 +5759,7 @@ static int flowie_endpoint_session_prepare(void *ctx, flowie_ingress_t *ingress,
         decision.reply.reason_code = UINT8_C(0x85);
         *publish_packet = 0;
         *stop_pump = 1;
-        return flowie_reply_control_enqueue(endpoint, &connection->route, &decision.reply, 1);
+        return flowie_reply_control_enqueue(endpoint, &connection->link.route, &decision.reply, 1);
       }
       memcpy(assigned_client_id, "flowie-", sizeof("flowie-") - 1u);
       rc = uuid_v7_generate(uuid);
@@ -6510,7 +5827,7 @@ static int flowie_endpoint_session_prepare(void *ctx, flowie_ingress_t *ingress,
         decision.close_after_reply = 1u;
         *publish_packet = 0;
         *stop_pump = 1;
-        return flowie_reply_control_enqueue(endpoint, &connection->route, &decision.reply, 1);
+        return flowie_reply_control_enqueue(endpoint, &connection->link.route, &decision.reply, 1);
       }
     }
     if (!endpoint->cluster_enabled && flowie_system_topic_is_version(connect.will_topic)) {
@@ -6519,7 +5836,7 @@ static int flowie_endpoint_session_prepare(void *ctx, flowie_ingress_t *ingress,
       decision.reply.reason_code = connect.version == FLOWIE_MQTT_VERSION_5 ? 0x87u : 0x05u;
       *publish_packet = 0;
       *stop_pump = 1;
-      return flowie_reply_control_enqueue(endpoint, &connection->route, &decision.reply, 1);
+      return flowie_reply_control_enqueue(endpoint, &connection->link.route, &decision.reply, 1);
     }
     if (endpoint->cluster_enabled) {
       *publish_packet = 0;
@@ -6529,7 +5846,7 @@ static int flowie_endpoint_session_prepare(void *ctx, flowie_ingress_t *ingress,
           assigned_client_id_span);
     }
     session = flowie_session_find(endpoint, connect.client_id);
-    session_takeover = session && session->connection && session->connection != connection;
+    session_takeover = session && session->active && session->active != &connection->link;
     if (endpoint->security_enabled && session &&
         !flowie_security_principal_same_owner(&session->principal, &principal)) {
       decision.reply.type = FLOWIE_MQTT_PACKET_CONNACK;
@@ -6539,7 +5856,7 @@ static int flowie_endpoint_session_prepare(void *ctx, flowie_ingress_t *ingress,
       decision.close_after_reply = 1u;
       *publish_packet = 0;
       *stop_pump = 1;
-      return flowie_reply_control_enqueue(endpoint, &connection->route, &decision.reply, 1);
+      return flowie_reply_control_enqueue(endpoint, &connection->link.route, &decision.reply, 1);
     }
     if (session) {
       rc = flowie_session_reconnect(endpoint, session, &connect, session_takeover,
@@ -6560,7 +5877,7 @@ static int flowie_endpoint_session_prepare(void *ctx, flowie_ingress_t *ingress,
     if (decision.accepted) {
       if (session_takeover) {
         rc = flowie_connection_fence_session_takeover(session, connection);
-        if (rc != SALTS_OK) flowie_connection_close(session->connection, rc);
+        if (rc != SALTS_OK && session->active) flowie_connection_close(session->active->client, rc);
       }
       rc = flowie_connection_bind_session(connection, ingress, session, &decision.route);
       if (rc != SALTS_OK) {
@@ -6590,7 +5907,7 @@ static int flowie_endpoint_session_prepare(void *ctx, flowie_ingress_t *ingress,
         decision.reply.properties.data = (const uint8_t *)connack_properties;
         decision.reply.properties.size = connack_properties_size;
       }
-      rc = flowie_reply_control_enqueue(endpoint, &connection->route, &decision.reply, 0);
+      rc = flowie_reply_control_enqueue(endpoint, &connection->link.route, &decision.reply, 0);
       tstr_free(connack_properties);
       tstr_freep(&connection->enhanced_connack_method);
       tstr_freep(&connection->enhanced_connack_data);
@@ -6600,7 +5917,7 @@ static int flowie_endpoint_session_prepare(void *ctx, flowie_ingress_t *ingress,
       *publish_packet = 0;
       *stop_pump = 1;
     }
-    return flowie_reply_control_enqueue(endpoint, &connection->route, &decision.reply,
+    return flowie_reply_control_enqueue(endpoint, &connection->link.route, &decision.reply,
                                         decision.close_after_reply);
   }
   if (packet->type == FLOWIE_MQTT_PACKET_AUTH && connection->enhanced_auth_exchange) {
@@ -6721,7 +6038,7 @@ static int flowie_endpoint_session_prepare(void *ctx, flowie_ingress_t *ingress,
       *publish_packet = 0;
       reply.version = packet->version;
       reply.type = FLOWIE_MQTT_PACKET_PINGRESP;
-      return flowie_reply_control_enqueue(endpoint, &connection->route, &reply, 0);
+      return flowie_reply_control_enqueue(endpoint, &connection->link.route, &reply, 0);
     }
     switch (packet->type) {
     case FLOWIE_MQTT_PACKET_PUBLISH:
@@ -6756,7 +6073,7 @@ static int flowie_endpoint_session_prepare(void *ctx, flowie_ingress_t *ingress,
     *stop_pump = 1;
     return flowie_connection_cluster_submit_command(connection, command, packet);
   }
-  if (!connection->session) return SALTS_EPROTO;
+  if (!connection->link.session) return SALTS_EPROTO;
   rc = flowie_endpoint_principal_expiry_gate(connection, packet, publish_packet, stop_pump);
   if (rc != SALTS_OK || *stop_pump) return rc;
   switch (packet->type) {
@@ -6782,7 +6099,7 @@ static int flowie_endpoint_session_prepare(void *ctx, flowie_ingress_t *ingress,
     *publish_packet = 0;
     reply.version = packet->version;
     reply.type = FLOWIE_MQTT_PACKET_PINGRESP;
-    return flowie_reply_control_enqueue(endpoint, &connection->route, &reply, 0);
+    return flowie_reply_control_enqueue(endpoint, &connection->link.route, &reply, 0);
   }
   case FLOWIE_MQTT_PACKET_DISCONNECT:
     *publish_packet = 0;
@@ -6850,35 +6167,9 @@ typedef struct flowie_net_close_call_s {
   int status;
 } flowie_net_close_call_t;
 
-static void flowie_net_connection_release(flowie_endpoint_connection_t *connection, int status) {
-  flowie_endpoint_t *endpoint;
-  flowie_endpoint_session_t *session;
-  if (connection == NULL || (endpoint = connection->endpoint) == NULL) return;
-  session = connection->session;
+/* Connection requests borrow both budgets. Drain them before destroying either owner. */
+static void flowie_client_destroy(flowie_endpoint_connection_t *connection) {
   flowie_ingress_destroy(connection->ingress);
-  connection->ingress = NULL;
-  if (endpoint->cluster_enabled && !connection->cluster_detached) {
-    if (connection->cluster_connected && !connection->cluster_graceful_disconnect &&
-        !connection->session_takeover && connection->cluster_client_id) {
-      flowie_mqtt_span_t client_id = {(const uint8_t *)connection->cluster_client_id,
-                                      tstr_len(connection->cluster_client_id)};
-      (void)endpoint->cluster_binding.connection_lost(
-          endpoint->cluster_binding.ctx, connection->route.session_id,
-          connection->route.session_generation, connection->version, client_id);
-    }
-    flowie_connection_cluster_detach(connection);
-    connection->cluster_connected = 0;
-  }
-  flowie_connection_close_after_terminal_replies(connection,
-                                                 status == SALTS_OK ? SALTS_ENOTCONN : status);
-  flowie_client_remove(endpoint, connection);
-  if (session != NULL) {
-    const int owns_session = session->connection == connection;
-    if (owns_session) session->connection = NULL;
-    if (!connection->session_takeover && owns_session)
-      (void)flowie_session_close_schedule(endpoint, session);
-    connection->session = NULL;
-  }
   flowie_connection_fail_reply_queue(connection);
   if (connection->send_budget_initialized) flowie_io_budget_destroy(&connection->send_budget);
   if (connection->send_queue_initialized) deque_destroy(&connection->send_queue);
@@ -6888,6 +6179,43 @@ static void flowie_net_connection_release(flowie_endpoint_connection_t *connecti
   tstr_freep(&connection->mqtt_username);
   tstr_freep(&connection->proxy_tlvs);
   free(connection);
+}
+
+static void flowie_net_connection_release(flowie_endpoint_connection_t *connection, int status) {
+  flowie_endpoint_t *endpoint;
+  flowie_endpoint_session_t *session;
+  if (connection == NULL || (endpoint = connection->endpoint) == NULL) return;
+  session = connection->link.session;
+  if (endpoint->cluster_enabled && !connection->cluster_detached) {
+    if (connection->cluster_connected && !connection->cluster_graceful_disconnect &&
+        !connection->session_takeover && connection->cluster_client_id) {
+      flowie_mqtt_span_t client_id = {(const uint8_t *)connection->cluster_client_id,
+                                      tstr_len(connection->cluster_client_id)};
+      (void)endpoint->cluster_binding.connection_lost(
+          endpoint->cluster_binding.ctx, connection->link.route.session_id,
+          connection->link.route.session_generation, connection->version, client_id);
+    }
+    flowie_connection_cluster_detach(connection);
+    connection->cluster_connected = 0;
+  }
+  flowie_connection_close_after_terminal_replies(connection,
+                                                 status == SALTS_OK ? SALTS_ENOTCONN : status);
+  const int remove_rc = flowie_directory_remove_client(&endpoint->directory, &connection->link);
+  if (remove_rc != SALTS_OK) {
+    SALTS_LOG_ERRORF(tlog_peek_default(), "Flowie.Endpoint",
+                     "connection-remove-failed status={}", remove_rc);
+    flowie_task_end(endpoint);
+    return;
+  }
+  flowie_connection_usage(endpoint);
+  if (session != NULL) {
+    const int owns_session = session->active == &connection->link;
+    if (owns_session) session->active = NULL;
+    if (!connection->session_takeover && owns_session)
+      (void)flowie_session_close_schedule(endpoint, session);
+    connection->link.session = NULL;
+  }
+  flowie_client_destroy(connection);
   flowie_task_end(endpoint);
 }
 
@@ -6913,7 +6241,7 @@ static int flowie_net_open_apply(void *arg) {
   config.dispatch = call->endpoint->ingress_dispatch;
   config.dispatch_ctx = call->endpoint->ingress_dispatch_ctx;
   config.max_packet_size = call->endpoint->max_packet_size;
-  config.route = connection->route;
+  config.route = connection->link.route;
   if (call->endpoint->manage_sessions) {
     config.prepare = flowie_endpoint_session_prepare;
     config.publish_complete = flowie_endpoint_publish_complete;
@@ -6937,7 +6265,7 @@ static int flowie_net_receive_apply(void *arg) {
     return SALTS_EINVAL;
   if (!flowie_owner_lane_valid(call->runtime_owner) || call->runtime_owner->endpoint != endpoint)
     return SALTS_EINVAL;
-  connection = flowie_connection_find_network(endpoint, call->network);
+  connection = flowie_directory_find_network(&endpoint->directory, call->network);
   if (connection == NULL || connection->ingress == NULL ||
       connection->runtime_owner != call->runtime_owner)
     return SALTS_ENOTCONN;
@@ -6945,7 +6273,7 @@ static int flowie_net_receive_apply(void *arg) {
     status = flowie_connection_reply_drain(connection);
     if (status != SALTS_OK) return status;
   }
-  if (connection->closing)
+  if (connection->link.closing)
     return connection->final_stream_write_pending ? SALTS_OK : SALTS_ENOTCONN;
   connection->processing_input = 1;
   status = flowie_ingress_feed(connection->ingress, call->data, call->size, &published);
@@ -6965,7 +6293,7 @@ static int flowie_net_receive_apply(void *arg) {
         status = flowie_connection_reply_drain(connection);
         if (status != SALTS_OK) break;
       }
-      if (connection->closing) break;
+      if (connection->link.closing) break;
       buffered_before = flowie_ingress_buffered_bytes(connection->ingress);
       if (buffered_before == 0u) break;
       connection->processing_input = 1;
@@ -6998,7 +6326,7 @@ static int flowie_net_close_apply(void *arg) {
   if (call == NULL || call->endpoint == NULL || !flowie_owner_lane_valid(call->runtime_owner) ||
       call->runtime_owner->endpoint != call->endpoint)
     return SALTS_EINVAL;
-  connection = flowie_connection_find_network(call->endpoint, call->network);
+  connection = flowie_directory_find_network(&call->endpoint->directory, call->network);
   if (connection != NULL) {
     if (connection->runtime_owner != call->runtime_owner) return SALTS_EBUSY;
     flowie_net_connection_release(connection, call->status);
@@ -7096,13 +6424,8 @@ static int flowie_endpoint_consume(flowie_endpoint_t *endpoint, flowie_message_t
     }
   }
   bytes = msg->payload.len;
-  rc = flowie_io_budget_acquire(&endpoint->send_budget, bytes);
+  rc = flowie_reply_request_create(&endpoint->send_budget, bytes, &request);
   if (rc != SALTS_OK) return rc;
-  request = (flowie_reply_request_t *)calloc(1, sizeof(*request));
-  if (!request) {
-    (void)flowie_io_budget_release(&endpoint->send_budget, bytes);
-    return SALTS_ENOMEM;
-  }
   if (route) {
     request->route = *route;
     request->route.size = sizeof(request->route);
@@ -7118,33 +6441,10 @@ static int flowie_endpoint_consume(flowie_endpoint_t *endpoint, flowie_message_t
   request->broker_will = broker_will;
   if (!request->durable_replay && packet.type == FLOWIE_MQTT_PACKET_PUBLISH)
     request->protocol_version = protocol_version;
-  if (msg->buffer) {
-    const uintptr_t buffer_address = (uintptr_t)mem_buffer_const_data(msg->buffer);
-    const uintptr_t payload_address = (uintptr_t)msg->payload.data;
-    const size_t buffer_size = mem_buffer_used(msg->buffer);
-    if (payload_address >= buffer_address) {
-      const uintptr_t raw_offset = payload_address - buffer_address;
-      if (raw_offset <= SIZE_MAX) {
-        const size_t offset = (size_t)raw_offset;
-        if (offset <= buffer_size && bytes <= buffer_size - offset) {
-          request->packet_buffer = mem_buffer_retain(msg->buffer);
-          request->packet_offset = offset;
-          request->packet_size = bytes;
-        }
-      }
-    }
-  }
-  if (!request->packet_buffer) {
-    request->packet = tstr_new_len(msg->payload.data, bytes);
-  }
-  request->reserved_bytes = bytes;
-  if (!flowie_reply_packet_data(request)) {
-    mem_buffer_release(request->packet_buffer);
-    request->packet_buffer = NULL;
-    request->packet_offset = 0u;
-    free(request);
-    (void)flowie_io_budget_release(&endpoint->send_budget, bytes);
-    return SALTS_ENOMEM;
+  rc = flowie_reply_request_set_payload(request, msg->buffer, msg->payload.data, bytes);
+  if (rc != SALTS_OK) {
+    flowie_reply_request_release(request);
+    return rc;
   }
   rc = flowie_reply_enqueue(endpoint, request);
   if (rc == SALTS_OK) {
@@ -7178,9 +6478,8 @@ static int flowie_listener_start_call(void *arg) {
   int rc;
   if (!endpoint) return SALTS_EINVAL;
   if (flowie_endpoint_server(endpoint)->impl) return SALTS_EALREADY;
-  if (endpoint->max_connections > (SIZE_MAX - FLOWIE_PRIVATE_COROUTINE_AUXILIARY_HEADROOM) / 2u)
-    return SALTS_ERANGE;
-  io_capacity = endpoint->max_connections * 2u + FLOWIE_PRIVATE_COROUTINE_AUXILIARY_HEADROOM;
+  rc = flowie_private_coroutine_capacity(endpoint->max_connections, &io_capacity);
+  if (rc != SALTS_OK) return rc;
   command_target = flowie_next_power_of_two(io_capacity);
   if (command_target == 0u) return SALTS_ERANGE;
   completion_capacity = io_capacity < FLOWIE_NET_COMPLETION_BATCH_CAPACITY
@@ -7307,12 +6606,11 @@ static int flowie_listener_interrupt_call(void *arg) {
   if (endpoint->expiry_await_active)
     (void)coro_executor_await_complete(flowie_endpoint_execution(endpoint)->executor,
                                        endpoint->expiry_await, SALTS_ESHUTDOWN);
-  for (size_t i = 0u; i < vec_size(&endpoint->clients); ++i) {
-    flowie_endpoint_connection_t *const *connection =
-        (flowie_endpoint_connection_t *const *)vec_at_const(&endpoint->clients, i);
-    if (connection && *connection && (*connection)->cluster_await_active)
+  for (size_t i = 0u; i < flowie_directory_client_count(&endpoint->directory); ++i) {
+    flowie_endpoint_connection_t *connection = flowie_directory_client_at(&endpoint->directory, i);
+    if (connection && connection->cluster_await_active)
       (void)coro_executor_await_complete(flowie_endpoint_execution(endpoint)->executor,
-                                         (*connection)->cluster_await, SALTS_ESHUTDOWN);
+                                         connection->cluster_await, SALTS_ESHUTDOWN);
   }
   return SALTS_OK;
 }
@@ -7458,28 +6756,17 @@ static void flowie_endpoint_shutdown(void *ctx) {
     sync_mutex_destroy(&endpoint->send_queue_mutex);
     endpoint->send_queue_initialized = 0;
   }
+  for (size_t i = 0u; i < flowie_directory_client_count(&endpoint->directory); ++i) {
+    flowie_endpoint_connection_t *client = flowie_directory_client_at(&endpoint->directory, i);
+    if (!client) continue;
+    if (endpoint->cluster_enabled && !client->cluster_detached)
+      flowie_connection_cluster_detach(client);
+    flowie_client_destroy(client);
+  }
   if (endpoint->send_budget_initialized) {
     flowie_io_budget_destroy(&endpoint->send_budget);
     endpoint->send_budget_initialized = 0;
   }
-  for (size_t i = 0u; i < vec_size(&endpoint->clients); ++i) {
-    flowie_endpoint_connection_t **slot =
-        (flowie_endpoint_connection_t **)vec_at(&endpoint->clients, i);
-    if (slot && *slot) {
-      if (endpoint->cluster_enabled && !(*slot)->cluster_detached)
-        flowie_connection_cluster_detach(*slot);
-      flowie_connection_fail_reply_queue(*slot);
-      if ((*slot)->send_budget_initialized) flowie_io_budget_destroy(&(*slot)->send_budget);
-      if ((*slot)->send_queue_initialized) deque_destroy(&(*slot)->send_queue);
-      flowie_connection_topic_aliases_destroy(*slot);
-      flowie_connection_enhanced_auth_clear(*slot);
-      tstr_freep(&(*slot)->cluster_client_id);
-      tstr_freep(&(*slot)->mqtt_username);
-      tstr_freep(&(*slot)->proxy_tlvs);
-      free(*slot);
-    }
-  }
-  vec_destroy(&endpoint->clients);
   if (endpoint->subscription_index_initialized) {
     flowie_topic_index_destroy(&endpoint->subscription_topics);
     hash_map_destroy(&endpoint->subscription_filter_index);
@@ -7487,21 +6774,10 @@ static void flowie_endpoint_shutdown(void *ctx) {
     flowie_subscription_entries_destroy(&endpoint->subscription_index);
     endpoint->subscription_index_initialized = 0;
   }
-  flowie_retained_messages_destroy(endpoint);
-  if (endpoint->sessions_initialized) {
-    for (size_t i = 0u; i < vec_size(&endpoint->sessions); ++i) {
-      flowie_endpoint_session_t **slot =
-          (flowie_endpoint_session_t **)vec_at(&endpoint->sessions, i);
-      if (slot && *slot) flowie_session_destroy(*slot);
-    }
-    hash_map_destroy(&endpoint->session_index);
-    vec_destroy(&endpoint->sessions);
-    endpoint->sessions_initialized = 0;
-  }
-  if (endpoint->routes_initialized) {
-    hash_map_destroy(&endpoint->routes);
-    endpoint->routes_initialized = 0;
-  }
+  flowie_retained_store_destroy(&endpoint->retained);
+  for (size_t i = 0u; i < flowie_directory_session_count(&endpoint->directory); ++i)
+    flowie_session_destroy(flowie_directory_session_at(&endpoint->directory, i));
+  flowie_directory_destroy(&endpoint->directory);
   flowie_cluster_runtime_destroy(endpoint->cluster_runtime);
   endpoint->cluster_runtime = NULL;
   flowie_proxy_protocol_policy_destroy(endpoint->proxy_policy);
@@ -7629,7 +6905,7 @@ static int flowie_endpoint_restore_session_row(void *ctx, const flowie_protocol_
     if (rc != SALTS_OK) tstr_freep(&expired.key);
     goto fail;
   }
-  if (vec_size(&endpoint->sessions) >= endpoint->max_sessions) {
+  if (flowie_directory_session_count(&endpoint->directory) >= endpoint->max_sessions) {
     rc = SALTS_ENOSPC;
     goto fail;
   }
@@ -7709,18 +6985,8 @@ static int flowie_endpoint_restore_session_row(void *ctx, const flowie_protocol_
     if (session->will_deadline_ns == 0u) session->will_deadline_ns = 1u;
     session->will_session_generation = snapshot.session_generation;
   }
-  rc = flowie_stl_error(vec_push(&endpoint->sessions, &session));
-  if (rc == SALTS_OK)
-    rc = flowie_stl_error(hash_map_put(&endpoint->session_index, &session->client_id, &session));
-  if (rc != SALTS_OK) {
-    if (vec_size(&endpoint->sessions) != 0u) {
-      flowie_endpoint_session_t *const *last = (flowie_endpoint_session_t *const *)vec_at_const(
-          &endpoint->sessions, vec_size(&endpoint->sessions) - 1u);
-      if (last && *last == session)
-        (void)flowie_stl_error(vec_resize(&endpoint->sessions, vec_size(&endpoint->sessions) - 1u));
-    }
-    goto fail;
-  }
+  rc = flowie_directory_add_session(&endpoint->directory, session->client_id, session);
+  if (rc != SALTS_OK) goto fail;
   if (snapshot.session_id > endpoint->next_route_id) endpoint->next_route_id = snapshot.session_id;
   return SALTS_OK;
 fail:
@@ -7733,12 +6999,6 @@ static int flowie_endpoint_restore_retained_row(void *ctx,
                                                 const flowie_protocol_retained_row_t *row) {
   flowie_restore_context_t *context = (flowie_restore_context_t *)ctx;
   flowie_endpoint_t *endpoint;
-  flowie_retained_message_t retained;
-  flowie_mqtt_publish_packet_t publish = FLOWIE_MQTT_PUBLISH_PACKET_INIT;
-  size_t capacity;
-  size_t written = 0u;
-  size_t index;
-  vstr key;
   int rc;
   if (!context || !(endpoint = context->endpoint) || !row) return SALTS_EINVAL;
   if (row->expiry_at_epoch_seconds != 0u && context->now_epoch_seconds == 0u) return SALTS_EIO;
@@ -7754,50 +7014,7 @@ static int flowie_endpoint_restore_retained_row(void *ctx,
     if (rc != SALTS_OK) tstr_freep(&expired.key);
     return rc;
   }
-  if (vec_size(&endpoint->retained_messages) >= endpoint->max_retained_messages)
-    return SALTS_ENOSPC;
-  if (row->topic.size > SIZE_MAX - row->properties.size ||
-      row->topic.size + row->properties.size > SIZE_MAX - row->payload.size ||
-      row->topic.size + row->properties.size + row->payload.size > SIZE_MAX - 16u)
-    return SALTS_ERANGE;
-  capacity = 16u + row->topic.size + row->properties.size + row->payload.size;
-  memset(&retained, 0, sizeof(retained));
-  retained.topic = tstr_new_len(row->topic.data, row->topic.size);
-  retained.packet = tstr_new_len(NULL, capacity);
-  if (!retained.topic || !retained.packet) {
-    rc = SALTS_ENOMEM;
-    goto fail;
-  }
-  publish.version = row->mqtt_version;
-  publish.qos = row->qos;
-  publish.retain = 1u;
-  publish.packet_id = row->qos == 0u ? 0u : 1u;
-  publish.topic = row->topic;
-  publish.properties = row->properties;
-  publish.payload = row->payload;
-  rc = flowie_mqtt_publish_packet_encode(&publish, (uint8_t *)retained.packet, capacity, &written);
-  if (rc != FLOWIE_MQTT_PARSE_OK || !tstr_set_len_checked(retained.packet, written)) {
-    rc = SALTS_EPROTO;
-    goto fail;
-  }
-  retained.version = row->mqtt_version;
-  retained.publisher_session_id = row->publisher_session_id;
-  retained.expiry_at_epoch_seconds = row->expiry_at_epoch_seconds;
-  retained.revision = row->revision;
-  rc = flowie_stl_error(vec_push(&endpoint->retained_messages, &retained));
-  if (rc != SALTS_OK) goto fail;
-  index = vec_size(&endpoint->retained_messages) - 1u;
-  key = tstr_to_v(retained.topic);
-  rc = flowie_stl_error(hash_map_put(&endpoint->retained_index, &key, &index));
-  if (rc != SALTS_OK) {
-    (void)flowie_stl_error(vec_resize(&endpoint->retained_messages, index));
-    goto fail;
-  }
-  return SALTS_OK;
-fail:
-  tstr_freep(&retained.topic);
-  tstr_freep(&retained.packet);
-  return rc;
+  return flowie_retained_store_restore(&endpoint->retained, row);
 }
 
 static int flowie_endpoint_restore_sessions(flowie_endpoint_t *endpoint) {
@@ -7827,9 +7044,7 @@ static int flowie_endpoint_restore_sessions(flowie_endpoint_t *endpoint) {
   }
   if (rc == SALTS_OK) rc = flowie_subscription_index_rebuild(endpoint);
   if (rc == SALTS_OK) {
-    atomic_store_explicit(&endpoint->sessions_current, vec_size(&endpoint->sessions),
-                          memory_order_release);
-    atomic_store_explicit(&endpoint->retained_current, vec_size(&endpoint->retained_messages),
+    atomic_store_explicit(&endpoint->sessions_current, flowie_directory_session_count(&endpoint->directory),
                           memory_order_release);
   }
   flowie_expired_records_destroy(&context.expired);
@@ -7848,6 +7063,11 @@ static int flowie_register_endpoint_internal(
   if (!name || name[0] == '\0' || !execution || !out) return SALTS_EINVAL;
   rc = flowie_endpoint_config_validate(config);
   if (rc != SALTS_OK) return rc;
+  const uint32_t max_connections =
+      config->max_connections ? config->max_connections : FLOWIE_DEFAULT_MAX_CONNECTIONS;
+  const size_t send_hwm_bytes =
+      config->send_hwm_bytes ? config->send_hwm_bytes : FLOWIE_DEFAULT_SEND_HWM_BYTES;
+  if (send_hwm_bytes > SIZE_MAX / max_connections) return SALTS_ERANGE;
   if (security) {
     rc = flowie_endpoint_security_binding_validate(config, security);
     if (rc != SALTS_OK) return rc;
@@ -7899,8 +7119,7 @@ static int flowie_register_endpoint_internal(
                                                       : (config->transport == FLOWIE_TRANSPORT_UDP
                                                              ? CNET_DATAGRAM_MAX_PAYLOAD_BYTES
                                                              : FLOWIE_DEFAULT_MAX_PACKET_SIZE);
-  endpoint->max_connections =
-      config->max_connections ? config->max_connections : FLOWIE_DEFAULT_MAX_CONNECTIONS;
+  endpoint->max_connections = max_connections;
   endpoint->manage_sessions = config->manage_sessions;
   if (security) {
     endpoint->security_enabled = 1;
@@ -7923,8 +7142,6 @@ static int flowie_register_endpoint_internal(
     endpoint->cluster_binding.size = sizeof(endpoint->cluster_binding);
   }
   endpoint->max_sessions = config->max_sessions ? config->max_sessions : endpoint->max_connections;
-  endpoint->max_retained_messages =
-      config->max_retained_messages ? config->max_retained_messages : endpoint->max_sessions;
   endpoint->max_subscriptions_per_session = config->max_subscriptions_per_session
                                                 ? config->max_subscriptions_per_session
                                                 : FLOWIE_DEFAULT_MAX_SUBSCRIPTIONS_PER_SESSION;
@@ -7932,8 +7149,7 @@ static int flowie_register_endpoint_internal(
                                            ? config->max_inflight_per_session
                                            : FLOWIE_DEFAULT_MAX_INFLIGHT_PER_SESSION;
   endpoint->topic_alias_maximum = config->topic_alias_maximum;
-  endpoint->send_hwm_bytes =
-      config->send_hwm_bytes ? config->send_hwm_bytes : FLOWIE_DEFAULT_SEND_HWM_BYTES;
+  endpoint->send_hwm_bytes = send_hwm_bytes;
   endpoint->slow_subscriber_policy =
       config->slow_subscriber_policy == FLOWIE_SLOW_SUBSCRIBER_POLICY_UNSPECIFIED
           ? FLOWIE_SLOW_SUBSCRIBER_DISCONNECT
@@ -7972,12 +7188,13 @@ static int flowie_register_endpoint_internal(
   atomic_init(&endpoint->last_management_status, SALTS_OK);
   atomic_init(&endpoint->generation, 1u);
   atomic_init(&endpoint->sessions_current, 0u);
-  atomic_init(&endpoint->retained_current, 0u);
   atomic_init(&endpoint->slow_subscriber_disconnects, 0u);
   atomic_init(&endpoint->fanout_skipped_size_limited, 0u);
   atomic_init(&endpoint->fanout_skipped_offline, 0u);
   atomic_init(&endpoint->fanout_skipped_offline_full, 0u);
   atomic_init(&endpoint->fanout_skipped_expired, 0u);
+  atomic_init(&endpoint->deliveries_expired, 0u);
+  atomic_init(&endpoint->delivery_store_failures, 0u);
   atomic_init(&endpoint->subscription_index_rebuilds, 0u);
   rc = flowie_allocate_endpoint_instance_id(&endpoint->instance_id);
   if (rc != SALTS_OK) {
@@ -7991,29 +7208,17 @@ static int flowie_register_endpoint_internal(
   }
   if (!endpoint->host || !endpoint->path || !endpoint->tls_client_ca_file ||
       (endpoint->security_enabled &&
-       (!endpoint->security_realm_channel || !endpoint->security_auth_method)) ||
-      flowie_stl_error(vec_init_bytes(&endpoint->clients, sizeof(flowie_endpoint_connection_t *),
-                                      _Alignof(flowie_endpoint_connection_t *), SIZE_MAX)) !=
-          SALTS_OK) {
+       (!endpoint->security_realm_channel || !endpoint->security_auth_method))) {
     flowie_endpoint_shutdown(endpoint);
     return SALTS_ENOMEM;
   }
-  if (flowie_stl_error(hash_map_init_bytes(
-          &endpoint->routes, sizeof(uint64_t), _Alignof(uint64_t),
-          sizeof(flowie_endpoint_connection_t *), _Alignof(flowie_endpoint_connection_t *),
-          endpoint->max_connections, hash_bytes, hash_key_equal, NULL)) != SALTS_OK) {
+  rc = flowie_directory_init(&endpoint->directory, endpoint->max_connections,
+                            endpoint->manage_sessions ? endpoint->max_sessions : 0u);
+  if (rc != SALTS_OK) {
     flowie_endpoint_shutdown(endpoint);
-    return SALTS_ENOMEM;
+    return rc;
   }
-  endpoint->routes_initialized = 1;
   if (endpoint->manage_sessions) {
-    if (flowie_stl_error(vec_init_bytes(&endpoint->sessions, sizeof(flowie_endpoint_session_t *),
-                                        _Alignof(flowie_endpoint_session_t *), SIZE_MAX)) !=
-        SALTS_OK) {
-      flowie_endpoint_shutdown(endpoint);
-      return SALTS_ENOMEM;
-    }
-    endpoint->sessions_initialized = 1;
     if (flowie_stl_error(
             vec_init_bytes(&endpoint->subscription_index, sizeof(flowie_subscription_entry_t),
                            _Alignof(flowie_subscription_entry_t), SIZE_MAX)) != SALTS_OK) {
@@ -8028,8 +7233,8 @@ static int flowie_register_endpoint_internal(
     }
     if (flowie_stl_error(hash_map_init_bytes(&endpoint->subscription_filter_index, sizeof(vstr),
                                              _Alignof(vstr), sizeof(size_t), _Alignof(size_t),
-                                             SIZE_MAX, flowie_session_key_hash,
-                                             flowie_session_key_equal, NULL)) != SALTS_OK) {
+                                             SIZE_MAX, flowie_directory_key_hash,
+                                             flowie_directory_key_equal, NULL)) != SALTS_OK) {
       flowie_endpoint_shutdown(endpoint);
       return SALTS_ENOMEM;
     }
@@ -8038,37 +7243,12 @@ static int flowie_register_endpoint_internal(
       flowie_endpoint_shutdown(endpoint);
       return SALTS_ENOMEM;
     }
-    if (flowie_stl_error(
-            vec_init_bytes(&endpoint->retained_messages, sizeof(flowie_retained_message_t),
-                           _Alignof(flowie_retained_message_t), SIZE_MAX)) != SALTS_OK) {
+    const size_t retained_limit =
+        config->max_retained_messages ? config->max_retained_messages : endpoint->max_sessions;
+    rc = flowie_retained_store_init(&endpoint->retained, retained_limit, endpoint->protocol_repository);
+    if (rc != SALTS_OK) {
       flowie_endpoint_shutdown(endpoint);
-      return SALTS_ENOMEM;
-    }
-    if (flowie_stl_error(hash_map_init_bytes(&endpoint->retained_index, sizeof(vstr),
-                                             _Alignof(vstr), sizeof(size_t), _Alignof(size_t),
-                                             SIZE_MAX, flowie_session_key_hash,
-                                             flowie_session_key_equal, NULL)) != SALTS_OK) {
-      vec_destroy(&endpoint->retained_messages);
-      flowie_endpoint_shutdown(endpoint);
-      return SALTS_ENOMEM;
-    }
-    endpoint->retained_initialized = 1;
-    if (flowie_stl_error(hash_map_init_bytes(
-            &endpoint->session_index, sizeof(vstr), _Alignof(vstr),
-            sizeof(flowie_endpoint_session_t *), _Alignof(flowie_endpoint_session_t *), SIZE_MAX,
-            flowie_session_key_hash, flowie_session_key_equal, NULL)) != SALTS_OK) {
-      flowie_endpoint_shutdown(endpoint);
-      return SALTS_ENOMEM;
-    }
-    if (flowie_stl_error(vec_reserve(&endpoint->sessions, endpoint->max_sessions)) != SALTS_OK ||
-        flowie_stl_error(hash_map_reserve(&endpoint->session_index, endpoint->max_sessions)) !=
-            SALTS_OK ||
-        flowie_stl_error(vec_reserve(&endpoint->retained_messages,
-                                     endpoint->max_retained_messages)) != SALTS_OK ||
-        flowie_stl_error(hash_map_reserve(&endpoint->retained_index,
-                                          endpoint->max_retained_messages)) != SALTS_OK) {
-      flowie_endpoint_shutdown(endpoint);
-      return SALTS_ENOMEM;
+      return rc;
     }
     if (endpoint->persistence_enabled) {
       rc = flowie_endpoint_restore_sessions(endpoint);
@@ -8089,11 +7269,7 @@ static int flowie_register_endpoint_internal(
   sync_mutex_init(&endpoint->send_queue_mutex);
   endpoint->send_queue_initialized = 1;
   {
-    const size_t aggregate_hwm =
-        endpoint->send_hwm_bytes != 0u &&
-                endpoint->max_connections > SIZE_MAX / endpoint->send_hwm_bytes
-            ? SIZE_MAX
-            : endpoint->send_hwm_bytes * endpoint->max_connections;
+    const size_t aggregate_hwm = send_hwm_bytes * max_connections;
     const flowie_io_budget_config_t budget_config = {0u, aggregate_hwm, FLOWIE_IO_ADMISSION_FAIL, 0u};
     rc = flowie_io_budget_init(&endpoint->send_budget, &budget_config);
     if (rc != SALTS_OK) {
@@ -8210,6 +7386,10 @@ FLOWIE_C_API int flowie_endpoint_core_snapshot(flowie_endpoint_core_t *core,
       &endpoint->fanout_skipped_offline_full, memory_order_acquire);
   out->fanout_skipped_expired =
       (uint64_t)atomic_load_explicit(&endpoint->fanout_skipped_expired, memory_order_acquire);
+  out->deliveries_expired =
+      (uint64_t)atomic_load_explicit(&endpoint->deliveries_expired, memory_order_acquire);
+  out->delivery_store_failures =
+      (uint64_t)atomic_load_explicit(&endpoint->delivery_store_failures, memory_order_acquire);
   return SALTS_OK;
 }
 

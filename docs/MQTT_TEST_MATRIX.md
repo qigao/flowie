@@ -153,6 +153,7 @@ CONNACK reason，否则关闭；已建连 MQTT 5 协议错误在规范允许时�
 | MQTT-OWNER-010 | MED | `[🪟][🐧]` | overlapping filters、Subscription Identifier、No Local、`$SYS` 边界组合 | 每 session 的投递、QoS 合并和 identifier 列表精确 | subscription index 为权威；每例独立 session 集合 | `mqtt-fast` / 30 s |
 | MQTT-OWNER-011 | MED | `[🪟][🐧]` | Message Expiry 跨 Queue 等待、session offline 和重启边界 | 过期消息不投递；剩余 expiry 单调减少 | record timestamp/expiry 为权威；使用可控时钟 | `mqtt-persistence` / 90 s |
 | MQTT-OWNER-012 | MED | `[🪟][🐧]` | MQTT 3.1/3.1.1 publisher 向 MQTT 5 subscriber 发布，反向再测一次 | 5 -> 3.x 去 property；3.x -> 5 有空 property block；payload 不变 | 每个 subscriber negotiated version 为权威 | `mqtt-fast` / 30 s |
+| MQTT-OWNER-013 | HIGH | `[🪟][🐧]` | 满额会话中入站 QoS 2 与出站 QoS 1 使用同一 Packet ID，保存 FSES 后恢复并重传 | 仅返回 PUBREC，两方向可独立完成。同方向重复 ID 仍拒绝 | `test_flowie_endpoint` 对照 B04 的 FSES 1.3 固定样本并检查字节一致性 | `mqtt-fast` / 20 s |
 
 ## C. 真实传输与生命周期
 
@@ -262,6 +263,25 @@ P50/P95/P99、失败率、进程内存、线程/句柄数和 backend retry 次�
 | MQTT-ENDURANCE-005 | HIGH | `[🪟][🐧]` | 单 broker 实例；异常断开后在 Will Delay 内以同 Client ID 重连；另一个连接设置 Will Delay 大于零且 Session Expiry=0 | 重连取消第一个 Will；第二个 Will 因 session 先 expiry 立即且仅发布一次 | pending Will/session deadline 为事实源；1.2 s 有界观察；drain 后 connection/inflight/queue 为零 | `mqtt-endurance;mqtt-persistence` / 2 个 Will 竞争 |
 | MQTT-ENDURANCE-006 | HIGH | `[🪟][🐧]` | 单 broker 实例；exact、`+`、`#` 与双成员 shared group 并存，exact 在固定轮次 unsubscribe/resubscribe，topic A/B 交替发布 | exact 仅收到 4 个 active+A 交集；`+`/`#` 各收到全部 16 条；每条 shared publication 恰有一个成员收到 | subscription index 为路由事实源；每轮同步 ACK 与负交付观察；drain 后 connection/inflight/queue/session 为零 | `mqtt-endurance;mqtt-persistence` / 16 轮 |
 | MQTT-ENDURANCE-007 | HIGH | `[🪟][🐧]` | 单 broker 实例同时保留未 PUBREC 的 QoS 2、离线 QoS 1、未 PUBACK inflight 和 delayed Will，再直接 stop | stop 在 3 s 上界内成功；不死锁、不依赖客户端补 ACK；connection/inflight/queue 为零 | task admission、session store 与 Salts executor 共同遵守 drain 协议；4 个持久 session 事实保留 | `mqtt-endurance;mqtt-persistence` / 4 类 admitted state |
+| MQTT-ENDURANCE-008 | MED | `[🪟][🐧]` | MQTT 5 小包长上限、离线与离线满额、发布立即过期 | 超长 2、离线 3、离线满额 2、发布过期 1、投递过期 0 | 健康连接继续接收，停止后检查 Core 快照 | `mqtt-endurance;mqtt-persistence` |
+| MQTT-ENDURANCE-009 | HIGH | `[🪟][🐧]` | SQLite 持久会话，两个订阅者仅一方携带标识符 1，端点上限 1024 字节 | 满长 PUBLISH 仅跳过扩展后超长的副本，缩短 2 字节后双方均收到，三条连接存活 | 满长 QoS 报文连同会话键能写入仓库 | `mqtt-endurance;mqtt-persistence` / QoS 0、1、2 |
+| MQTT-ENDURANCE-010 | HIGH | `[🪟][🐧]` | SQLite，两个在线副本合计超过 1024 字节发送预算，另有一个离线会话 | 发布者断开，三个会话均无新投递，Packet ID 未推进 | 查询会话行并分别恢复会话，检查无意外重放 | `mqtt-endurance;mqtt-persistence` / QoS 1 |
+| MQTT-ENDURANCE-011 | MED | `[🪟][🐧]` | SQLite，保留消息和重连重放超过客户端包长，另有一份离线投递过期 | 超长 2、投递过期 1、发布过期 0，后续小包正常 | 对照重连前后快照与实收消息 | `mqtt-endurance;mqtt-persistence` / QoS 1 |
+| MQTT-ENDURANCE-012 | HIGH | `[🪟][🐧]` | SQLite，离线会话同时命中普通和共享订阅，仅一个 inflight 槽位 | 每轮仅重放一份，另一份计为离线满额 | 首轮确认后下一轮可复用同一槽位 | `mqtt-endurance;mqtt-persistence` / 2 轮 |
+| MQTT-ENDURANCE-013 | HIGH | `[🪟][🐧]` | SQLite 触发器拒绝同批第二份写入，两个在线持久会话 | 整批失败计一次，两份投递及 Packet ID 同时回滚，重连无误投 | 直接查询仓库，解除故障后验证两个会话仍能接收新消息 | `mqtt-endurance;mqtt-persistence` / QoS 1 |
+| MQTT-ENDURANCE-014 | HIGH | `[🪟][🐧]` | SQLite，同一离线会话已有投递，双重匹配的第二次更新发生版本冲突 | 整批失败计一次，前一条投递保留，失败批次无重放，下一批两个副本都能接收 | 检查多次更新同一会话时的撤销顺序及重连内容 | `mqtt-endurance;mqtt-persistence` / QoS 1 |
+| MQTT-ENDURANCE-015 | HIGH | `[🪟][🐧]` | SQLite，先发三条 QoS 1，仅确认第一条再恢复会话 | 第二条先于第三条重放，两条均保留原 Packet ID 并设置 DUP | PUBACK 后等待 PINGRESP 再断开 | `mqtt-endurance;mqtt-persistence` |
+| MQTT-ENDURANCE-016 | MED | `[🪟][🐧]` | MQTT 3.1、3.1.1 和 5 发布者，MQTT 5 订阅者的两个匹配过滤器使用相同标识符 | 从单个过滤器扩展为两个时，同一份 PUBLISH 中的标识符从一个增为两个 | 逐字节核对属性列表 | `mqtt-endurance;mqtt-persistence` |
+| MQTT-ENDURANCE-017 | HIGH | `[🪟][🐧]` | SQLite，同一会话唯一槽位已有出站投递，客户端同时发布 QoS 1 和 2 | PUBACK 和 PUBREC 都返回 0x97，确认出站投递后可正常发布 | 同一连接检查报文类型、Packet ID 和原因码 | `mqtt-endurance;mqtt-persistence` |
+| MQTT-ENDURANCE-018 | HIGH | `[🪟][🐧]` | 内存与 SQLite 分别验证纯 QoS 0 后向三个订阅者投递 QoS 1、0、2 | QoS 0 不消耗 Packet ID。提交后断开 QoS 1 对端，QoS 2 仍可完成，重连后 QoS 1 按原 ID 重放 | 逐份核对主题、载荷、DUP、ID 和握手 | `mqtt-endurance;mqtt-persistence` |
+| MQTT-ENDURANCE-019 | HIGH | `[🪟][🐧]` | SQLite，订阅后重放一条保留消息，再发布一条实时消息 | 第一份设置 RETAIN 且 ID 为 1，第二份清除 RETAIN 且 ID 为 2 | 同一订阅者逐份确认 | `mqtt-endurance;mqtt-persistence` |
+| MQTT-ENDURANCE-020 | HIGH | `[🪟][🐧]` | SQLite，旧连接持有唯一未确认 QoS 1 投递，另一连接用同一 Client ID 接管 | 旧连接收到 0x8e，新连接按原 ID 和 DUP 重放。PUBACK 后再次投递成功 | 核对 PINGRESP、会话数、连接和发送预算排空 | `mqtt-endurance;mqtt-persistence` |
+| MQTT-ENDURANCE-021 | HIGH | `[🪟][🐧]` | SQLite 会话访问占用存储线程，端点取出离线 QoS 1 扇出后并发停止 | 停止完成时队列、连接和端点发送用量排空，重建端点后仅收到一份原消息 | 等待 CLOSING 后释放存储线程，恢复会话并核对 PUBACK 与 PINGRESP | `mqtt-endurance;mqtt-persistence` |
+| MQTT-ENDURANCE-022 | MED | `[🪟][🐧]` | MQTT 5 订阅者给精确过滤器设置 No Local，再增加普通的重叠通配过滤器 | 自发消息先不回送，增加通配订阅后仅回送一份 QoS 0。其他发布者的匹配合并成一份 QoS 1 | 检查来源、负载、QoS 与 PINGRESP | `mqtt-endurance;mqtt-persistence` |
+| MQTT-ENDURANCE-023 | HIGH | `[🪟][🐧]` | SQLite 恢复后比较 Retain Handling 0、1、2 | 只向符合要求的订阅重放，原 300 秒寿命重放时最多剩 120 秒 | 检查属性、RETAIN 和重复订阅 | `mqtt-endurance;mqtt-persistence` |
+| MQTT-ENDURANCE-024 | HIGH | `[🪟][🐧]` | 保留消息已提交，SQLite 拒绝实时投递 | 旧会话恢复后无实时副本，新的订阅者收到保留消息 | 核对失败计数并重建端点 | `mqtt-endurance;mqtt-persistence` |
+| MQTT-ENDURANCE-025 | HIGH | `[🪟][🐧]` | 删除首个保留主题，替换换入槽位的记录，再拒绝一次替换 | 只重放上次提交的值 | 通配订阅检查主题和负载 | `mqtt-endurance;mqtt-persistence` |
+| MQTT-ENDURANCE-026 | HIGH | `[🪟][🐧]` | 同一 SQLite 文件连续三次打开，先确认保留值并留下未确认的实时副本 | 原会话收到同号 DUP，新会话收到 RETAIN，确认后再次重启无重复 | 每次排空并关闭仓库，检查投递存储失败计数 | `mqtt-endurance;mqtt-persistence` |
 | MQTT-SOAK-001 | MED | `[🪟][🐧][scheduled]` | reconnect storm + 相同/不同 client ID takeover | 无死锁/UAF；拒绝明确；结束后 connection/session 数符合 expiry | owner counters；停止后等待 drain | `mqtt-soak` / 30 min |
 | MQTT-SOAK-002 | MED | `[🪟][🐧][scheduled]` | 100k subscription add/remove 与并发 publish | topic index 结果正确，延迟无持续增长 | subscription owner；结束删除 sessions | `mqtt-soak` / 30 min |
 | MQTT-SOAK-003 | HIGH | `[🪟][🐧][scheduled]` | 一个慢 subscriber + 多个正常 subscriber，填满 send HWM | 慢连接被隔离/拒绝，正常连接持续前进，无无界内存 | per-connection Queue/HWM；内存回基线 | `mqtt-soak` / 30 min |
@@ -272,6 +292,13 @@ P50/P95/P99、失败率、进程内存、线程/句柄数和 backend retry 次�
 默认资源验收：warm-up 后 RSS 不持续单调增长；停止并完成 allocator/backend 延迟释放后，Flowie 自有
 allocation、连接、session、route、pending command 和 CNet handle 回到 fixture 基线。具体数值阈值需先
 由稳定 CI 主机建立 10 次基线，再以中位数和离散度固化，不能在代码中猜一个通用绝对值。
+
+[扇出基准](../flowie/core/tests/benchmark_flowie_mqtt_fanout.c) 由 `benchmark` 预设单独注册，
+使用和 Endurance 相同的[回环端点](../flowie/core/tests/test_mqtt_broker.h)。单订阅者分别走内存和
+文件 SQLite，内存还覆盖 32 路扇出和一快一慢两个订阅者。慢端每四条发布才读取并确认，末批按实际条数排空。
+用 `FLOWIE_BENCH_MESSAGES` 指定每场发布数，范围 1–10000，默认 1000，另预热 64 条。
+`FANOUT_METRIC` 仅在逐条校验并排空后输出。进程高水位跨用例累积，内存对照需分别启动进程。
+[实测与步骤](BROKER_CPP17_TODO.md#扇出基准)记录窗口、计时边界和样本量。
 
 ## I. 发布门禁与执行顺序
 
@@ -295,6 +322,59 @@ P0 完成标准不是用例文件存在，而是：所有 HIGH ID 有独立可�
 本地 flowie/transport 使用真实 socket；standalone ORM fault contract 与 TurboRaft replay contract 均通过；错误路径的
 wire、owner 和持久化三类断言同时成立。
 
+## 多日订单与退款回放
+
+**HIGH**　[服务端测试](../flowie/server/tests/test_flowie_server_runtime.c) 中的
+`reconciles multi-day orders` 使用签名包、真实 RulesForge worker、MQTT TLS、
+HTTPS 身份认证和 mTLS 接收端。仅在 `rulesforge-live` 和 `rulesforge-redis` 中注册。
+[数据与预期结果](../flowie/server/tests/rulesforge_orders.h)按天生成，使用固定的七日金额表。
+
+每天以 UTC 23:59:59.950 为起点，首日从 2023-12-31 开始。每批先向禁止的主题发一条
+QoS 1 消息，要求收到 `0x87`。将同一订单发往允许的主题后必须正常入队。
+订单 A、B、C、D 的事件偏移分别为 0、40、99、199 ms，到达顺序为 C、A、D、B。
+四笔订单和六条水位线交替使用 QoS 1、2，每天交换起始 QoS。每满 31 天，
+在下一批开始前断开并恢复同一持久会话，要求 `Session Present=1`。
+
+每次推进水位线 `t`，测试独立求和 `(t - 100 ms, t]` 内的订单，金额使用 0.25 的整数倍。
+退款以负数计。价格为窗口金额加 5，严格大于 30 才输出 `high`，否则输出 `normal`。
+首日 A、B、C、D 分别为 10、15、0.25、25，预期如下。
+
+| 水位偏移 | 窗口内订单 | 价格 | 输出 |
+| ---: | --- | ---: | --- |
+| 0 ms | A | 15 | normal |
+| 40 ms | A、B | 30 | normal |
+| 99 ms | A、B、C | 30.25 | high |
+| 100 ms | B、C | 20.25 | normal |
+| 140 ms | C | 5.25 | normal |
+| 199 ms | D | 30 | normal |
+
+每周第三天在 99 ms 水位返回一次 HTTP 503，其他投递返回 202。逐日检查请求顺序、
+证书指纹、Domain、发布摘要、代次、目标和正文，拒收后后续投递必须继续。
+接收端按请求序号独占槽位，复制非空投递标识。当天结果对齐后才发下一批，
+关闭服务和接收端后检查所有标识互异，最多保留 21,960 个。SQLite 还要按序号逐行比对
+保留的主题、原始消息、处理状态、投递标识、正文和 HTTP 状态。Redis 分支验证外部可见的
+投递和顺序，队列内部状态由 [Redis 用例](../flowie/control/tests/test_flowie_control_release_redis.c)单独验证。
+
+按[队列联调步骤](CONTROL_GUIDE.md#选择处理队列的存储)设置环境并构建两套预设后，可单独运行长回放。
+`FLOWIE_TEST_RULESFORGE_DAYS` 默认为 7，只接受 1 到 3,660 的十进制整数。
+
+```sh
+set -eu
+export FLOWIE_TEST_RULESFORGE_DAYS=1096
+build/rf/live/bin/test_flowie_server_runtime --filter "reconciles multi-day"
+build/rf/redis/bin/test_flowie_server_runtime --filter "reconciles multi-day"
+```
+
+| 业务日数 | 入队 | ACL 拒绝 | HTTP 202 | HTTP 503 | 恢复会话 | SQLite 保留序号 |
+| ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 7 | 70 | 7 | 41 | 1 | 0 | 1–70 |
+| 366 | 3,660 | 366 | 2,144 | 52 | 11 | 1–3,660 |
+| 1,096 | 10,960 | 1,096 | 6,419 | 157 | 35 | 2,769–10,960 |
+
+日数为 `N` 时，共发布 `11N` 条，入队 `10N` 条，投递 `6N` 次，
+其中 `floor((N + 4) / 7)` 次返回 503。第 820 天超过 8,192 条历史上限。
+每个场景仅启动一次服务。跨业务日回放不能证明进程长期运行无泄漏、主机掉电可恢复或跨区域网络稳定。
+
 ## 与现有测试的映射
 
 以下映射记录当前直接证据，后续扩展继续复用相同 fixture，避免复制同一 happy path：
@@ -311,12 +391,15 @@ wire、owner 和持久化三类断言同时成立。
 - standalone CONNECT commit 失败、无脏 session 重试、丢失 CONNACK 后重建恢复已在
   `flowie/core/tests/test_flowie_protocol_repository.c` 覆盖；QoS checkpoint、CAS、丢失 commit reply、损坏记录、
   expiry revision fencing 和二进制边界已经进入统一 trace。
-- `flowie/core/tests/test_flowie_mqtt_endurance.c` 保留单实例路由 churn、shared-group 单交付和
-  shutdown 收敛场景的源码。当前 core 清单 尚未注册该测试。
+- [单实例 Endurance](../flowie/core/tests/test_flowie_mqtt_endurance.c) 已在 Core 注册，覆盖路由变更、
+  shared-group 单交付、关闭收敛和 SQLite 会话恢复。
+  [会话索引测试](../flowie/core/tests/test_flowie_session_delivery_index.c) 验证过期清理后的顺序、
+  Packet ID 索引及双向额度用满后的快照恢复。
 - `flowie/cluster/tests/test_flowie_cluster_raft_store.c` 验证 term/vote、日志与快照恢复；
   `flowie/cluster/tests/test_flowie_cluster_state_machine.c` 验证 owner/PUBLISH 数据只在 commit 后应用。
-- Client 本地功能和可选公网 smoke 见 [client Slate 注册](../flowie/client/tests/module.json)。
-  发布兼容性验证使用固定 broker。
+- [Client 本地传输测试](../flowie/client/tests/test_flowie_mqtt_client_transport.c) 验证入站 QoS 2 去重、
+  出站 QoS 1/2 各阶段恢复、别名处理、重连上限和 TCP/WS 保活。
+  可选公网测试见 [client Slate 注册](../flowie/client/tests/module.json)。发布兼容性验证使用固定 Broker。
 
 新增 Slate target 时，先沿用相邻 `module.json`、TinyTest fixture 和 CNet helper。只有 failure
 domain 不同或需要 sanitizer/live backend 时才拆 executable。测试文件、证书、corpus 与 runner 都归属

@@ -16,11 +16,12 @@
       "when": {"os": ["windows", "linux", "macos"]},
       "kind": "executable",
       "sources": {
-        "files": ["test_flowie_core.c"]
+        "files": ["test_flowie_core.c", "../src/endpoint_directory.cpp", "../src/reply_request.cpp"]
       },
       "private": {
-        "deps": ["flowie_core_test_deps", "flowie_transport", "flowie_connection", "cmeta_cflow"],
-        "includeDirs": ["$root/flowie/core/src"]
+        "deps": ["flowie_core_test_deps", "flowie_transport", "flowie_connection", "cmeta_cflow",
+                 "cmeta_cstl", "flowie_protocol", "salts"],
+        "includeDirs": ["$root/flowie/core/src", "$root/flowie/detail"]
       },
       "test": {
         "labels": ["flowie", "flowie-release", "mqtt-fast"]
@@ -75,10 +76,10 @@
       "when": {"os": ["windows", "linux", "macos"]},
       "kind": "executable",
       "sources": {
-        "files": ["test_flowie_session_delivery_index.c"]
+        "files": ["test_flowie_session_delivery_index.c", "../src/fanout_batch.cpp"]
       },
       "private": {
-        "deps": ["flowie_core_test_deps", "salts", "cmeta_cflow"],
+        "deps": ["flowie_core_test_deps", "flowie_protocol", "salts", "cmeta_cflow"],
         "includeDirs": ["$root/flowie/core/src"]
       },
       "test": {
@@ -110,6 +111,31 @@
         "timeout": 120
       }
     },
+    "benchmark_flowie_mqtt_fanout": {
+      "when": {"config": "benchmark", "os": ["windows", "linux", "macos"]},
+      "kind": "executable",
+      "sources": {
+        "files": ["benchmark_flowie_mqtt_fanout.c"]
+      },
+      "private": {
+        "deps": ["flowie_core_test_deps", "flowie_protocol", "cnet", "cmeta_cflow", "flowie_orm_flow"],
+        "includeDirs": ["../src", "$root/flowie/transport/src", "$root/tests/support"]
+      },
+      "variants": [
+        {
+          "when": {
+            "os": "windows"
+          },
+          "private": {
+            "libs": ["ws2_32", "psapi"]
+          }
+        }
+      ],
+      "test": {
+        "labels": ["benchmark", "flowie", "mqtt", "fanout"],
+        "timeout": 300
+      }
+    },
     "test_flowie_mqtt_endurance": {
       "when": {"os": ["windows", "linux", "macos"]},
       "kind": "executable",
@@ -117,7 +143,7 @@
         "files": ["test_flowie_mqtt_endurance.c"]
       },
       "private": {
-        "deps": ["flowie_core_test_deps", "flowie_protocol", "cnet", "cmeta_cflow"],
+        "deps": ["flowie_core_test_deps", "flowie_protocol", "cnet", "cmeta_cflow", "flowie_orm_flow"],
         "includeDirs": ["../src", "$root/flowie/transport/src", "$root/tests/support"]
       },
       "variants": [

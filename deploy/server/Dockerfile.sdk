@@ -123,6 +123,7 @@ COPY --from=builder /runtime/ /
 COPY --chmod=0755 deploy/server/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 COPY --chmod=0755 deploy/server/flowie-control-entrypoint.sh /usr/local/bin/flowie-control-entrypoint
 COPY --chmod=0755 deploy/server/flowie-combined-entrypoint.sh /usr/local/bin/flowie-combined-entrypoint
+COPY --chmod=0755 deploy/server/flowie-rulesforge-worker.sh /usr/local/bin/flowie-rulesforge-worker
 COPY --chmod=0755 deploy/server/healthcheck.sh /usr/local/bin/flowie-healthcheck
 RUN set -eu; ldconfig; for executable in flowie_server flowie-control flowie-control-data; do \
       ldd "/usr/local/bin/$executable" > "/usr/share/doc/flowie/$executable-runtime.ldd"; \

@@ -159,6 +159,27 @@ def check_rulesforge_producer(manifest, version, profile, rid):
         raise ValueError('RulesForge producer does not qualify the selected SDK')
 
 
+def release_cache_path(directory, name, item):
+    # Reissued SDKs may retain the same tag and filename. The prefix isolates
+    # cache entries. Archive and installation checks still use the full digest.
+    digest = item['digest'].removeprefix('sha256:')
+    return directory / f'{digest[:12]}-{name}'
+
+
+def check_shared_sdk_digests(repo, sdk_manifest, restored_digests):
+    # The same version may have been built against a different release archive.
+    for dependency, http_key, db_key in (
+            ('salts-base', 'base', 'SALTS_BASE'), ('cmeta', 'cmeta', 'CMETA'),
+            ('salts-utils', 'utils', 'SALTS_UTILS'), ('salts-cnet', 'cnet', 'SALTS_CNET')):
+        if repo == 'chttp':
+            digests = [sdk_manifest[http_key]['sha256']]
+        else:
+            digests = [entry['sha256'] for entry in sdk_manifest['dependencies']
+                       if entry['key'] == db_key]
+        if digests != [restored_digests[dependency]]:
+            raise ValueError(f'{repo} requires a matching {dependency} SDK archive SHA-256')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--rid', required=True, choices=PROFILES)
@@ -217,7 +238,7 @@ def main():
 
     def download(repo, name):
         item = asset(repo, name)
-        archive = archives / name
+        archive = release_cache_path(archives, name, item)
         if not archive.exists():
             transport.verified_download(item['browser_download_url'], archive,
                                         item['digest'][7:], transport.MAX_ARCHIVE)
@@ -227,7 +248,7 @@ def main():
         return archive, item
 
     def unpack_sdk(repo, archive, item, selected_profile):
-        target = destination / f'{repo}-{versions[repo]}-{selected_profile}'
+        target = release_cache_path(destination, f'{repo}-{versions[repo]}-{selected_profile}', item)
         receipt = dict(repository=repo, version=versions[repo], profile=selected_profile,
                        sha256=item['digest'][7:])
         if target.exists():
@@ -240,6 +261,8 @@ def main():
                 (staging / 'receipt.json').write_text(json.dumps(receipt) + '\n')
                 staging.rename(target)
         return target
+
+    restored_digests = {}
 
     def sdk(repo, prefix, config, selected_profile):
         name = f'{repo}-{versions[repo]}-{selected_profile}.tar'
@@ -329,11 +352,14 @@ def main():
                         ('SaltsCNet', 'salts-cnet'), ('SaltsUtils', 'salts-utils'),
                         ('vcpkg-cache', 'vcpkg-cache')))):
                 raise ValueError('TurboDB manifest does not qualify the selected SDK')
+        if repo in ('chttp', 'turbodb'):
+            check_shared_sdk_digests(repo, producer['sdk_manifest'], restored_digests)
         archive, item = download(repo, name)
         target = unpack_sdk(repo, archive, item, selected_profile)
         if not (target / config).is_file():
             raise ValueError('Incomplete SDK: ' + str(target / config))
         restored[prefix + '_ROOT'] = target.as_posix()
+        restored_digests[repo] = item['digest'][7:]
         print(f'Restored {repo} {versions[repo]} ({selected_profile})', file=sys.stderr)
 
     sdk('salts-base', 'SALTS_BASE', 'include/core/platform.h', profile)

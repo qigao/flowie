@@ -7,11 +7,20 @@
 RulesForge worker 与 provider、MQTT 服务端证书和私钥，以及单独的协议 SQLite 和规则日志 SQLite。
 创建示例中的 `staging_root`，仅授予 Flowie 服务账户访问权限。
 
+Linux 镜像内置 [RulesForge 启动脚本](flowie-rulesforge-worker.sh)。
+在 Linux 宿主机直接运行时，从仓库根目录执行
+`install -m 0755 deploy/server/flowie-rulesforge-worker.sh /usr/local/bin/flowie-rulesforge-worker`。
+将已验证的 SDK 按原布局放在 `/opt/rulesforge`，确保服务账户不能修改脚本或 SDK。
+脚本只为 worker 设置配套库路径，使复制到私有目录的 Toad 插件能加载 `libtoad_script.so`。
+已有 Linux 配置若直接运行 SDK 二进制，需将 `domain_release.rulesforge.executable`
+改为 `/usr/local/bin/flowie-rulesforge-worker` 并重启服务。回滚时一并恢复原镜像和配置。
+
 1. 部署认证服务并登记设备。可使用 `flowie-control` 的 `POST /identity/authenticate`，通过服务账户的
    `FLOWIE_AUTH_SERVICE_TOKEN` 验证网关身份。设备使用自己的 TLS 客户端证书和 MQTT 凭据。
 2. 替换示例中的签名信任、管理客户端 CA、Control 授权地址、认证服务与下游地址。将配置保存到
    `/etc/flowie/iot-gateway.yml`，为服务设置 `SALTS_TLS_CERT_FILE` 和 `SALTS_TLS_KEY_FILE`。
-   Windows 使用带盘符的绝对路径及匹配的 RulesForge DLL。
+   Windows 将 `executable` 指向 SDK 的 `bin/rulesforge_stream_worker.exe`，
+   `provider` 指向匹配的 `plugins/rulesforge_toad.dll`，均使用带盘符的绝对路径。
 3. 用以下命令预检，通过后去掉 `--check` 启动。部署 YAML 变更通过重启生效。
 
 ```sh

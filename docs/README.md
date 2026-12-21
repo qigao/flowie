@@ -32,6 +32,7 @@ Repository 本地 Auth 或第三方 HTTPS Auth。第三方 credential、OIDC、L
 ### 2. 架构决策记录 (Architectural Decision Records - ADRs)
 
 - [项目结构与构建归属](ADR_PROJECT_LAYOUT.md)：源码模块、内部边界、Slate 组装与目录迁移兼容性
+- [Broker C++17 迁移设计](ADR_BROKER_CPP17.md)记录内部职责、事务和 C ABI 边界。[迁移 TODO](BROKER_CPP17_TODO.md)跟踪各阶段及验证结果。
 - [Chttp App 与共享 JWT](ADR_CHTTP_APP_INTEGRATION.md)记录 HTTP/WebSocket 迁移、回调所有权与配额
 - [ACE 与 CNet 集成](ADR_ACE_CNET_23_SERVER_CLIENT.md)记录 TCP/TLS owner、handoff 和静态组件装配
 - [Control 与 Domain 归属](ADR_AUTH_DOMAIN_SERVICE.md)记录权限模型和 Broker/Control 部署边界
@@ -48,7 +49,7 @@ Repository 本地 Auth 或第三方 HTTPS Auth。第三方 credential、OIDC、L
 ### 3. 测试与运维手册 (Test & Ops Runbooks)
 
 - [MQTT 协议测试矩阵](MQTT_TEST_MATRIX.md)：MQTT 3.1.1 / 5.0 协议特性测试用例与验证覆盖矩阵
-- [PUB/SUB 扇出诊断与设计评审](MQTT_FANOUT_DIAGNOSIS.md)：单收件人/零收件人判定树、网关与集群扇出缺口、验证证据
+- [PUB/SUB 扇出诊断与设计评审](MQTT_FANOUT_DIAGNOSIS.md) 涵盖网关与集群边界、会话选择、跳过计数、整批准入和复现步骤
 - [管理 JSON-RPC API](MANAGEMENT_RPC_API.md)列出方法契约和错误语义
 - [Control JWT/JWKS 认证](FLOWIE_CONTROL_JWT_JWKS_AUTH.md)说明认证配置和信任边界
 - [固定 Mosquitto 互操作环境](../interop/mosquitto-2.0.22/README.md)说明测试 broker 和证书配置

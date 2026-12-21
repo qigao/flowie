@@ -1,4 +1,3 @@
-#define TINYTEST_NO_MAIN
 #include "control_release_manifest.h"
 #include "control_release_archive.h"
 #include "control_release_consumer.h"
@@ -10,14 +9,12 @@
 
 #include <core/clock.h>
 #include <core/error.h>
-#include <core/process.h>
 #include <http_client/http.h>
 #include <crypto/sha256.h>
 #include <crypto/sm2.h>
 #include <crypto/sm2_x509.h>
 #include <crypto/sm3.h>
 
-#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -116,29 +113,6 @@ static int test_release_consumer_process(void *context, const flowie_release_jou
   return SALTS_OK;
 }
 
-static const char *test_program;
-
-/* SQLite has already rolled back. TurboDB's default final-release policy
-   terminates the owner if its mandatory rollback fails again. */
-static int test_rollback_child(const char *path) {
-  flowie_control_test_turbodb_t database;
-  flowie_control_release_store_t *store = NULL;
-  const uint8_t digest[32] = {1};
-  const flowie_release_journal_scope_t scope = {"qa", "device-a", 1u, digest};
-  if (flowie_control_test_turbodb_init(&database, path) != 0 ||
-      flowie_control_release_journal_open(&database.config, &store) != SALTS_OK)
-    return EXIT_FAILURE;
-  if (flowie_control_release_journal_ready(store) &&
-      flowie_control_release_enqueue(store, &scope, "writer", "device-a/event", "a", 1u, NULL) != SALTS_OK &&
-      !flowie_control_release_journal_ready(store) &&
-      flowie_control_release_enqueue(store, &scope, "writer", "device-a/event", "b", 1u, NULL) == SALTS_EIO) {
-    fputs("journal fenced before close\n", stderr);
-    fflush(stderr);
-  }
-  flowie_control_release_store_close(store);
-  return EXIT_SUCCESS;
-}
-
 spec("Flowie Control release manifest verification") {
   static X509_KEY *ca_key, *leaf_key;
   static tls_test_certificate *ca, *leaf;
@@ -155,7 +129,6 @@ spec("Flowie Control release manifest verification") {
   static flowie_control_release_consumer_t *consumer;
   static test_release_consumer_t consumer_state;
   static char *database_path;
-  static process_t *rollback_child;
   static void *stored_bytes;
   static flowie_control_release_mqtt_t *mqtt_runtime;
   static test_release_https_t https;
@@ -198,8 +171,6 @@ spec("Flowie Control release manifest verification") {
   }
 
   after_each() {
-    process_destroy(rollback_child);
-    rollback_child = NULL;
     test_release_https_close(&https);
     flowie_test_cnet_close(mqtt_client);
     if (endpoint) {
@@ -645,7 +616,7 @@ spec("Flowie Control release manifest verification") {
         SALTS_EIO);
   }
 
-  it("reports a permanently unusable journal after rollback fails") {
+  it("discards the receipt and sequence after SQLite rolls back an admission") {
     flowie_control_test_turbodb_t database;
     database_path = tt_make_temp_file("flowie-rule-rollback", ".sqlite3");
     check_not_null(database_path);
@@ -659,40 +630,34 @@ spec("Flowie Control release manifest verification") {
     flowie_control_statement_t *stmt = NULL;
     int status = flowie_control_database_prepare(db,
         "CREATE TRIGGER abort_admission BEFORE INSERT ON flowie_rule_event "
-        "BEGIN SELECT RAISE(ROLLBACK,'injected automatic rollback'); END", -1, &stmt, NULL);
+        "WHEN NEW.payload=X'61' BEGIN SELECT RAISE(ROLLBACK,'injected automatic rollback'); END",
+        -1, &stmt, NULL);
     if (status == FLOWIE_CONTROL_DB_OK) status = flowie_control_database_step(stmt);
     flowie_control_database_finalize(stmt);
     check_equal(flowie_control_database_close(db), FLOWIE_CONTROL_DB_OK);
     check_equal(status, FLOWIE_CONTROL_DB_DONE);
-    const char *args[] = {"--rollback-child", database_path, NULL};
-    process_options_t options;
-    process_options_init(&options);
-    options.program = test_program;
-    options.args = args;
-    options.timeout_ms = 10000u;
-    char output[4096] = {0};
-    options.max_output_bytes = sizeof(output) - 1u;
-    process_result_t child = {0};
-    check_equal(process_spawn(&options, &rollback_child), SALTS_OK);
-    check_equal(process_wait(rollback_child, &child), SALTS_OK);
-    size_t total = 0;
-    while (total < sizeof(output) - 1u) {
-      size_t count = 0;
-      int rc = process_read_stderr(rollback_child, output + total, sizeof(output) - 1u - total, &count);
-      total += count;
-      if (rc == SALTS_EOF) break;
-      check_equal(rc, SALTS_OK);
-      if (!count) break;
-    }
-    check_not_null(strstr(output, "journal fenced before close"));
-    check_not_null(strstr(output, "ORM cleanup failed"));
-#ifdef _WIN32
-    check_equal(child.state, SALTS_PROCESS_EXITED);
-    check_not_equal(child.exit_code, EXIT_SUCCESS);
-#else
-    check_equal(child.state, SALTS_PROCESS_SIGNALED);
-    check_equal(child.term_signal, SIGABRT);
-#endif
+
+    check_equal(flowie_control_release_journal_open(&database.config, &release_store), SALTS_OK);
+    const uint8_t digest[32] = {1};
+    const flowie_release_journal_scope_t scope = {"qa", "device-a", 1u, digest};
+    const uint8_t exchange[SALTS_UUID_SIZE] = {[6] = 0x40};
+    check_equal(flowie_control_release_enqueue(release_store, &scope, "writer", "device-a/event",
+        "a", 1u, exchange), SALTS_EIO);
+    /* TurboDB acknowledges SQLite's completed rollback. Only a failed rollback fences the journal. */
+    check_true(flowie_control_release_journal_ready(release_store));
+    int found = 1, pending = 1;
+    check_equal(flowie_control_release_admission_find(release_store, scope.environment, scope.domain,
+        exchange, &found), SALTS_OK);
+    check_equal(found, 0);
+    check_equal(flowie_control_release_pending(release_store, &scope, &pending), SALTS_OK);
+    check_equal(pending, 0);
+    check_equal(flowie_control_release_enqueue(release_store, &scope, "writer", "device-a/event",
+        "b", 1u, exchange), SALTS_OK);
+    flowie_release_job_t job;
+    check_equal(flowie_control_release_claim(release_store, &scope, &job), SALTS_OK);
+    check_equal(job.sequence, 1);
+    check_equal(job.size, 1u);
+    check_equal(job.payload[0], 'b');
   }
 
   it("rotates settled history at capacity and keeps uncertain deliveries") {
@@ -1042,16 +1007,4 @@ spec("Flowie Control release manifest verification") {
     check_equal(flowie_security_authenticate(restored->auth_provider, &request, &principal), SALTS_OK);
     check_equal(principal.policy_version, 2u);
   }
-}
-
-int main(int argc, char **argv) {
-  if (argc == 3 && strcmp(argv[1], "--rollback-child") == 0) {
-#ifdef _WIN32
-    (void)_set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
-#endif
-    return test_rollback_child(argv[2]);
-  }
-  test_program = argv[0];
-  return ttest_main__(argc, argv, TTEST_INVOKE_SPEC_ADAPTER__, TT_USE_COLOR != 0, TT_USE_TAP != 0,
-                      TTEST_IS_ATTY__() != 0, TTEST_PRINT_TRACE_DEFAULT__);
 }

@@ -95,7 +95,8 @@ orm_status_t flowie_orm_connect(const orm_config_t *config,
   if (out_connection) *out_connection = NULL;
   if (!config || !out_connection)
     return flowie_orm_error(error, ORM_STATUS_INVALID_ARGUMENT);
-  if (config->struct_size != sizeof(*config) || config->abi_version != ORM_C_ABI_VERSION)
+  if (orm_c_abi_version() != TURBODB_ABI_VERSION || config->struct_size != sizeof(*config) ||
+      config->abi_version != TURBODB_ABI_VERSION)
     return flowie_orm_error(error, ORM_STATUS_ABI_MISMATCH);
   if (!config->driver.data || !config->driver.len ||
       (config->option_count && !config->options))
@@ -137,7 +138,7 @@ orm_status_t flowie_orm_connect(const orm_config_t *config,
     if (!absolute) return flowie_orm_error(error, ORM_STATUS_INVALID_ARGUMENT);
   }
   load.struct_size = sizeof(load);
-  load.abi_version = ORM_RUNTIME_ABI_VERSION;
+  load.abi_version = TURBODB_ABI_VERSION;
   if (flowie_orm_view_is(database.driver, "mysql")) database.driver = orm_view("drivers/mysql");
   load.expected_driver_id = database.driver;
   orm_runtime_config_init(&runtime_config);

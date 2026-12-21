@@ -505,11 +505,12 @@ spec("Flowie control external HTTPS authenticator") {
 
     check_greater(response_size, 0);
     options = external_https_network_options(response, (size_t)response_size);
-    options.response_delay_ms = 250u;
-    options.timeout_ms = 50u;
+    /* The same timeout covers the TLS handshake. Delay only the response past that deadline. */
+    options.response_delay_ms = options.timeout_ms + 250u;
     check_equal(external_https_run_mtls(&options, &result), SALTS_OK);
     check_equal(result.status, SALTS_EIO);
     check_true(result.peer_verified);
+    check_true(flow_mtls_test_request_complete(result.request, result.request_size));
     check_equal(result.stats.transport_failures, 1u);
   }
 

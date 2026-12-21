@@ -293,6 +293,32 @@ directory, so closing it reaps the process before removing its files. Flowie int
 fact types, specifies the ACL-protected watermark topic, and allows up to eight logical sink names.
 The deployment resolves each sink to a verified mTLS POST endpoint.
 
+### MQTT routing and output acknowledgement
+
+After Core ACL checks, `flowie_server_release_dispatch` calls
+`flowie_server_release_publish`. With journaling enabled the gate checks the principal's
+domain and policy version. A duplicate QoS 2 exchange first checks its existing admission
+receipt, so changing the active mapping cannot divert an admitted duplicate to local fan-out.
+
+An active source or watermark match consumes the publication. A retained input on that route
+is rejected. Successful enqueue settles application processing for ingress and the worker
+delivers outputs separately over HTTPS. Journal, readiness and authorization failures
+propagate. Only a successful unhandled message reaches the configured `on_message` callback.
+Examples include unmapped topics, ACL-only releases without processing and broker Wills.
+The standalone callback submits PUBLISH for local fan-out subject to subscriber admission.
+
+Keep these routes exclusive. Republishing the raw input would expose data before processing
+and create two independent outcomes for one ingress acknowledgement. There is no MQTT output
+sink or implied mapping from a rule output to an MQTT topic. No bundle migration is required.
+
+Any future MQTT sink needs a separate decision before rollout. Bind an authorized publisher
+identity to the Domain and generation, define `no_local`, allowed topics, loop prevention,
+QoS, expiry and bounded admission. A watermark can produce output without a live publisher
+route, so an output cannot borrow the original socket identity. Persist a stable output key
+and intent, define the terminal acknowledgement and resolve crashes between submission and
+recording the outcome. Core admission alone gives no recipient acknowledgement. Verify
+duplicate inputs, generation changes, partial delivery and drain on rollback before enabling it.
+
 ```mermaid
 flowchart LR
     M["MQTT publishers"] --> F["Flowie frontend<br/>Receive, authenticate and apply ACL"]

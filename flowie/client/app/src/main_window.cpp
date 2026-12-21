@@ -247,13 +247,13 @@ namespace flowie::app {
     const auto hidden = controls_.at(state == State::idle ? disconnect_button : connect_button);
     const bool action_focused = ::GetFocus() == hidden;
     const bool idle = state == State::idle && !closing_;
-    for (int id : {host, port, transport, protocol, path, client_id, username, password, ca, cert,
-                   key, connect_button})
+    for (int id : {host, port, transport, protocol, client_id, username, password, connect_button})
       ::EnableWindow(controls_.at(id), idle);
-    const bool tls = selection(transport) == 1 || selection(transport) == 3;
+    const int transport_index = selection(transport);
+    const bool tls = transport_index == 1 || transport_index == 3;
     for (int id : {ca, cert, key})
       ::EnableWindow(controls_.at(id), idle && tls);
-    ::EnableWindow(controls_.at(path), idle && selection(transport) >= 2);
+    ::EnableWindow(controls_.at(path), idle && transport_index >= 2);
     ::EnableWindow(controls_.at(disconnect_button),
                    state != State::idle && state != State::closing);
     ::SetWindowTextW(controls_.at(disconnect_button),
@@ -263,13 +263,11 @@ namespace flowie::app {
       ::ShowWindow(shown, SW_SHOWNA);
       if (action_focused && ::IsWindowEnabled(shown)) ::SetFocus(shown);
     }
-    for (int id : {publish_button, subscribe_button, unsubscribe_button, ping_button})
-      ::EnableWindow(controls_.at(id), session_.available() && !closing_);
-    if (role_ == ClientRole::subscriber) ::EnableWindow(controls_.at(publish_button), FALSE);
-    if (role_ == ClientRole::publisher) {
-      ::EnableWindow(controls_.at(subscribe_button), FALSE);
-      ::EnableWindow(controls_.at(unsubscribe_button), FALSE);
-    }
+    const bool available = session_.available() && !closing_;
+    ::EnableWindow(controls_.at(ping_button), available);
+    ::EnableWindow(controls_.at(publish_button), available && role_ != ClientRole::subscriber);
+    for (int id : {subscribe_button, unsubscribe_button})
+      ::EnableWindow(controls_.at(id), available && role_ != ClientRole::publisher);
   }
   void MainWindow::apply_connection(Connection &connection, bool connect_now) {
     const auto set = [&](Id id, const std::string &value) {
@@ -627,6 +625,8 @@ namespace flowie::app {
   }
   LRESULT MainWindow::OnTimer(UINT, WPARAM, LPARAM, BOOL &) {
     try {
+      const auto previous_state = session_.state();
+      const bool was_available = session_.available();
       auto events = session_.poll();
       for (auto &event : events) {
         if (event.kind == Kind::completed && event.operation == Operation::connect &&
@@ -670,12 +670,14 @@ namespace flowie::app {
           subscriptions_.clear();
           ::SendMessageW(controls_.at(subscriptions), LB_RESETCONTENT, 0, 0);
         }
-        enable();
-      } else enable();
+      }
+      // An ACK or automatic PING can change availability while the session stays connected.
+      if (session_.state() != previous_state || session_.available() != was_available) enable();
       if (closing_ && session_.state() == State::idle) DestroyWindow();
     } catch (const std::exception &error) {
       report(wide(error.what()));
       session_.close();
+      enable();
     }
     return 0;
   }

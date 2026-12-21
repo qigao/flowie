@@ -1179,7 +1179,22 @@ typedef struct flowie_client_contract_fixture {
   int server_started;
   int refresh;
   int resilience_enabled;
-  int disconnect_first_publish;
+  int disconnect_publishes;
+  int use_topic_alias;
+  int reject_replay;
+  int persistent;
+  int resume_session;
+  int deliver_qos2;
+  int disconnect_first_pubrel;
+  uint16_t interrupted_id;
+  uint16_t connect_keep_alive;
+  int override_keep_alive;
+  uint16_t server_keep_alive;
+  int withhold_pingresp;
+  atomic_int received;
+  atomic_int pubrecs;
+  atomic_int pubcomps;
+  atomic_int pings;
   int probe_reason;
   uint32_t ack_delay_ms;
   unsigned char input[FLOWIE_CLIENT_TRANSPORT_TEST_BUFFER_BYTES];
@@ -1257,6 +1272,9 @@ static void flowie_client_contract_reconnected(flowie_mqtt_client_t *client, uin
   /* The next callback ends the refresh output's borrow; retained CONNECT must
    * already own a copy for the subsequent ordinary Server Busy retry. */
   if (attempt == 1u) memset(f->password, 'x', sizeof(f->password));
+  if (f->persistent && status == SALTS_OK &&
+      (!response || response->session_present != f->resume_session))
+    status = SALTS_EPROTO;
   if (status == SALTS_OK && (!response || response->reason_code != 0u))
     status = SALTS_ECONNREFUSED;
   flowie_client_contract_complete(f, FLOWIE_CONTRACT_RECONNECT, status);
@@ -1301,17 +1319,64 @@ static int flowie_client_contract_receive(void *user, flowie_connection connecti
         atomic_fetch_add_explicit(&f->bad_passwords, 1, memory_order_relaxed);
       reply.type = FLOWIE_MQTT_PACKET_CONNACK;
       reply.reason_code = !f->refresh || episode >= 3 ? 0u : episode == 1 ? 0x87u : 0x89u;
+      if (f->persistent) {
+        if (connect.clean_start != 0u) return SALTS_EPROTO;
+        reply.session_present = f->resume_session && episode > 1;
+      }
+      if (f->use_topic_alias && episode == 1) {
+        static const uint8_t limit[] = {FLOWIE_MQTT_PROPERTY_TOPIC_ALIAS_MAXIMUM, 0u, 1u};
+        reply.properties = (flowie_mqtt_span_t){limit, sizeof(limit)};
+      }
+      if (f->override_keep_alive) {
+        static const uint8_t enabled[] = {FLOWIE_MQTT_PROPERTY_SERVER_KEEP_ALIVE, 0u, 1u};
+        static const uint8_t disabled[] = {FLOWIE_MQTT_PROPERTY_SERVER_KEEP_ALIVE, 0u, 0u};
+        reply.properties = (flowie_mqtt_span_t){f->server_keep_alive ? enabled : disabled,
+                                                sizeof(enabled)};
+      }
+    } else if (packet.type == FLOWIE_MQTT_PACKET_PINGREQ) {
+      atomic_fetch_add(&f->pings, 1);
+      if (!f->withhold_pingresp) reply.type = FLOWIE_MQTT_PACKET_PINGRESP;
+    } else if (packet.type == FLOWIE_MQTT_PACKET_PUBREC && f->deliver_qos2) {
+      if (atomic_fetch_add(&f->pubrecs, 1) == 0) {
+        /* Do not commit the first PUBREC. Resume with the same outstanding PUBLISH. */
+        reply.type = FLOWIE_MQTT_PACKET_DISCONNECT;
+        reply.reason_code = 0x89u;
+      } else {
+        reply.type = FLOWIE_MQTT_PACKET_PUBREL;
+        reply.packet_id = 7u;
+      }
+    } else if (packet.type == FLOWIE_MQTT_PACKET_PUBCOMP && f->deliver_qos2) {
+      flowie_mqtt_control_packet_view_t control = FLOWIE_MQTT_CONTROL_PACKET_VIEW_INIT;
+      if (flowie_mqtt_control_packet_parse(&packet, &control) != FLOWIE_MQTT_PARSE_OK ||
+          control.packet_id != 7u || control.reason_code != 0u)
+        return SALTS_EPROTO;
+      atomic_fetch_add(&f->pubcomps, 1);
     } else if (packet.type == FLOWIE_MQTT_PACKET_PUBLISH) {
       flowie_mqtt_publish_view_t publish = FLOWIE_MQTT_PUBLISH_VIEW_INIT;
       if (flowie_mqtt_publish_parse(&packet, &publish) != FLOWIE_MQTT_PARSE_OK)
         return SALTS_EPROTO;
+      if (f->interrupted_id && f->resume_session) {
+        if (!publish.duplicate || publish.packet_id != f->interrupted_id ||
+            publish.payload.size != 5u || memcmp(publish.payload.data, "value", 5u) != 0 ||
+            publish.topic.size != 14u || memcmp(publish.topic.data, "contract/topic", 14u))
+          return SALTS_EPROTO;
+        if (f->use_topic_alias) {
+          static const uint8_t expected[] = {FLOWIE_MQTT_PROPERTY_PAYLOAD_FORMAT_INDICATOR, 1u};
+          if (publish.properties.values.size != sizeof(expected) ||
+              memcmp(publish.properties.values.data, expected, sizeof(expected)))
+            return SALTS_EPROTO;
+        }
+        if (f->reject_replay) reply.reason_code = 0x97u;
+        f->interrupted_id = 0u;
+      }
       atomic_fetch_add_explicit(&f->publishes, 1, memory_order_release);
       if (publish.qos != 0u) {
         reply.type = publish.qos == 1u ? FLOWIE_MQTT_PACKET_PUBACK : FLOWIE_MQTT_PACKET_PUBREC;
         reply.packet_id = publish.packet_id;
       }
-      if (f->disconnect_first_publish) {
-        f->disconnect_first_publish = 0;
+      if (f->disconnect_publishes && (!f->use_topic_alias || publish.qos)) {
+        --f->disconnect_publishes;
+        if (f->persistent) f->interrupted_id = publish.packet_id;
         reply.type = FLOWIE_MQTT_PACKET_DISCONNECT;
         reply.packet_id = 0u;
         reply.reason_code = 0x89u; /* A normal server-busy reconnect episode. */
@@ -1320,9 +1385,18 @@ static int flowie_client_contract_receive(void *user, flowie_connection connecti
       flowie_mqtt_control_packet_view_t control = FLOWIE_MQTT_CONTROL_PACKET_VIEW_INIT;
       if (flowie_mqtt_control_packet_parse(&packet, &control) != FLOWIE_MQTT_PARSE_OK)
         return SALTS_EPROTO;
+      if (f->disconnect_first_pubrel) {
+        f->disconnect_first_pubrel = 0;
+        f->interrupted_id = control.packet_id;
+        reply.type = FLOWIE_MQTT_PACKET_DISCONNECT;
+        reply.reason_code = 0x89u;
+      } else {
+        if (f->interrupted_id && control.packet_id != f->interrupted_id) return SALTS_EPROTO;
+        f->interrupted_id = 0u;
+        reply.type = FLOWIE_MQTT_PACKET_PUBCOMP;
+        reply.packet_id = control.packet_id;
+      }
       atomic_fetch_add_explicit(&f->pubrels, 1, memory_order_release);
-      reply.type = FLOWIE_MQTT_PACKET_PUBCOMP;
-      reply.packet_id = control.packet_id;
     } else return SALTS_EPROTO;
     if (reply.type != 0) {
       /* Two valid QoS2 response stages consume the same command budget. */
@@ -1331,6 +1405,11 @@ static int flowie_client_contract_receive(void *user, flowie_connection connecti
       status = flowie_mqtt_control_packet_encode(&reply, output, sizeof(output), &written);
       if (status != FLOWIE_MQTT_PARSE_OK) return SALTS_EPROTO;
       status = flowie_server_send(&f->server, connection, output, written);
+      if (status == SALTS_OK && f->deliver_qos2 && reply.type == FLOWIE_MQTT_PACKET_CONNACK) {
+        uint8_t inbound[] = {0x34u, 7u, 0u, 1u, 'a', 0u, 7u, 0u, 'x'};
+        if (reply.session_present) inbound[0] |= 8u;
+        status = flowie_server_send(&f->server, connection, inbound, sizeof(inbound));
+      }
       if (status != SALTS_OK && status != SALTS_ENOENT && status != SALTS_ESHUTDOWN)
         return status;
     }
@@ -1363,6 +1442,15 @@ static flowie_mqtt_connect_packet_t flowie_client_contract_connect_packet(void) 
   connect.username = (flowie_mqtt_span_t){(const unsigned char *)"test", 4u};
   connect.password = (flowie_mqtt_span_t){(const unsigned char *)"initial", 7u};
   return connect;
+}
+
+static int flowie_client_contract_message(flowie_mqtt_client_t *client,
+                                          const flowie_mqtt_publish_view_t *publish, void *user) {
+  (void)client;
+  if (publish->packet_id != 7u || publish->qos != 2u) return SALTS_EPROTO;
+  flowie_client_contract_fixture *f = user;
+  atomic_fetch_add(&f->received, 1);
+  return SALTS_OK;
 }
 
 static void flowie_client_contract_start(flowie_client_contract_fixture *f,
@@ -1398,6 +1486,16 @@ static void flowie_client_contract_start(flowie_client_contract_fixture *f,
   config.on_connect = flowie_client_contract_connected;
   config.on_publish = flowie_client_contract_published;
   config.on_error = flowie_client_contract_error;
+  static const flowie_mqtt_client_topic_handler_t handler = {
+      {(const uint8_t *)"a", 1u}, flowie_client_contract_message};
+  if (f->persistent) {
+    static const uint8_t expiry[] = {FLOWIE_MQTT_PROPERTY_SESSION_EXPIRY_INTERVAL, 0u, 0u, 0u, 60u};
+    connect.clean_start = 0u;
+    connect.properties = (flowie_mqtt_span_t){expiry, sizeof(expiry)};
+    config.topic_handlers.data = &handler;
+    config.topic_handlers.count = 1u;
+  }
+  connect.keep_alive = f->connect_keep_alive;
   config.user_data = f;
   resilience.initial_delay_ms = 10u;
   resilience.max_delay_ms = 40u;
@@ -1412,15 +1510,26 @@ static void flowie_client_contract_start(flowie_client_contract_fixture *f,
   check_equal(atomic_load(&f->statuses[FLOWIE_CONTRACT_CONNECT]), SALTS_OK);
 }
 
-static void flowie_client_contract_publish(flowie_client_contract_fixture *f, uint8_t qos) {
+static void flowie_client_contract_publish_impl(flowie_client_contract_fixture *f, uint8_t qos,
+                                                 int with_alias) {
   flowie_mqtt_client_publish_topic_t topic = {0};
   flowie_mqtt_client_publish_topic_vec_t topics = FLOWIE_MQTT_CLIENT_PUBLISH_TOPIC_VEC_INIT;
   topic.qos = qos;
   topic.topic = (flowie_mqtt_span_t){(const unsigned char *)"contract/topic", 14u};
   topic.payload = (flowie_mqtt_span_t){(const unsigned char *)"value", 5u};
+  if (with_alias) {
+    static const uint8_t props[] = {FLOWIE_MQTT_PROPERTY_TOPIC_ALIAS, 0u, 1u,
+                                    FLOWIE_MQTT_PROPERTY_PAYLOAD_FORMAT_INDICATOR, 1u};
+    topic.properties = (flowie_mqtt_span_t){props, sizeof(props)};
+    if (qos) topic.topic = (flowie_mqtt_span_t){0};
+  }
   topics.data = &topic;
   topics.count = 1u;
   check_equal(flowie_mqtt_client_publish(f->client, &topics), SALTS_OK);
+}
+
+static void flowie_client_contract_publish(flowie_client_contract_fixture *f, uint8_t qos) {
+  flowie_client_contract_publish_impl(f, qos, 0);
 }
 
 spec("Flowie client receive and command contracts") {
@@ -1434,6 +1543,10 @@ spec("Flowie client receive and command contracts") {
     atomic_init(&f.connects, 0);
     atomic_init(&f.publishes, 0);
     atomic_init(&f.pubrels, 0);
+    atomic_init(&f.pings, 0);
+    atomic_init(&f.received, 0);
+    atomic_init(&f.pubrecs, 0);
+    atomic_init(&f.pubcomps, 0);
     atomic_init(&f.bad_passwords, 0);
     atomic_init(&f.closed_connections, 0);
     atomic_init(&f.errors, 0);
@@ -1507,6 +1620,121 @@ spec("Flowie client receive and command contracts") {
       check_equal(atomic_load(&f.errors), 0);
     }
   }
+  for (int resume = 0; resume <= 1; ++resume) {
+    it("scopes inbound QoS 2 deduplication to the session, present=%d", resume) {
+      f.persistent = f.resilience_enabled = f.deliver_qos2 = 1;
+      f.resume_session = resume;
+      flowie_client_contract_start(&f, FLOWIE_MQTT_CLIENT_TRANSPORT_TCP, 3000u);
+      flowie_client_contract_wait(&f.completions[FLOWIE_CONTRACT_RECONNECT], 1);
+      check_equal(atomic_load(&f.statuses[FLOWIE_CONTRACT_RECONNECT]), SALTS_OK);
+      flowie_client_contract_wait(&f.pubcomps, 1);
+      check_equal(atomic_load(&f.pubrecs), 2);
+      check_equal(atomic_load(&f.received), resume ? 1 : 2);
+    }
+    it("replays outbound QoS 1 only on session resume, present=%d", resume) {
+      f.persistent = f.resilience_enabled = f.disconnect_publishes = 1;
+      f.resume_session = resume;
+      flowie_client_contract_start(&f, FLOWIE_MQTT_CLIENT_TRANSPORT_TCP, 3000u);
+      flowie_client_contract_publish(&f, 1u);
+      flowie_client_contract_wait(&f.completions[FLOWIE_CONTRACT_RECONNECT], 1);
+      check_equal(atomic_load(&f.statuses[FLOWIE_CONTRACT_RECONNECT]), SALTS_OK);
+      check_equal(atomic_load(&f.statuses[FLOWIE_CONTRACT_PUBLISH]), SALTS_ECONNRESET);
+      /* This command must finish after any replay, with no extra completion. */
+      flowie_client_contract_publish(&f, 1u);
+      flowie_client_contract_wait(&f.completions[FLOWIE_CONTRACT_PUBLISH], 2);
+      check_equal(atomic_load(&f.statuses[FLOWIE_CONTRACT_PUBLISH]), SALTS_OK);
+      check_equal(atomic_load(&f.publishes), resume ? 3 : 2);
+      check_equal(atomic_load(&f.errors), 0);
+    }
+  }
+  it("ends a rejected QoS 2 replay at PUBREC and accepts the next command") {
+    f.persistent = f.resilience_enabled = f.resume_session = 1;
+    f.reject_replay = f.disconnect_publishes = 1;
+    flowie_client_contract_start(&f, FLOWIE_MQTT_CLIENT_TRANSPORT_TCP, 3000u);
+    flowie_client_contract_publish(&f, 2u);
+    flowie_client_contract_wait(&f.completions[FLOWIE_CONTRACT_RECONNECT], 1);
+    check_equal(atomic_load(&f.statuses[FLOWIE_CONTRACT_PUBLISH]), SALTS_ECONNRESET);
+    flowie_client_contract_publish(&f, 1u);
+    flowie_client_contract_wait(&f.completions[FLOWIE_CONTRACT_PUBLISH], 2);
+    check_equal(atomic_load(&f.statuses[FLOWIE_CONTRACT_PUBLISH]), SALTS_OK);
+    check_equal(atomic_load(&f.publishes), 3);
+    check_equal(atomic_load(&f.pubrels), 0);
+    check_equal(atomic_load(&f.errors), 0);
+  }
+  it("keeps the reconnect limit when each resumed PUBLISH is interrupted") {
+    f.persistent = f.resilience_enabled = f.resume_session = 1;
+    f.disconnect_publishes = 3;
+    flowie_client_contract_start(&f, FLOWIE_MQTT_CLIENT_TRANSPORT_TCP, 3000u);
+    flowie_client_contract_publish(&f, 1u);
+    flowie_client_contract_wait(&f.errors, 2);
+    sleep_ms(100u); /* Exceeds the configured 40 ms maximum retry delay. */
+    check_equal(atomic_load(&f.connects), 3);
+    check_equal(atomic_load(&f.publishes), 3);
+    check_equal(atomic_load(&f.completions[FLOWIE_CONTRACT_RECONNECT]), 2);
+    check_equal(atomic_load(&f.completions[FLOWIE_CONTRACT_PUBLISH]), 1);
+  }
+  it("replays an alias-only PUBLISH with its topic on a connection without aliases") {
+    f.persistent = f.resilience_enabled = f.resume_session = 1;
+    f.use_topic_alias = f.disconnect_publishes = 1;
+    flowie_client_contract_start(&f, FLOWIE_MQTT_CLIENT_TRANSPORT_TCP, 3000u);
+    flowie_client_contract_publish_impl(&f, 0u, 1);
+    flowie_client_contract_wait(&f.completions[FLOWIE_CONTRACT_PUBLISH], 1);
+    check_equal(atomic_load(&f.statuses[FLOWIE_CONTRACT_PUBLISH]), SALTS_OK);
+    flowie_client_contract_publish_impl(&f, 1u, 1);
+    flowie_client_contract_wait(&f.completions[FLOWIE_CONTRACT_RECONNECT], 1);
+    check_equal(atomic_load(&f.statuses[FLOWIE_CONTRACT_PUBLISH]), SALTS_ECONNRESET);
+    flowie_client_contract_publish(&f, 1u);
+    flowie_client_contract_wait(&f.completions[FLOWIE_CONTRACT_PUBLISH], 3);
+    check_equal(atomic_load(&f.statuses[FLOWIE_CONTRACT_PUBLISH]), SALTS_OK);
+    check_equal(atomic_load(&f.publishes), 4);
+    check_equal(atomic_load(&f.errors), 0);
+  }
+  for (int release = 0; release <= 1; ++release) {
+    it("resumes the original QoS 2 packet ID at the interrupted stage, PUBREL=%d", release) {
+      f.persistent = f.resilience_enabled = f.resume_session = 1;
+      f.disconnect_publishes = !release;
+      f.disconnect_first_pubrel = release;
+      flowie_client_contract_start(&f, FLOWIE_MQTT_CLIENT_TRANSPORT_TCP, 3000u);
+      flowie_client_contract_publish(&f, 2u);
+      flowie_client_contract_wait(&f.completions[FLOWIE_CONTRACT_RECONNECT], 1);
+      check_equal(atomic_load(&f.statuses[FLOWIE_CONTRACT_RECONNECT]), SALTS_OK);
+      check_equal(atomic_load(&f.statuses[FLOWIE_CONTRACT_PUBLISH]), SALTS_ECONNRESET);
+      flowie_client_contract_publish(&f, 1u);
+      flowie_client_contract_wait(&f.completions[FLOWIE_CONTRACT_PUBLISH], 2);
+      check_equal(atomic_load(&f.statuses[FLOWIE_CONTRACT_PUBLISH]), SALTS_OK);
+      check_equal(atomic_load(&f.publishes), release ? 2 : 3);
+      check_equal(atomic_load(&f.pubrels), release ? 2 : 1);
+      check_equal(atomic_load(&f.errors), 0);
+    }
+  }
+  for (int websocket = 0; websocket <= 1; ++websocket) {
+    it("honors a one-second server keep alive, websocket=%d", websocket) {
+      f.override_keep_alive = 1;
+      f.server_keep_alive = 1u;
+      f.connect_keep_alive = 30u;
+      flowie_client_contract_start(&f, websocket ? FLOWIE_MQTT_CLIENT_TRANSPORT_WS
+                                                : FLOWIE_MQTT_CLIENT_TRANSPORT_TCP, 5000u);
+      flowie_client_contract_wait(&f.pings, 2);
+      check_equal(flowie_mqtt_client_is_connected(f.client), 1);
+      check_equal(atomic_load(&f.errors), 0);
+    }
+  }
+  it("honors server keep alive zero even with a nonzero CONNECT interval") {
+    f.override_keep_alive = 1;
+    f.connect_keep_alive = 1u;
+    flowie_client_contract_start(&f, FLOWIE_MQTT_CLIENT_TRANSPORT_TCP, 3000u);
+    sleep_ms(1500u);
+    check_equal(flowie_mqtt_client_is_connected(f.client), 1);
+    check_equal(atomic_load(&f.pings), 0);
+  }
+  it("closes an idle connection after a missing automatic PINGRESP") {
+    f.withhold_pingresp = 1;
+    f.connect_keep_alive = 1u;
+    flowie_client_contract_start(&f, FLOWIE_MQTT_CLIENT_TRANSPORT_TCP, 500u);
+    flowie_client_contract_wait(&f.errors, 1);
+    check_equal(atomic_load(&f.pings), 1);
+    check_equal(flowie_mqtt_client_is_connected(f.client), 0);
+  }
   it("owns refreshed credentials before the next reconnect callback reuses their storage") {
     f.refresh = 1;
     flowie_client_contract_start(&f, FLOWIE_MQTT_CLIENT_TRANSPORT_TCP,
@@ -1521,7 +1749,7 @@ spec("Flowie client receive and command contracts") {
   for (int websocket = 0; websocket <= 1; ++websocket) {
     it("preserves reconnect credentials after a duplicate CONNECT, websocket=%d", websocket) {
       f.resilience_enabled = 1;
-      f.disconnect_first_publish = 1;
+      f.disconnect_publishes = 1;
       flowie_client_contract_start(&f, websocket ? FLOWIE_MQTT_CLIENT_TRANSPORT_WS
                                                : FLOWIE_MQTT_CLIENT_TRANSPORT_TCP,
                                     FLOWIE_CLIENT_TRANSPORT_TEST_TIMEOUT_MS);
@@ -1545,7 +1773,7 @@ spec("Flowie client receive and command contracts") {
   }
   it("keeps the active DISCONNECT reason private to its worker callback") {
     f.probe_reason = 1;
-    f.disconnect_first_publish = 1;
+    f.disconnect_publishes = 1;
     flowie_client_contract_start(&f, FLOWIE_MQTT_CLIENT_TRANSPORT_TCP,
                                   FLOWIE_CLIENT_TRANSPORT_TEST_TIMEOUT_MS);
     flowie_client_contract_publish(&f, 1u);

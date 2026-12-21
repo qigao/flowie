@@ -33,6 +33,14 @@ spec("Flowie TurboDB driver runtime") {
     orm_connection_release(connection);
   }
 
+  it("requires the same TurboDB ABI for the loaded core and connection configuration") {
+    check_equal(orm_c_abi_version(), TURBODB_ABI_VERSION);
+    check_equal(config.abi_version, TURBODB_ABI_VERSION);
+    ++config.abi_version;
+    check_equal(flowie_orm_connect(&config, &connection, &error), ORM_STATUS_ABI_MISMATCH);
+    check_null(connection);
+  }
+
   it("loads the SDK default and keeps independent connections usable") {
     uint64_t rows = 0u;
     check_equal(flowie_orm_connect(&config, &connection, &error), ORM_STATUS_OK);

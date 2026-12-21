@@ -212,7 +212,8 @@ rc = flowie_mqtt_client_create_ex(&config, &resilience, &client);
   时，在这里替换 token。
 - DISCONNECT `0x89` 普通重连；`0x8e`（Session taken over）、协议错误及永久认证拒绝不重连。
 - 初始公开 CONNECT 仍只产生一次 `on_connect`；每次内部 attempt 由 `on_reconnect` 报告。
-- `max_attempts` 是每次掉线后的自动 attempt 上限，0 表示不限制；成功连接会重置 attempt 和退避。
+- `max_attempts` 限制一次掉线后的自动重连次数，0 表示不限制。若需重放未完成的 QoS 报文，
+  等该次交换结束后再重置计数和退避，避免连续重放中断耗尽资源。
 
 `refresh_connect` 和 `on_reconnect` 都运行在 client worker thread。回调不能执行阻塞网络 I/O；
 刷新所需数据应提前准备，重型工作交给应用拥有的有界 worker pool。回调不能销毁同一个 client。
@@ -220,7 +221,12 @@ rc = flowie_mqtt_client_create_ex(&config, &resilience, &client);
 
 `timeout_ms` 限制每条命令开始执行后的总时间，覆盖传输连接、AUTH、报文分片及 QoS 的所有响应阶段；
 其他入站消息不会重置截止时间。排队时间和资源清理预算独立计算。回调不能被抢占，返回后会重新检查
-剩余时间。无命令时仍沿用该值限制空闲接收等待。
+剩余时间。空闲时，单次接收等待到期后 worker 继续轮询。
+
+worker 从上次成功发送 MQTT 报文开始计算**保活间隔**。MQTT 5 CONNACK 的
+Server Keep Alive 覆盖 CONNECT 的 `keep_alive`，协商值为 0 时关闭自动保活。
+空闲到期后自动发送 PINGREQ，等待 PINGRESP 超过 `timeout_ms` 会关闭连接并报告错误。
+自动保活不触发 `on_ping`，也不延长正在执行的命令的超时。
 
 已有独立重连监督器的封装不应再启用 `create_ex`，否则会形成两个连接状态推进者。此类封装可在
 `on_error` 或失败的 operation completion 回调内调用
@@ -287,6 +293,18 @@ Topic handler 使用 MQTT filter；多个 filter 匹配时按配置顺序调用�
 PUBLISH vector 是原子 admission：要么全部 topic 被接管，要么一个都不接管。每个 topic 按输入顺序产生
 一次 `on_publish` callback。
 
+同一 client 实例在 MQTT 5 的有效 Session Expiry Interval 非零或 MQTT 3.x
+的 Clean Session 为 0 时，跨断线保留 QoS 状态。手动和自动重连**恢复会话**都要求 Client ID 相同、
+未请求清理会话，且 CONNACK 的 Session Present 为 1。MQTT 3.1 没有这个标志，只能依赖
+Client ID 和 Clean Session 判断。建立新会话或销毁 client 会清理旧状态，客户端不写磁盘。
+
+- 重复的入站 QoS 2 PUBLISH 只重发 PUBREC，已成功处理的消息不再调用 handler。
+- `on_connect` 或 `on_reconnect` 返回后，worker 先完成中断的出站 QoS 1/2 交换，再处理新命令。
+  PUBLISH 沿用原报文标识符并设置 DUP。成功收到 PUBREC 后只重发 PUBREL。旧连接的 Topic Alias
+  会替换为完整主题。QoS 0 不重放。
+- 原命令的 `on_publish` 报告当次中断，后续协议重放不会再次调用它。网络错误时消息仍可能送达，
+  应用自行重新提交前应考虑业务去重。重放再次断线时，由 `on_error` 报告后台错误。
+
 MQTT 5 成功 CONNACK 中的 Maximum Packet Size、Maximum QoS、Retain Available 和 Topic Alias Maximum
 会约束后续发送；违反 broker 声明的 PUBLISH 在发送前失败。当前 command worker 对 QoS 1/2 串行执行，
 因此任一时刻最多只有一个发往 broker 的 QoS PUBLISH，天然不超过合法的 Receive Maximum 下限 1。
@@ -296,6 +314,8 @@ MQTT 5 成功 CONNACK 中的 Maximum Packet Size、Maximum QoS、Retain Availabl
 默认 command queue 为 64 条、4 MiB owned bytes，默认最大 packet 为 1 MiB。生产环境应按峰值请求和可接受
 内存设置 `command_queue_capacity`、`command_queue_max_bytes`、`max_packet_size` 和
 `max_inbound_qos2`，并将 queue-full 作为显式背压处理，不能无限重试。
+重连期间还可能保留一条已经出队的 QoS 1/2 命令。持久会话首次使用出站 Topic Alias 时，
+按 Broker 声明的上限分配索引，每个已绑定的别名持有一个主题名副本，连接关闭时释放索引。
 
 真实 client 回归参考
 [test_flowie_mqtt_client_transport.c](../flowie/client/tests/test_flowie_mqtt_client_transport.c)。

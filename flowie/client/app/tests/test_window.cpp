@@ -109,17 +109,22 @@ namespace {
   }
   bool pump_until(const std::function<bool()> &ready) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+    // Timers can replenish the queue faster than the UI thread drains it.
+    constexpr unsigned batch = 16;
     do {
       MSG message;
-      while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+      unsigned dispatched = 0;
+      while (dispatched < batch && PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
         if (message.message == WM_QUIT) ++quit_messages;
         else {
           TranslateMessage(&message);
           DispatchMessageW(&message);
         }
+        ++dispatched;
+        if (std::chrono::steady_clock::now() >= deadline) break;
       }
       if (ready()) return true;
-      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      if (!dispatched) std::this_thread::sleep_for(std::chrono::milliseconds(5));
     } while (std::chrono::steady_clock::now() < deadline);
     return false;
   }
@@ -419,6 +424,43 @@ namespace {
   };
 } // namespace
 suite("Workbench native window") {
+  it("checks readiness while more messages are waiting on the UI thread") {
+    constexpr UINT marker = WM_APP + 73;
+    constexpr int posted = 64;
+    MSG message{};
+    PeekMessageW(&message, nullptr, 0, 0, PM_NOREMOVE); // Ensure the thread has a queue.
+    for (int i = 0; i < posted; ++i)
+      check_true(PostThreadMessageW(GetCurrentThreadId(), marker, 0, 0) != FALSE);
+    const bool ready = pump_until([] { return true; });
+    int remaining = 0;
+    while (PeekMessageW(&message, nullptr, marker, marker, PM_REMOVE)) ++remaining;
+    check_true(ready);
+    check_greater(remaining, 0);
+    check_less(remaining, posted);
+  }
+
+  it("keeps TLS controls disabled without toggling them during idle timer ticks") {
+    WindowFixture view;
+    const HWND ca = view.control(MainWindow::ca);
+    check_false(IsWindowEnabled(ca));
+    unsigned changes = 0;
+    const SUBCLASSPROC observe = [](HWND window, UINT message, WPARAM wparam, LPARAM lparam,
+                                    UINT_PTR, DWORD_PTR context) -> LRESULT {
+      if (message == WM_ENABLE) ++*reinterpret_cast<unsigned *>(context);
+      return DefSubclassProc(window, message, wparam, lparam);
+    };
+    check_true(SetWindowSubclass(ca, observe, 1, reinterpret_cast<DWORD_PTR>(&changes)) != FALSE);
+    for (int i = 0; i < 5; ++i) SendMessageW(*view.window, WM_TIMER, 1, 0);
+    check_true(RemoveWindowSubclass(ca, observe, 1) != FALSE);
+    check_equal(changes, 0u);
+    const HWND transport = view.control(MainWindow::transport);
+    SendMessageW(transport, CB_SETCURSEL, 1, 0);
+    SendMessageW(*view.window, WM_COMMAND, MAKEWPARAM(MainWindow::transport, CBN_SELCHANGE),
+                 reinterpret_cast<LPARAM>(transport));
+    check_true(IsWindowEnabled(ca));
+    check_false(IsWindowEnabled(view.control(MainWindow::path)));
+  }
+
   it("validates JSON, connects, subscribes and displays the received payload through real "
      "controls") {
     LoopbackBroker broker;
@@ -488,6 +530,7 @@ suite("Workbench native window") {
     check_true(pump_until(
         [&] { return IsWindowEnabled(view.control(MainWindow::subscribe_button)) != FALSE; }));
     view.click(MainWindow::subscribe_button);
+    check_false(IsWindowEnabled(view.control(MainWindow::publish_button)));
     check_true(pump_until([&] {
       return view.text(MainWindow::status).find(L"broker rejected") != std::wstring::npos;
     }));
@@ -1722,11 +1765,22 @@ suite("Workbench multiple publishers and subscribers") {
     };
     check_visible_buttons();
     check_true((GetWindowLongPtrW(view.close_button(7), GWL_STYLE) & WS_VISIBLE) != 0);
+    const HWND last = view.active();
     view.select(0);
     check_visible_buttons();
     check_true((GetWindowLongPtrW(view.close_button(0), GWL_STYLE) & WS_VISIBLE) != 0);
-    view.window.MoveWindow(0, 0, 1200, 760, TRUE);
+    RECT before{}, hidden{}, visible{}, restored{};
+    check_true(GetClientRect(last, &before) != FALSE);
+    view.window.MoveWindow(0, 0, MulDiv(1200, dpi, 96), MulDiv(760, dpi, 96), TRUE);
     check_visible_buttons();
+    check_true(GetClientRect(last, &hidden) != FALSE);
+    check_true(EqualRect(&hidden, &before) != FALSE);
+    check_true(GetClientRect(view.active(), &visible) != FALSE);
+    check_greater(visible.right, before.right);
+    view.select(7);
+    check_true(view.active() == last);
+    check_true(GetClientRect(last, &restored) != FALSE);
+    check_true(EqualRect(&visible, &restored) != FALSE);
   }
   it("disables repeated tab closes during CONNECT drain and supports Ctrl+W on the remaining "
      "client") {

@@ -1,5 +1,5 @@
 #include "flowie.h"
-#include "orm_flow.h"
+#include "test_protocol_sqlite.h"
 #include "test_cnet.h"
 
 #include <shared/orm/orm.h>
@@ -106,30 +106,6 @@ static void visit_from_another_caller(void *context) {
   visit->caller_thread = sync_thread_current_token();
   visit->status = flowie_protocol_repository_retained_visit(
       visit->repository, visit_on_storage_owner, visit);
-}
-
-static int repository_execute_sqlite(const char *path, const char *sql) {
-  orm_error_t error;
-  orm_option_t filename;
-  orm_config_t config;
-  orm_connection_t *connection = NULL;
-  orm_query_t *query = NULL;
-  orm_result_t *result = NULL;
-  orm_status_t status;
-  orm_error_init(&error);
-  orm_config(&config);
-  filename.keyword = orm_view("filename");
-  filename.value = orm_view(path);
-  config.driver = orm_view("sqlite");
-  config.options = &filename;
-  config.option_count = 1u;
-  status = flowie_orm_connect(&config, &connection, &error);
-  if (status == ORM_STATUS_OK) status = orm_raw(connection, orm_view(sql), &query, &error);
-  if (status == ORM_STATUS_OK) status = orm_query_execute(query, &result, &error);
-  orm_result_destroy(result);
-  orm_query_destroy(query);
-  orm_disconnect(connection);
-  return status == ORM_STATUS_OK ? SALTS_OK : SALTS_EIO;
 }
 
 typedef struct repository_will_probe_s {
@@ -453,6 +429,17 @@ spec("flowie typed protocol repository") {
                 SALTS_ENOSPC);
     check_equal(visit.retained, 1u);
 
+  }
+
+  it("rejects overflow in aggregate statement parameter budgets") {
+    flowie_protocol_repository_config_t config = repository_config(1);
+    config.limits.max_packet_size = SIZE_MAX / 2u + 1u;
+    check_equal(flowie_protocol_repository_open(&config, &repository), SALTS_ERANGE);
+    check_null(repository);
+    config = repository_config(1);
+    config.limits.max_client_id_size = SIZE_MAX;
+    check_equal(flowie_protocol_repository_open(&config, &repository), SALTS_ERANGE);
+    check_null(repository);
   }
 
   it("rejects unrepresentable result row budgets") {

@@ -122,7 +122,10 @@ struct flowie_mqtt_client_s {
   size_t socket_send_buffer_bytes;
   uint16_t server_receive_maximum;
   uint16_t server_topic_alias_maximum;
-  uint16_t server_keep_alive;
+  tstr *outbound_aliases;
+  uint16_t keep_alive_seconds;
+  uint64_t last_sent_ms;
+  uint64_t ping_deadline_ms;
   uint8_t server_maximum_qos;
   uint8_t server_retain_available;
   flowie_mqtt_client_topic_handler_t *topic_handlers;
@@ -157,6 +160,13 @@ struct flowie_mqtt_client_s {
   size_t recv_offset;
   size_t pending_packet_size;
   uint16_t next_packet_id;
+  /* Worker-owned session state survives a transport replacement. Serial
+   * command execution permits just one outbound QoS exchange at a time. */
+  tstr session_client_id;
+  int session_persistent;
+  flowie_mqtt_client_command_t *pending_publish;
+  tstr pending_topic;
+  int pending_pubrel;
   hash_set_t inbound_qos2;
   int framing_initialized;
   int qos2_initialized;
@@ -215,12 +225,13 @@ struct flowie_mqtt_client_s {
 
 static SALTS_THREAD_LOCAL flowie_mqtt_client_t *flowie_mqtt_client_current;
 static int flowie_mqtt_client_seal_managed_dial(flowie_mqtt_client_t *client);
+static void flowie_mqtt_client_session_clear(flowie_mqtt_client_t *client);
 
 static int flowie_mqtt_client_connect_operation(flowie_mqtt_client_t *client,
                                                 const flowie_mqtt_connect_packet_t *packet,
                                                 flowie_mqtt_control_packet_view_t *connack);
 static int flowie_mqtt_client_publish_operation(flowie_mqtt_client_t *client,
-                                                const flowie_mqtt_publish_packet_t *packet,
+                                                flowie_mqtt_client_command_t *command,
                                                 flowie_mqtt_control_packet_view_t *ack);
 static int flowie_mqtt_client_subscribe_operation(flowie_mqtt_client_t *client,
                                                   const flowie_mqtt_subscribe_packet_t *packet,
@@ -649,19 +660,27 @@ static void flowie_mqtt_client_transport_close(flowie_mqtt_client_t *client, int
   if (!client->network_dial_initialized) client->network_receive_pending = 0;
   client->network_send_ready = 0;
   client->network_status = SALTS_OK;
+  if (client->state == FLOWIE_MQTT_CLIENT_CONNECTED && !client->session_persistent)
+    flowie_mqtt_client_session_clear(client);
   client->state = FLOWIE_MQTT_CLIENT_DISCONNECTED;
   atomic_store_explicit(&client->public_connected, 0, memory_order_release);
   client->version = FLOWIE_MQTT_VERSION_UNSPECIFIED;
   tstr_freep(&client->auth_method);
   client->outbound_max_packet_size = client->max_packet_size;
   client->server_receive_maximum = UINT16_MAX;
+  if (client->outbound_aliases) {
+    for (size_t i = 0u; i < client->server_topic_alias_maximum; ++i)
+      tstr_freep(&client->outbound_aliases[i]);
+    free(client->outbound_aliases);
+    client->outbound_aliases = NULL;
+  }
   client->server_topic_alias_maximum = 0u;
-  client->server_keep_alive = 0u;
+  client->keep_alive_seconds = 0u;
+  client->ping_deadline_ms = 0u;
   client->server_maximum_qos = 2u;
   client->server_retain_available = 1u;
   client->pending_packet_size = 0u;
   if (reset_framing && client->framing_initialized) bytes_reset(&client->framing);
-  if (client->qos2_initialized) hash_set_clear(&client->inbound_qos2);
 }
 
 static int flowie_mqtt_client_begin(flowie_mqtt_client_t *client, int require_connected) {
@@ -760,6 +779,16 @@ static void flowie_mqtt_client_command_destroy(flowie_mqtt_client_command_t *com
     crypto_wipe(command->owned_bytes, command->owned_size);
   free(command->owned_bytes);
   free(command);
+}
+
+static void flowie_mqtt_client_session_clear(flowie_mqtt_client_t *client) {
+  if (client->qos2_initialized) hash_set_clear(&client->inbound_qos2);
+  tstr_freep(&client->session_client_id);
+  tstr_freep(&client->pending_topic);
+  flowie_mqtt_client_command_destroy(client->pending_publish);
+  client->pending_publish = NULL;
+  client->pending_pubrel = 0;
+  client->session_persistent = 0;
 }
 
 static int flowie_mqtt_client_command_allocate(flowie_mqtt_client_command_t *command, size_t size,
@@ -1015,7 +1044,7 @@ static uint16_t flowie_mqtt_client_packet_id(flowie_mqtt_client_t *client) {
   return packet_id;
 }
 
-static int flowie_mqtt_client_send(flowie_mqtt_client_t *client, size_t written) {
+static int flowie_mqtt_client_transport_send(flowie_mqtt_client_t *client, size_t written) {
   uint64_t deadline_ms;
   uint32_t remaining_ms;
   int status;
@@ -1057,6 +1086,40 @@ static int flowie_mqtt_client_send(flowie_mqtt_client_t *client, size_t written)
                                            : SALTS_ECONNRESET);
 }
 
+static int flowie_mqtt_client_send(flowie_mqtt_client_t *client, size_t written) {
+  const int rc = flowie_mqtt_client_transport_send(client, written);
+  if (rc == SALTS_OK) client->last_sent_ms = monotonic_ms();
+  return rc;
+}
+
+/* One outstanding probe per connection. A public PING can join a pending
+ * automatic probe, but only the explicit command has a completion callback. */
+static int flowie_mqtt_client_start_ping(flowie_mqtt_client_t *client) {
+  size_t written = 0u;
+  if (client->ping_deadline_ms) return SALTS_OK;
+  int rc = flowie_mqtt_pingreq_encode(client->version, (uint8_t *)client->send_buffer,
+                                     client->outbound_max_packet_size, &written);
+  if (rc != FLOWIE_MQTT_PARSE_OK) return flowie_mqtt_client_parse_status(rc);
+  rc = flowie_mqtt_client_send(client, written);
+  if (rc != SALTS_OK) return rc;
+  if (client->timeout_ms > UINT64_MAX - client->last_sent_ms) return SALTS_ERANGE;
+  client->ping_deadline_ms = client->last_sent_ms + client->timeout_ms;
+  return SALTS_OK;
+}
+
+/* Run inside both the idle read and the command wait. Incoming traffic
+ * does not extend the interval, nor does a ping extend a command deadline. */
+static int flowie_mqtt_client_keep_alive(flowie_mqtt_client_t *client) {
+  if (client->state != FLOWIE_MQTT_CLIENT_CONNECTED) return SALTS_OK;
+  const uint64_t now = monotonic_ms();
+  if (client->ping_deadline_ms)
+    return now < client->ping_deadline_ms ? SALTS_OK : SALTS_ETIMEDOUT;
+  if (!client->keep_alive_seconds ||
+      now - client->last_sent_ms < (uint64_t)client->keep_alive_seconds * 1000u)
+    return SALTS_OK;
+  return flowie_mqtt_client_start_ping(client);
+}
+
 static int flowie_mqtt_client_transport_receive(flowie_mqtt_client_t *client,
                                                 int at_packet_boundary) {
   uint64_t deadline_ms;
@@ -1075,6 +1138,8 @@ static int flowie_mqtt_client_transport_receive(flowie_mqtt_client_t *client,
       rc = flowie_mqtt_client_should_interrupt(client);
       if (rc != SALTS_OK) return rc;
       if (monotonic_ms() >= deadline_ms) return deadline_status;
+      rc = flowie_mqtt_client_keep_alive(client);
+      if (rc != SALTS_OK) return rc;
       slice = flowie_mqtt_client_poll_slice(deadline_ms);
       rc = chttp_websocket_client_receive(&client->websocket, slice, &event);
       if (rc == SALTS_ETIMEDOUT) continue;
@@ -1109,6 +1174,10 @@ static int flowie_mqtt_client_transport_receive(flowie_mqtt_client_t *client,
     rc = flowie_mqtt_client_should_interrupt(client);
     if (rc != SALTS_OK) return rc;
     if (monotonic_ms() >= deadline_ms) return deadline_status;
+    rc = flowie_mqtt_client_keep_alive(client);
+    if (rc != SALTS_OK) return rc;
+    /* A ping write can poll and complete this same receive credit. */
+    if (client->network_receive_ready || client->network_terminal) break;
     rc = flowie_mqtt_client_poll_managed(client, flowie_mqtt_client_poll_slice(deadline_ms), &events);
     if (rc != SALTS_OK) return rc;
   }
@@ -1118,26 +1187,78 @@ static int flowie_mqtt_client_transport_receive(flowie_mqtt_client_t *client,
                                               : SALTS_ECONNRESET);
 }
 
+static int flowie_mqtt_client_read_expiry(flowie_mqtt_span_t properties, int *persistent) {
+  flowie_mqtt_property_block_view_t block = FLOWIE_MQTT_PROPERTY_BLOCK_VIEW_INIT;
+  flowie_mqtt_property_iterator_t it = FLOWIE_MQTT_PROPERTY_ITERATOR_INIT;
+  flowie_mqtt_property_view_t prop = FLOWIE_MQTT_PROPERTY_VIEW_INIT;
+  if (!properties.size) return SALTS_OK;
+  block.values = properties;
+  int rc = flowie_mqtt_property_iterator_init(&block, &it);
+  if (rc != FLOWIE_MQTT_PARSE_OK) return flowie_mqtt_client_parse_status(rc);
+  while ((rc = flowie_mqtt_property_iterator_next(&it, &prop)) == FLOWIE_MQTT_PARSE_OK) {
+    if (prop.identifier == FLOWIE_MQTT_PROPERTY_SESSION_EXPIRY_INTERVAL)
+      *persistent = prop.integer != 0u;
+  }
+  return rc == FLOWIE_MQTT_PARSE_NEED_MORE ? SALTS_OK : flowie_mqtt_client_parse_status(rc);
+}
+
+/* Only an accepted CONNACK decides whether the old QoS state still belongs
+ * to this client. Rejected attempts must leave that state untouched. */
+static int flowie_mqtt_client_session_start(flowie_mqtt_client_t *client,
+                                            const flowie_mqtt_connect_packet_t *connect,
+                                            int session_present, flowie_mqtt_span_t id,
+                                            int persistent) {
+  if (connect->clean_start && session_present) return SALTS_EPROTO;
+  /* MQTT 3.1 has no Session Present bit. Non-clean reconnects with the
+   * same Client ID retain state as specified by that protocol. */
+  const int resume = !connect->clean_start &&
+      (session_present || connect->version == FLOWIE_MQTT_VERSION_3_1) &&
+      client->session_client_id && id.size && tstr_len(client->session_client_id) == id.size &&
+      memcmp(client->session_client_id, id.data, id.size) == 0;
+  if (!resume) {
+    flowie_mqtt_client_session_clear(client);
+    if (persistent && id.size) {
+      client->session_client_id = tstr_new_len(id.data, id.size);
+      if (!client->session_client_id) return SALTS_ENOMEM;
+    }
+  }
+  client->session_persistent = persistent && client->session_client_id != NULL;
+  return SALTS_OK;
+}
+
 static int flowie_mqtt_client_negotiate_connack(flowie_mqtt_client_t *client,
+                                                const flowie_mqtt_connect_packet_t *connect,
                                                 const flowie_mqtt_control_packet_view_t *connack) {
   flowie_mqtt_property_iterator_t iterator = FLOWIE_MQTT_PROPERTY_ITERATOR_INIT;
   flowie_mqtt_property_view_t property = FLOWIE_MQTT_PROPERTY_VIEW_INIT;
+  flowie_mqtt_span_t id = connect->client_id;
+  int persistent = !connect->clean_start;
   int rc;
-  if (!client || !connack) return SALTS_EINVAL;
   client->outbound_max_packet_size = client->max_packet_size;
   client->server_receive_maximum = UINT16_MAX;
   client->server_topic_alias_maximum = 0u;
-  client->server_keep_alive = 0u;
+  client->keep_alive_seconds = connect->keep_alive;
   client->server_maximum_qos = 2u;
   client->server_retain_available = 1u;
-  if (client->version != FLOWIE_MQTT_VERSION_5 || connack->properties.values.size == 0u)
-    return SALTS_OK;
+  if (client->version != FLOWIE_MQTT_VERSION_5)
+    return flowie_mqtt_client_session_start(client, connect, connack->session_present, id, persistent);
+  persistent = 0;
+  rc = flowie_mqtt_client_read_expiry(connect->properties, &persistent);
+  if (rc != SALTS_OK) return rc;
+  if (!connack->properties.values.size)
+    return flowie_mqtt_client_session_start(client, connect, connack->session_present, id, persistent);
   rc = flowie_mqtt_client_auth_method_matches(client, &connack->properties, 0);
   if (rc != SALTS_OK) return rc;
   rc = flowie_mqtt_property_iterator_init(&connack->properties, &iterator);
   if (rc != FLOWIE_MQTT_PARSE_OK) return SALTS_EPROTO;
   while ((rc = flowie_mqtt_property_iterator_next(&iterator, &property)) == FLOWIE_MQTT_PARSE_OK) {
     switch (property.identifier) {
+    case FLOWIE_MQTT_PROPERTY_SESSION_EXPIRY_INTERVAL:
+      persistent = property.integer != 0u;
+      break;
+    case FLOWIE_MQTT_PROPERTY_ASSIGNED_CLIENT_IDENTIFIER:
+      if (!id.size) id = property.value;
+      break;
     case FLOWIE_MQTT_PROPERTY_RECEIVE_MAXIMUM:
       client->server_receive_maximum = (uint16_t)property.integer;
       break;
@@ -1149,7 +1270,7 @@ static int flowie_mqtt_client_negotiate_connack(flowie_mqtt_client_t *client,
       client->server_topic_alias_maximum = (uint16_t)property.integer;
       break;
     case FLOWIE_MQTT_PROPERTY_SERVER_KEEP_ALIVE:
-      client->server_keep_alive = (uint16_t)property.integer;
+      client->keep_alive_seconds = (uint16_t)property.integer;
       break;
     case FLOWIE_MQTT_PROPERTY_MAXIMUM_QOS:
       client->server_maximum_qos = (uint8_t)property.integer;
@@ -1161,12 +1282,19 @@ static int flowie_mqtt_client_negotiate_connack(flowie_mqtt_client_t *client,
       break;
     }
   }
-  return rc == FLOWIE_MQTT_PARSE_NEED_MORE ? SALTS_OK : SALTS_EPROTO;
+  if (rc != FLOWIE_MQTT_PARSE_NEED_MORE) return SALTS_EPROTO;
+  return flowie_mqtt_client_session_start(client, connect, connack->session_present, id, persistent);
 }
 
-static int
-flowie_mqtt_client_publish_capabilities_validate(const flowie_mqtt_client_t *client,
-                                                 const flowie_mqtt_publish_packet_t *packet) {
+typedef struct flowie_mqtt_client_alias_s {
+  uint16_t id;
+  size_t offset;
+  size_t size;
+} flowie_mqtt_client_alias_t;
+
+static int flowie_mqtt_client_publish_capabilities_validate(
+    const flowie_mqtt_client_t *client, const flowie_mqtt_publish_packet_t *packet,
+    flowie_mqtt_client_alias_t *alias) {
   flowie_mqtt_property_block_view_t block = FLOWIE_MQTT_PROPERTY_BLOCK_VIEW_INIT;
   flowie_mqtt_property_iterator_t iterator = FLOWIE_MQTT_PROPERTY_ITERATOR_INIT;
   flowie_mqtt_property_view_t property = FLOWIE_MQTT_PROPERTY_VIEW_INIT;
@@ -1180,12 +1308,52 @@ flowie_mqtt_client_publish_capabilities_validate(const flowie_mqtt_client_t *cli
   block.values = packet->properties;
   rc = flowie_mqtt_property_iterator_init(&block, &iterator);
   if (rc != FLOWIE_MQTT_PARSE_OK) return SALTS_EPROTO;
-  while ((rc = flowie_mqtt_property_iterator_next(&iterator, &property)) == FLOWIE_MQTT_PARSE_OK) {
-    if (property.identifier == FLOWIE_MQTT_PROPERTY_TOPIC_ALIAS &&
-        (property.integer == 0u || property.integer > client->server_topic_alias_maximum))
+  for (;;) {
+    const uint8_t *start = iterator.cursor;
+    rc = flowie_mqtt_property_iterator_next(&iterator, &property);
+    if (rc != FLOWIE_MQTT_PARSE_OK) break;
+    if (property.identifier != FLOWIE_MQTT_PROPERTY_TOPIC_ALIAS) continue;
+    if (!property.integer || property.integer > client->server_topic_alias_maximum)
       return SALTS_ENOTSUP;
+    alias->id = (uint16_t)property.integer;
+    alias->offset = (size_t)(start - packet->properties.data);
+    alias->size = (size_t)(iterator.cursor - start);
   }
   return rc == FLOWIE_MQTT_PARSE_NEED_MORE ? SALTS_OK : SALTS_EPROTO;
+}
+
+/* Aliases belong to the transport. Remember bindings (including QoS 0) only
+ * when a future QoS exchange could outlive this connection. */
+static int flowie_mqtt_client_bind_alias(flowie_mqtt_client_t *client, uint16_t id,
+                                         flowie_mqtt_span_t topic) {
+  if (!topic.size)
+    return client->outbound_aliases && client->outbound_aliases[id - 1u] ? SALTS_OK : SALTS_EPROTO;
+  if (!client->outbound_aliases) {
+    client->outbound_aliases = calloc(client->server_topic_alias_maximum, sizeof(tstr));
+    if (!client->outbound_aliases) return SALTS_ENOMEM;
+  }
+  tstr name = tstr_new_len(topic.data, topic.size);
+  if (!name) return SALTS_ENOMEM;
+  tstr_freep(&client->outbound_aliases[id - 1u]);
+  client->outbound_aliases[id - 1u] = name;
+  return SALTS_OK;
+}
+
+/* The command owns its property bytes. Detach a borrowed alias name before
+ * transport teardown and retain all other properties in their original order. */
+static void flowie_mqtt_client_detach_alias(flowie_mqtt_client_t *client,
+                                            flowie_mqtt_client_command_t *command,
+                                            flowie_mqtt_client_alias_t alias) {
+  flowie_mqtt_publish_packet_t *packet = &command->packet.publish;
+  uint8_t *property = command->owned_bytes + packet->topic.size + alias.offset;
+  memmove(property, property + alias.size, packet->properties.size - alias.offset - alias.size);
+  packet->properties.size -= alias.size;
+  if (!packet->topic.size) {
+    client->pending_topic = client->outbound_aliases[alias.id - 1u];
+    client->outbound_aliases[alias.id - 1u] = NULL;
+    packet->topic.data = (const uint8_t *)client->pending_topic;
+    packet->topic.size = tstr_len(client->pending_topic);
+  }
 }
 
 static int flowie_mqtt_client_send_control(flowie_mqtt_client_t *client,
@@ -1241,7 +1409,9 @@ static int flowie_mqtt_client_receive_packet(flowie_mqtt_client_t *client,
       return SALTS_ETIMEDOUT;
     if (client->network_receive_ready && client->network_receive_status != SALTS_OK)
       return client->network_receive_status;
-    int rc = bytes_view(&client->framing, &bytes);
+    int rc = flowie_mqtt_client_keep_alive(client);
+    if (rc != SALTS_OK) return rc;
+    rc = bytes_view(&client->framing, &bytes);
     if (rc != SALTS_OK) return rc;
     if (bytes.size != 0u) {
       rc = flowie_mqtt_packet_parse(bytes.data, bytes.size, &options, &packet, &consumed, NULL);
@@ -1379,6 +1549,10 @@ static int flowie_mqtt_client_handle_unsolicited(flowie_mqtt_client_t *client,
   switch (packet->type) {
   case FLOWIE_MQTT_PACKET_PUBLISH:
     return flowie_mqtt_client_handle_publish(client, packet);
+  case FLOWIE_MQTT_PACKET_PINGRESP:
+    *handled = client->ping_deadline_ms != 0u;
+    client->ping_deadline_ms = 0u;
+    return SALTS_OK;
   case FLOWIE_MQTT_PACKET_PUBREL:
     return flowie_mqtt_client_handle_pubrel(client, packet);
   case FLOWIE_MQTT_PACKET_DISCONNECT: {
@@ -1432,9 +1606,13 @@ static int flowie_mqtt_client_wait_control(flowie_mqtt_client_t *client,
       if (rc != SALTS_OK) return rc;
       continue;
     }
-    rc = flowie_mqtt_client_handle_unsolicited(client, &packet, &handled);
-    if (rc != SALTS_OK) return rc;
-    if (handled) continue;
+    if (expected == FLOWIE_MQTT_PACKET_PINGRESP && packet.type == expected) {
+      client->ping_deadline_ms = 0u;
+    } else {
+      rc = flowie_mqtt_client_handle_unsolicited(client, &packet, &handled);
+      if (rc != SALTS_OK) return rc;
+      if (handled) continue;
+    }
     if (packet.type != expected) return SALTS_EPROTO;
     rc = flowie_mqtt_control_packet_parse(&packet, &control);
     if (rc != FLOWIE_MQTT_PARSE_OK) return flowie_mqtt_client_parse_status(rc);
@@ -1567,7 +1745,8 @@ static void flowie_mqtt_client_run_reconnect(flowie_mqtt_client_t *client) {
   flowie_mqtt_client_report_reconnect(client, attempt, rc, response_ptr);
   if (flowie_mqtt_client_is_stopping(client)) return;
   if (rc == SALTS_OK && response.reason_code == 0u) {
-    flowie_mqtt_client_reconnect_cancel(client, 0);
+    /* A resumed exchange is part of this attempt until it completes. */
+    if (!client->pending_publish) flowie_mqtt_client_reconnect_cancel(client, 0);
     return;
   }
   if (rc == SALTS_OK && flowie_mqtt_client_reconnect_reason(response.reason_code)) {
@@ -1619,7 +1798,7 @@ static void flowie_mqtt_client_run_command(flowie_mqtt_client_t *client,
     }
     break;
   case FLOWIE_MQTT_CLIENT_COMMAND_PUBLISH:
-    rc = flowie_mqtt_client_publish_operation(client, &command->packet.publish, &response);
+    rc = flowie_mqtt_client_publish_operation(client, command, &response);
     if (rc == SALTS_OK && command->packet.publish.qos != 0u) response_ptr = &response;
     break;
   case FLOWIE_MQTT_CLIENT_COMMAND_SUBSCRIBE:
@@ -1683,6 +1862,30 @@ static void flowie_mqtt_client_run_command(flowie_mqtt_client_t *client,
 static void flowie_mqtt_client_worker_pump(flowie_mqtt_client_t *client) {
   for (;;) {
     flowie_mqtt_client_command_t *command = NULL;
+    /* Finish a resumed exchange before issuing a new packet ID. The CONNECT
+     * callback has returned, so consuming its borrowed CONNACK is safe. */
+    if (client->state == FLOWIE_MQTT_CLIENT_CONNECTED && client->pending_publish &&
+        !flowie_mqtt_client_is_stopping(client)) {
+      command = client->pending_publish;
+      client->pending_publish = NULL;
+      client->disconnect_reason_valid = 0;
+      int rc = flowie_mqtt_client_publish_operation(client, command, NULL);
+      if (client->pending_publish != command) {
+        flowie_mqtt_client_command_destroy(command);
+        tstr_freep(&client->pending_topic);
+      }
+      /* A negative PUBACK/PUBREC ends the exchange too. The caller already
+       * received the original failure. A legal rejection keeps MQTT usable. */
+      if (rc == SALTS_OK) {
+        flowie_mqtt_client_reconnect_cancel(client, 0);
+      } else if (!flowie_mqtt_client_is_stopping(client)) {
+        if (client->state == FLOWIE_MQTT_CLIENT_CONNECTED)
+          flowie_mqtt_client_transport_close(client, 1);
+        flowie_mqtt_client_report_error(client, rc);
+        flowie_mqtt_client_reconnect_after_failure(client, rc, client->reconnect_attempt != 0u);
+      }
+      continue;
+    }
     if (flowie_mqtt_client_command_pop(client, &command)) {
       flowie_mqtt_client_transport_close(client, 1);
       flowie_mqtt_client_reconnect_cancel(client, 1);
@@ -1691,7 +1894,7 @@ static void flowie_mqtt_client_worker_pump(flowie_mqtt_client_t *client) {
     }
     if (command) {
       flowie_mqtt_client_run_command(client, command);
-      flowie_mqtt_client_command_destroy(command);
+      if (client->pending_publish != command) flowie_mqtt_client_command_destroy(command);
       continue;
     }
     if (client->reconnect_pending) {
@@ -2283,6 +2486,7 @@ static void flowie_mqtt_client_finalize(flowie_mqtt_client_t *client) {
   flowie_mqtt_client_command_t *command = NULL;
   /* All borrowed native contexts have completed before freeing user data. */
   flowie_mqtt_client_transport_close(client, 1);
+  flowie_mqtt_client_session_clear(client);
   if (client->command_queue_initialized) {
     while (deque_pop_front(&client->commands, &command) == STL_OK)
       flowie_mqtt_client_command_destroy(command);
@@ -2783,7 +2987,6 @@ static int flowie_mqtt_client_connect_operation(flowie_mqtt_client_t *client,
                                                          : (flowie_mqtt_span_t){0});
   if (rc != SALTS_OK) goto done;
   bytes_reset(&client->framing);
-  hash_set_clear(&client->inbound_qos2);
   client->version = packet->version;
   rc = flowie_mqtt_client_transport_connect(client);
   if (rc != SALTS_OK) goto fail;
@@ -2797,7 +3000,7 @@ static int flowie_mqtt_client_connect_operation(flowie_mqtt_client_t *client,
     rc = SALTS_OK;
     goto done;
   }
-  rc = flowie_mqtt_client_negotiate_connack(client, connack);
+  rc = flowie_mqtt_client_negotiate_connack(client, packet, connack);
   if (rc != SALTS_OK) goto fail;
   if (!flowie_mqtt_client_is_websocket(client) && client->network_dial_initialized) {
     cnet_managed_dial_snapshot snapshot = {0};
@@ -2820,58 +3023,68 @@ done:
 }
 
 static int flowie_mqtt_client_publish_operation(flowie_mqtt_client_t *client,
-                                                const flowie_mqtt_publish_packet_t *packet,
+                                                flowie_mqtt_client_command_t *command,
                                                 flowie_mqtt_control_packet_view_t *ack) {
-  flowie_mqtt_publish_packet_t encoded;
+  flowie_mqtt_publish_packet_t *packet = &command->packet.publish;
+  const int replay = packet->packet_id != 0u;
+  int attempted = replay;
+  flowie_mqtt_client_alias_t alias = {0};
   flowie_mqtt_control_packet_view_t received = FLOWIE_MQTT_CONTROL_PACKET_VIEW_INIT;
   size_t written = 0u;
-  uint16_t packet_id = 0u;
-  int rc;
-  if (!client || !packet || !flowie_mqtt_client_ack_output_valid(ack) || packet->packet_id != 0u)
-    return SALTS_EINVAL;
-  rc = flowie_mqtt_client_begin(client, 1);
+  int rc = flowie_mqtt_client_begin(client, 1);
   if (rc != SALTS_OK) return rc;
-  encoded = *packet;
-  if (encoded.version != client->version) {
+  if (packet->version != client->version) {
     rc = SALTS_EPROTO;
     goto done;
   }
-  rc = flowie_mqtt_client_publish_capabilities_validate(client, &encoded);
+  if (!client->pending_pubrel) {
+    rc = flowie_mqtt_client_publish_capabilities_validate(client, packet, &alias);
+    if (rc != SALTS_OK) goto done;
+    if (replay)
+      packet->duplicate = 1u;
+    else if (packet->qos != 0u)
+      packet->packet_id = flowie_mqtt_client_packet_id(client);
+    rc = flowie_mqtt_publish_packet_encode(packet, (uint8_t *)client->send_buffer,
+                                           client->outbound_max_packet_size, &written);
+    if (rc != FLOWIE_MQTT_PARSE_OK) {
+      rc = flowie_mqtt_client_parse_status(rc);
+      goto done;
+    }
+    if (alias.id && client->session_persistent) {
+      rc = flowie_mqtt_client_bind_alias(client, alias.id, packet->topic);
+      if (rc != SALTS_OK) goto done;
+    }
+    attempted = 1;
+    rc = flowie_mqtt_client_send(client, written);
+    if (rc != SALTS_OK) goto done;
+    if (packet->qos == 0u) goto done;
+    rc = flowie_mqtt_client_wait_control(
+        client, packet->qos == 1u ? FLOWIE_MQTT_PACKET_PUBACK : FLOWIE_MQTT_PACKET_PUBREC,
+        packet->packet_id, &received);
+    if (rc != SALTS_OK) goto done;
+    if (packet->qos == 1u || received.reason_code >= 0x80u) goto done;
+    client->pending_pubrel = 1;
+  }
+  rc = flowie_mqtt_client_send_control(client, FLOWIE_MQTT_PACKET_PUBREL, packet->packet_id, 0u);
   if (rc != SALTS_OK) goto done;
-  if (encoded.qos != 0u) {
-    packet_id = flowie_mqtt_client_packet_id(client);
-    encoded.packet_id = packet_id;
-  }
-  rc = flowie_mqtt_publish_packet_encode(&encoded, (uint8_t *)client->send_buffer,
-                                         client->outbound_max_packet_size, &written);
-  if (rc != FLOWIE_MQTT_PARSE_OK) {
-    rc = flowie_mqtt_client_parse_status(rc);
-    goto done;
-  }
-  rc = flowie_mqtt_client_send(client, written);
-  if (rc != SALTS_OK) goto fail;
-  if (encoded.qos == 0u) {
-    if (ack) *ack = received;
-    goto done;
-  }
-  rc = flowie_mqtt_client_wait_control(
-      client, encoded.qos == 1u ? FLOWIE_MQTT_PACKET_PUBACK : FLOWIE_MQTT_PACKET_PUBREC, packet_id,
-      &received);
-  if (rc != SALTS_OK) goto fail;
-  if (encoded.qos == 1u || received.reason_code >= 0x80u) {
-    if (ack) *ack = received;
-    goto done;
-  }
-  rc = flowie_mqtt_client_send_control(client, FLOWIE_MQTT_PACKET_PUBREL, packet_id, 0u);
-  if (rc != SALTS_OK) goto fail;
-  rc = flowie_mqtt_client_wait_control(client, FLOWIE_MQTT_PACKET_PUBCOMP, packet_id, &received);
-  if (rc != SALTS_OK) goto fail;
-  if (ack) *ack = received;
-  goto done;
+  rc = flowie_mqtt_client_wait_control(client, FLOWIE_MQTT_PACKET_PUBCOMP, packet->packet_id,
+                                       &received);
+  if (rc != SALTS_OK) goto done;
+  client->pending_pubrel = 0;
 
-fail:
-  flowie_mqtt_client_transport_close(client, 1);
 done:
+  if (rc == SALTS_OK) {
+    if (ack) *ack = received;
+  } else if (attempted) {
+    /* One command completion, even when the session must finish this
+     * exchange later with the original packet identifier. */
+    if (packet->qos && client->session_persistent) {
+      if (alias.id && !client->pending_pubrel)
+        flowie_mqtt_client_detach_alias(client, command, alias);
+      client->pending_publish = command;
+    }
+    flowie_mqtt_client_transport_close(client, 1);
+  }
   flowie_mqtt_client_end(client);
   return rc;
 }
@@ -2966,20 +3179,12 @@ done:
 }
 
 static int flowie_mqtt_client_ping_operation(flowie_mqtt_client_t *client) {
-  size_t written = 0u;
   int rc = flowie_mqtt_client_begin(client, 1);
   if (rc != SALTS_OK) return rc;
-  rc = flowie_mqtt_pingreq_encode(client->version, (uint8_t *)client->send_buffer,
-                                  client->outbound_max_packet_size, &written);
-  if (rc != FLOWIE_MQTT_PARSE_OK) {
-    rc = flowie_mqtt_client_parse_status(rc);
-    goto done;
-  }
-  rc = flowie_mqtt_client_send(client, written);
+  rc = flowie_mqtt_client_start_ping(client);
   if (rc == SALTS_OK)
     rc = flowie_mqtt_client_wait_control(client, FLOWIE_MQTT_PACKET_PINGRESP, 0u, NULL);
   if (rc != SALTS_OK) flowie_mqtt_client_transport_close(client, 1);
-done:
   flowie_mqtt_client_end(client);
   return rc;
 }
@@ -3055,8 +3260,15 @@ static int flowie_mqtt_client_disconnect_operation(flowie_mqtt_client_t *client,
   packet.properties = properties;
   rc = flowie_mqtt_control_packet_encode(&packet, (uint8_t *)client->send_buffer,
                                          client->outbound_max_packet_size, &written);
-  if (rc == FLOWIE_MQTT_PARSE_OK) rc = flowie_mqtt_client_send(client, written);
-  else rc = flowie_mqtt_client_parse_status(rc);
+  if (rc == FLOWIE_MQTT_PARSE_OK) {
+    int persistent = client->session_persistent;
+    rc = flowie_mqtt_client_read_expiry(properties, &persistent);
+    if (rc == SALTS_OK && persistent && !client->session_persistent) rc = SALTS_EPROTO;
+    if (rc == SALTS_OK) rc = flowie_mqtt_client_send(client, written);
+    if (rc == SALTS_OK) client->session_persistent = persistent;
+  } else {
+    rc = flowie_mqtt_client_parse_status(rc);
+  }
   flowie_mqtt_client_transport_close(client, 1);
   flowie_mqtt_client_end(client);
   return rc;

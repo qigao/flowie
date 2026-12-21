@@ -26,6 +26,20 @@ class EnvironmentFileTests(unittest.TestCase):
     def write(self, content):
         self.path.write_text(content, encoding='utf-8-sig')
 
+    def test_reissued_assets_use_distinct_archive_and_installation_paths(self):
+        original = {'digest': 'sha256:' + '1' * 64}
+        reissue = {'digest': 'sha256:' + '2' * 64}
+        root = self.path.parent
+        name = 'turbodb-0.1.18-windows-llvm-mingw-x64'
+        for directory, key in ((root / 'archives', name + '.tar'), (root, name)):
+            with self.subTest(key=key):
+                first = restore.release_cache_path(directory, key, original)
+                second = restore.release_cache_path(directory, key, reissue)
+                self.assertNotEqual(first, second)
+                self.assertNotEqual(second, directory / key)
+                self.assertEqual(second, restore.release_cache_path(directory, key, dict(reissue)))
+                self.assertTrue(second.name.endswith(key))
+
     def test_repository_example_supplies_every_required_release(self):
         environment = {}
         selected = restore.load_environment_file(
@@ -189,6 +203,23 @@ class EnvironmentFileTests(unittest.TestCase):
 
 
 class ProducerQualificationTests(unittest.TestCase):
+    def test_shared_sdk_archive_must_match_each_consumer_even_after_reissue(self):
+        restored = {'salts-base': '1' * 64, 'cmeta': '2' * 64,
+                    'salts-utils': '3' * 64, 'salts-cnet': '4' * 64}
+        http = {key: {'sha256': digest} for key, digest in
+                zip(('base', 'cmeta', 'utils', 'cnet'), restored.values())}
+        db = {'dependencies': [{'key': name.upper().replace('-', '_'), 'sha256': digest}
+                               for name, digest in restored.items()]}
+        for repo, sdk in (('chttp', http), ('turbodb', db)):
+            restore.check_shared_sdk_digests(repo, sdk, restored)
+            for name, digest in restored.items():
+                reissued = {**restored, name: digest[:12] + '0' * 52}
+                with self.subTest(repo=repo, name=name), self.assertRaisesRegex(ValueError, name):
+                    restore.check_shared_sdk_digests(repo, sdk, reissued)
+        for entries in (db['dependencies'][1:], db['dependencies'] + db['dependencies'][:1]):
+            with self.assertRaisesRegex(ValueError, 'salts-base'):
+                restore.check_shared_sdk_digests('turbodb', {'dependencies': entries}, restored)
+
     def test_cnet_cache_source_is_bound_to_the_selected_sdk_and_upstream_commit(self):
         source = 'a' * 40
         versions = {'salts-cnet': '0.1.30', 'salts-base': '0.1.17', 'vcpkg-cache': '0.1.9'}
@@ -255,21 +286,24 @@ class ProducerQualificationTests(unittest.TestCase):
                 self.verify(**args)
 
     def test_rulesforge_sdk_requires_the_successful_release_tag_run(self):
-        manifest = {'schema': 1, 'version': '0.1.2', 'profile': 'windows-llvm-mingw-x64',
+        settings = restore.load_environment_file(SCRIPT.parents[2] / '.env.example', {})
+        version = restore.version('RULESFORGE_LIVE_VERSION', settings)
+        tag = 'v' + version
+        manifest = {'schema': 1, 'version': version, 'profile': 'windows-llvm-mingw-x64',
                     'rid': 'windows-x64', 'native_tests': 'true', 'producer_run': '42',
                     'commit': 'release-commit'}
         tagged = {'sha': 'release-commit'}
-        producer = {'conclusion': 'success', 'event': 'push', 'head_branch': 'v0.1.2',
+        producer = {'conclusion': 'success', 'event': 'push', 'head_branch': tag,
                     'head_sha': 'release-commit', 'path': '.github/workflows/native-sdk-release.yml'}
 
         def qualify(tagged, producer):
-            responses = {'commits/v0.1.2': tagged, 'actions/runs/42': producer}
+            responses = {'commits/' + tag: tagged, 'actions/runs/42': producer}
 
             def api(_gh, _api, path):
                 return json.dumps(responses[path.removeprefix('repos/qigao/RulesForge/')])
 
             with patch.object(restore, 'run', api):
-                restore.check_rulesforge_producer(manifest, '0.1.2',
+                restore.check_rulesforge_producer(manifest, version,
                                                    'windows-llvm-mingw-x64', 'windows-x64')
 
         qualify(tagged, producer)

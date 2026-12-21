@@ -32,7 +32,7 @@ profiles:
         backend: db
         journal_file: /var/lib/flowie/rules-journal.sqlite3
       rulesforge:
-        executable: /opt/rulesforge/bin/rulesforge_stream_worker
+        executable: /usr/local/bin/flowie-rulesforge-worker
         provider: /opt/rulesforge/plugins/librulesforge_toad.so
         staging_root: /var/lib/flowie/rules
         timeout_ms: 2000

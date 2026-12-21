@@ -76,7 +76,9 @@ typedef struct flowie_endpoint_config_s {
   uint32_t tcp_keepalive_count;
   int linger;
   uint64_t linger_ms;
-  /** Per-connection pending-send byte HWM; exhaustion disconnects only that connection. */
+  /** Per-connection pending-send byte HWM. Exhaustion disconnects only that connection.
+   * Registration returns SALTS_ERANGE if the effective HWM times max_connections
+   * exceeds SIZE_MAX after defaults are applied. */
   size_t send_hwm_bytes;
   /** Non-zero enables endpoint-owned CONNECT/session/CONNACK processing. */
   int manage_sessions;
@@ -416,9 +418,15 @@ FLOWIE_C_API int flowie_endpoint_core_start(flowie_endpoint_core_t *endpoint);
 FLOWIE_C_API int flowie_endpoint_core_stop(flowie_endpoint_core_t *endpoint);
 
 /**
- * Submit one complete owned/borrowed MQTT packet to the endpoint egress path.
- * The Core retains or copies backing storage before returning when asynchronous
- * owner-lane work is required.
+ * Submit one complete MQTT packet to a started endpoint. The caller keeps
+ * ownership of message. The Core retains or copies asynchronous packet data.
+ * Replies require a route on this endpoint. PUBLISH uses the publisher's
+ * route or a valid MQTT origin for durable replay. For example, an on_message
+ * callback can submit the original routed PUBLISH for local fan-out.
+ * A valid PUBLISH requires managed sessions without a cluster binding, or
+ * submission returns SALTS_ENOTSUP. SALTS_OK means the command was admitted.
+ * Recipient selection, queue admission and MQTT acknowledgements follow later.
+ * Invalid input, a stopped endpoint or exhausted budget returns an error.
  */
 FLOWIE_C_API int flowie_endpoint_core_send_message(flowie_endpoint_core_t *endpoint,
                                                 flowie_message_t *message);

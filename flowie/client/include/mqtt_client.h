@@ -340,7 +340,7 @@ FLOWIE_MQTT_CLIENT_C_API int flowie_mqtt_client_try_destroy(
 /** Additive pre-CONNECT TCP/TLS destination policy. CNet chooses at first dial
  * and subsequent reconnects revalidate the same pinned remote endpoint.
  * WS/WSS explicitly returns ENOTSUP until CHttp authority selection is ready.
- * No physical pool, hidden failover, connection migration or PUBLISH replay. */
+ * Destination selection never migrates connections or resubmits commands. */
 FLOWIE_MQTT_CLIENT_C_API int flowie_mqtt_client_set_destination_policy(
     flowie_mqtt_client_t *client,
     const flowie_mqtt_client_destination_policy_t *policy);
@@ -382,6 +382,14 @@ flowie_mqtt_client_server_disconnect_reason(const flowie_mqtt_client_t *client, 
  * Queue-full, shutdown, structurally invalid input and a selected-version mismatch
  * fail immediately without invoking a callback. Connection state is checked by
  * the worker; state, protocol and network errors reach the matching callback.
+ *
+ * A nonzero negotiated Keep Alive enables worker PINGREQs independently of
+ * explicit ping commands. Automatic heartbeats do not invoke on_ping.
+ *
+ * Within one client instance, resuming a persistent MQTT session retains
+ * inbound QoS 2 state and completes the interrupted QoS 1/2 exchange before
+ * new commands. The original on_publish reports the interruption once. A
+ * transport error does not prove non-delivery. No client state survives destroy.
  */
 FLOWIE_MQTT_CLIENT_C_API int flowie_mqtt_client_connect(flowie_mqtt_client_t *client,
                                                         const flowie_mqtt_connect_packet_t *packet);

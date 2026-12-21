@@ -58,7 +58,32 @@
     },
     "turbo_orm": {
       "when": {"os": ["windows", "linux", "macos"]},
+      "kind": "header_only",
+      "variants": [
+        {
+          "when": {"os": ["windows", "macos"]},
+          "public": {"deps": ["turbo_orm_sdk"]}
+        },
+        {
+          "when": {"os": "linux"},
+          "public": {"deps": ["turbo_orm_linux"]}
+        }
+      ]
+    },
+    "turbo_orm_sdk": {
+      "when": {"os": ["windows", "macos"]},
       "provider": {"path": "${envPath:TURBODB_ROOT}/share/slate/turbo_orm/pkg.json"}
+    },
+    "turbo_orm_linux": {
+      "when": {"os": "linux"},
+      "provider": {"root": "${envPath:TURBODB_ROOT}"},
+      "public": {
+        "requiredIncludeDirs": ["include", "include/shared/orm"],
+        "libs": ["lib/libturbo_orm.so"],
+        "deps": ["salts", "cmeta_cflow", "cserde", "data_bind"]
+      },
+      "runtimeBins": ["lib/libturbo_orm.so"],
+      "runtimeDeps": ["cmeta_plugin", "cmeta_cstl"]
     },
     "turboraft_core": {
       "provider": {"root": "${envPath:TURBORAFT_ROOT}"},

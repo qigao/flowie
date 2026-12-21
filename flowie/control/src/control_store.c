@@ -212,7 +212,7 @@ static void flowie_control_store_database_config_destroy(flowie_control_store_t 
 static int flowie_control_store_database_config_copy(flowie_control_store_t *store,
                                                      const orm_config_t *source) {
   if (!store || !source || source->struct_size != sizeof(*source) ||
-      source->abi_version != ORM_C_ABI_VERSION || !source->driver.data ||
+      source->abi_version != TURBODB_ABI_VERSION || !source->driver.data ||
       source->driver.len == 0u || (source->option_count != 0u && !source->options))
     return SALTS_EINVAL;
   orm_config(&store->database_config);

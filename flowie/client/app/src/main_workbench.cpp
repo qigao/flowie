@@ -197,11 +197,14 @@ namespace flowie::app {
     const auto height = std::max(0L, rect.bottom - scale(70));
     layout_collections(std::max(0L, rect.bottom - scale(38)));
     const auto pane_width = std::max(0L, rect.right - left);
-    for (const auto &client : clients_)
-      if (::IsWindow(client->hwnd())) {
-        ::MoveWindow(client->hwnd(), left, scale(70), pane_width, height, TRUE);
-        if (client->manager()) layout_collections_manager(client->hwnd(), pane_width, height);
+    // activate() lays out the selected pane before it can receive user input.
+    if (!clients_.empty()) {
+      const auto &client = *clients_[active_];
+      if (::IsWindow(client.hwnd())) {
+        ::MoveWindow(client.hwnd(), left, scale(70), pane_width, height, TRUE);
+        if (client.manager()) layout_collections_manager(client.hwnd(), pane_width, height);
       }
+    }
     position_close_buttons();
   }
   void WorkbenchWindow::close_all() noexcept {

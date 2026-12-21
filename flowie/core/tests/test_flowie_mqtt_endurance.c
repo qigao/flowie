@@ -1,6 +1,5 @@
-#include "flowie.h"
-#include "endpoint.h"
-#include "test_cnet.h"
+#include "test_mqtt_broker.h"
+#include "test_protocol_sqlite.h"
 
 #include "tinytest.h"
 #include <core/error.h>
@@ -12,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define FLOWIE_ENDURANCE_SCENARIO_ID UINT32_C(0x454e4431)
 #define FLOWIE_ENDURANCE_DEFAULT_SEED UINT64_C(0x464c4f574945)
@@ -23,25 +23,14 @@
 #define FLOWIE_ENDURANCE_HEALTHY_AFTER_ISOLATION 32u
 #define FLOWIE_ENDURANCE_ROUTING_ROUNDS 16u
 #define FLOWIE_ENDURANCE_HISTORY_CAPACITY 256u
-#define FLOWIE_ENDURANCE_PACKET_CAPACITY 1024u
 #define FLOWIE_ENDURANCE_PAYLOAD_HEADER_SIZE 28u
 #define FLOWIE_ENDURANCE_PAYLOAD_BODY_SIZE 37u
 #define FLOWIE_ENDURANCE_PAYLOAD_SIZE                                                              \
   (FLOWIE_ENDURANCE_PAYLOAD_HEADER_SIZE + FLOWIE_ENDURANCE_PAYLOAD_BODY_SIZE)
-#define FLOWIE_ENDURANCE_SESSION_EXPIRY_SECONDS 60u
 #define FLOWIE_ENDURANCE_WILL_DELAY_SECONDS 1u
 #define FLOWIE_ENDURANCE_WILL_EXPIRY_DELAY_SECONDS 5u
 #define FLOWIE_ENDURANCE_WILL_OBSERVATION_MS 1200u
 #define FLOWIE_ENDURANCE_WAIT_STEPS 3000u
-#define FLOWIE_ENDURANCE_STOP_MAX_MS 3000u
-#define FLOWIE_ENDURANCE_KEEP_ALIVE_SECONDS 60u
-#define FLOWIE_ENDURANCE_RECV_TIMEOUT_MS 5000u
-#define FLOWIE_ENDURANCE_SEND_HWM_BYTES (64u * 1024u)
-#define FLOWIE_ENDURANCE_MAX_CONNECTIONS 8u
-#define FLOWIE_ENDURANCE_MAX_SESSIONS 8u
-#define FLOWIE_ENDURANCE_MAX_SUBSCRIPTIONS_PER_SESSION 8u
-#define FLOWIE_ENDURANCE_MAX_INFLIGHT_PER_SESSION 8u
-
 typedef enum flowie_endurance_segment_e {
   FLOWIE_ENDURANCE_SEGMENT_BOOTSTRAP = 1,
   FLOWIE_ENDURANCE_SEGMENT_STEADY,
@@ -49,46 +38,6 @@ typedef enum flowie_endurance_segment_e {
   FLOWIE_ENDURANCE_SEGMENT_RECOVERY,
   FLOWIE_ENDURANCE_SEGMENT_DRAIN
 } flowie_endurance_segment_t;
-
-typedef enum flowie_endurance_role_e {
-  FLOWIE_ENDURANCE_ROLE_PUBLISHER = 1,
-  FLOWIE_ENDURANCE_ROLE_SUBSCRIBER
-} flowie_endurance_role_t;
-
-typedef enum flowie_endurance_state_e {
-  FLOWIE_ENDURANCE_STATE_ABSENT = 0,
-  FLOWIE_ENDURANCE_STATE_CONNECTING,
-  FLOWIE_ENDURANCE_STATE_ONLINE,
-  FLOWIE_ENDURANCE_STATE_SUBSCRIBED,
-  FLOWIE_ENDURANCE_STATE_OFFLINE_PERSISTENT,
-  FLOWIE_ENDURANCE_STATE_RESUMED,
-  FLOWIE_ENDURANCE_STATE_TAKEN_OVER,
-  FLOWIE_ENDURANCE_STATE_REMOVED
-} flowie_endurance_state_t;
-
-typedef enum flowie_endurance_read_policy_e {
-  FLOWIE_ENDURANCE_READ_NORMAL = 0,
-  FLOWIE_ENDURANCE_READ_PAUSED
-} flowie_endurance_read_policy_t;
-
-typedef struct flowie_endurance_client_profile_s {
-  uint32_t id;
-  const char *name;
-  const char *client_id;
-  flowie_mqtt_version_t version;
-  flowie_endurance_role_t role;
-  uint8_t clean_start;
-  uint32_t session_expiry_seconds;
-  uint16_t receive_maximum;
-  flowie_endurance_read_policy_t read_policy;
-} flowie_endurance_client_profile_t;
-
-typedef struct flowie_endurance_client_s {
-  const flowie_endurance_client_profile_t *profile;
-  flowie_test_cnet_client_t * client;
-  flowie_endurance_state_t state;
-  uint32_t next_sequence;
-} flowie_endurance_client_t;
 
 typedef struct flowie_endurance_operation_s {
   uint64_t operation_id;
@@ -107,35 +56,12 @@ typedef struct flowie_endurance_history_s {
   size_t next;
 } flowie_endurance_history_t;
 
-typedef struct flowie_endurance_control_s {
-  flowie_mqtt_packet_type_t type;
-  uint8_t session_present;
-  uint8_t reason_code;
-  uint16_t packet_id;
-  uint8_t first_reason_code;
-  size_t reason_code_count;
-} flowie_endurance_control_t;
-
 typedef struct flowie_endurance_message_key_s {
   uint64_t operation_id;
   uint64_t producer_seed;
   uint32_t actor_id;
   uint32_t producer_sequence;
 } flowie_endurance_message_key_t;
-
-typedef struct flowie_endurance_final_snapshot_s {
-  flowie_endpoint_core_snapshot_t endpoint;
-  uint64_t stop_elapsed_ms;
-} flowie_endurance_final_snapshot_t;
-
-typedef struct flowie_endurance_will_s {
-  const uint8_t *topic;
-  size_t topic_size;
-  const uint8_t *payload;
-  size_t payload_size;
-  uint32_t delay_seconds;
-  uint8_t qos;
-} flowie_endurance_will_t;
 
 static const flowie_endurance_client_profile_t FLOWIE_ENDURANCE_PROFILES[] = {
     {1u, "MQTT 3.1.1 stable publisher", "end-pub-v311", FLOWIE_MQTT_VERSION_3_1_1,
@@ -155,13 +81,6 @@ static const flowie_endurance_client_profile_t FLOWIE_ENDURANCE_PROFILES[] = {
 static const char FLOWIE_ENDURANCE_TOPIC[] = "endurance/data/value";
 static const char FLOWIE_ENDURANCE_FILTER[] = "endurance/data/#";
 
-static void flowie_endurance_store_u32(uint8_t *output, uint32_t value) {
-  output[0] = (uint8_t)(value >> 24u);
-  output[1] = (uint8_t)(value >> 16u);
-  output[2] = (uint8_t)(value >> 8u);
-  output[3] = (uint8_t)value;
-}
-
 static void flowie_endurance_store_u64(uint8_t *output, uint64_t value) {
   flowie_endurance_store_u32(output, (uint32_t)(value >> 32u));
   flowie_endurance_store_u32(output + 4u, (uint32_t)value);
@@ -179,26 +98,6 @@ static uint64_t flowie_endurance_load_u64(const uint8_t *input) {
 
 static uint64_t flowie_endurance_client_seed(uint64_t root_seed, uint32_t client_id) {
   return root_seed ^ (UINT64_C(0x9e3779b97f4a7c15) * (uint64_t)(client_id + 1u));
-}
-
-static int flowie_endurance_env_size(const char *name, size_t default_value, size_t max_value,
-                                     size_t *result) {
-  const char *value;
-  char *end = NULL;
-  unsigned long long parsed;
-  if (!name || default_value == 0u || max_value < default_value || !result) return SALTS_EINVAL;
-  value = getenv(name);
-  if (!value) {
-    *result = default_value;
-    return SALTS_OK;
-  }
-  if (value[0] < '1' || value[0] > '9') return SALTS_EINVAL;
-  errno = 0;
-  parsed = strtoull(value, &end, 10);
-  if (errno == ERANGE || !end || *end != '\0' || parsed == 0u || parsed > max_value)
-    return SALTS_EINVAL;
-  *result = (size_t)parsed;
-  return SALTS_OK;
 }
 
 static int flowie_endurance_message_count(size_t *result) {
@@ -227,43 +126,6 @@ static int flowie_endurance_seed(uint64_t *result) {
   parsed = strtoull(value, &end, 0);
   if (errno == ERANGE || !end || *end != '\0' || parsed == 0u) return SALTS_EINVAL;
   *result = (uint64_t)parsed;
-  return SALTS_OK;
-}
-
-static int flowie_endurance_state_transition_allowed(flowie_endurance_state_t before,
-                                                     flowie_endurance_state_t after) {
-  switch (before) {
-  case FLOWIE_ENDURANCE_STATE_ABSENT:
-    return after == FLOWIE_ENDURANCE_STATE_CONNECTING;
-  case FLOWIE_ENDURANCE_STATE_CONNECTING:
-    return after == FLOWIE_ENDURANCE_STATE_ONLINE || after == FLOWIE_ENDURANCE_STATE_RESUMED;
-  case FLOWIE_ENDURANCE_STATE_ONLINE:
-    return after == FLOWIE_ENDURANCE_STATE_SUBSCRIBED ||
-           after == FLOWIE_ENDURANCE_STATE_OFFLINE_PERSISTENT ||
-           after == FLOWIE_ENDURANCE_STATE_REMOVED;
-  case FLOWIE_ENDURANCE_STATE_SUBSCRIBED:
-    return after == FLOWIE_ENDURANCE_STATE_ONLINE ||
-           after == FLOWIE_ENDURANCE_STATE_OFFLINE_PERSISTENT ||
-           after == FLOWIE_ENDURANCE_STATE_TAKEN_OVER || after == FLOWIE_ENDURANCE_STATE_REMOVED;
-  case FLOWIE_ENDURANCE_STATE_OFFLINE_PERSISTENT:
-    return after == FLOWIE_ENDURANCE_STATE_CONNECTING;
-  case FLOWIE_ENDURANCE_STATE_RESUMED:
-    return after == FLOWIE_ENDURANCE_STATE_OFFLINE_PERSISTENT ||
-           after == FLOWIE_ENDURANCE_STATE_TAKEN_OVER || after == FLOWIE_ENDURANCE_STATE_REMOVED;
-  case FLOWIE_ENDURANCE_STATE_TAKEN_OVER:
-    return after == FLOWIE_ENDURANCE_STATE_REMOVED;
-  case FLOWIE_ENDURANCE_STATE_REMOVED:
-    return after == FLOWIE_ENDURANCE_STATE_CONNECTING;
-  default:
-    return 0;
-  }
-}
-
-static int flowie_endurance_transition(flowie_endurance_client_t *client,
-                                       flowie_endurance_state_t after) {
-  if (!client || !flowie_endurance_state_transition_allowed(client->state, after))
-    return SALTS_EPROTO;
-  client->state = after;
   return SALTS_OK;
 }
 
@@ -312,82 +174,12 @@ static int flowie_endurance_payload_validate(const uint8_t *payload, size_t payl
   return memcmp(payload, rebuilt, sizeof(rebuilt)) == 0 ? SALTS_OK : SALTS_EPROTO;
 }
 
-static int flowie_endurance_recv_packet(flowie_test_cnet_client_t * client, uint8_t *wire, size_t capacity,
-                                        size_t *wire_size) {
-  uint32_t remaining = 0u;
-  uint32_t multiplier = 1u;
-  size_t fixed_size = 1u;
-  int rc;
-  if (!wire || capacity < 2u || !wire_size) return SALTS_EINVAL;
-  *wire_size = 0u;
-  rc = flowie_test_cnet_recv_exact(client, wire, 1u);
-  if (rc != SALTS_OK) return rc;
-  for (;;) {
-    uint8_t byte;
-    if (fixed_size >= 5u) return SALTS_EPROTO;
-    rc = flowie_test_cnet_recv_exact(client, &byte, 1u);
-    if (rc != SALTS_OK) return rc;
-    wire[fixed_size++] = byte;
-    remaining += (uint32_t)(byte & UINT8_C(0x7f)) * multiplier;
-    if ((byte & UINT8_C(0x80)) == 0u) break;
-    if (multiplier > UINT32_MAX / 128u) return SALTS_EPROTO;
-    multiplier *= 128u;
-  }
-  if ((size_t)remaining > capacity - fixed_size) return SALTS_EMSGSIZE;
-  rc = flowie_test_cnet_recv_exact(client, wire + fixed_size, remaining);
-  if (rc != SALTS_OK) return rc;
-  *wire_size = fixed_size + (size_t)remaining;
-  return SALTS_OK;
-}
-
-static int flowie_endurance_recv_control(flowie_test_cnet_client_t * client, flowie_mqtt_version_t version,
-                                         flowie_endurance_control_t *result) {
-  flowie_mqtt_parse_options_t options = FLOWIE_MQTT_PARSE_OPTIONS_INIT;
-  flowie_mqtt_packet_view_t packet = FLOWIE_MQTT_PACKET_VIEW_INIT;
-  flowie_mqtt_control_packet_view_t control = FLOWIE_MQTT_CONTROL_PACKET_VIEW_INIT;
-  uint8_t wire[FLOWIE_ENDURANCE_PACKET_CAPACITY];
-  size_t wire_size = 0u;
-  size_t consumed = 0u;
-  int rc;
-  if (!result) return SALTS_EINVAL;
-  memset(result, 0, sizeof(*result));
-  rc = flowie_endurance_recv_packet(client, wire, sizeof(wire), &wire_size);
-  if (rc != SALTS_OK) return rc;
-  options.version = version;
-  options.max_packet_size = sizeof(wire);
-  if (flowie_mqtt_packet_parse(wire, wire_size, &options, &packet, &consumed, NULL) !=
-          FLOWIE_MQTT_PARSE_OK ||
-      consumed != wire_size ||
-      flowie_mqtt_control_packet_parse(&packet, &control) != FLOWIE_MQTT_PARSE_OK)
-    return SALTS_EPROTO;
-  result->type = control.type;
-  result->session_present = control.session_present;
-  result->reason_code = control.reason_code;
-  result->packet_id = control.packet_id;
-  result->reason_code_count = control.reason_codes.size;
-  if (control.reason_codes.size != 0u) result->first_reason_code = control.reason_codes.data[0];
-  return SALTS_OK;
-}
-
-static int flowie_endurance_send_control(flowie_test_cnet_client_t * client, flowie_mqtt_version_t version,
-                                         flowie_mqtt_packet_type_t type, uint16_t packet_id) {
-  flowie_mqtt_control_packet_t control = FLOWIE_MQTT_CONTROL_PACKET_INIT;
-  uint8_t wire[16];
-  size_t wire_size = 0u;
-  control.version = version;
-  control.type = type;
-  control.packet_id = packet_id;
-  if (flowie_mqtt_control_packet_encode(&control, wire, sizeof(wire), &wire_size) !=
-      FLOWIE_MQTT_PARSE_OK)
-    return SALTS_EPROTO;
-  return flowie_test_cnet_send(client, wire, wire_size);
-}
-
 static int
-flowie_endurance_recv_publish_stage_on_topic(flowie_endurance_client_t *client,
-                                             const flowie_endurance_message_key_t *expected,
-                                             const char *expected_topic, uint8_t expected_qos,
-                                             uint8_t expected_duplicate, uint16_t *packet_id) {
+flowie_endurance_recv_publish_flags(flowie_endurance_client_t *client,
+                                    const flowie_endurance_message_key_t *expected,
+                                    const char *expected_topic, uint8_t expected_qos,
+                                    uint8_t expected_duplicate, uint8_t expected_retain,
+                                    uint16_t *packet_id) {
   flowie_mqtt_parse_options_t options = FLOWIE_MQTT_PARSE_OPTIONS_INIT;
   flowie_mqtt_packet_view_t packet = FLOWIE_MQTT_PACKET_VIEW_INIT;
   flowie_mqtt_publish_view_t publish = FLOWIE_MQTT_PUBLISH_VIEW_INIT;
@@ -408,6 +200,7 @@ flowie_endurance_recv_publish_stage_on_topic(flowie_endurance_client_t *client,
       consumed != wire_size ||
       flowie_mqtt_publish_parse(&packet, &publish) != FLOWIE_MQTT_PARSE_OK ||
       publish.qos != expected_qos || publish.duplicate != expected_duplicate ||
+      publish.retain != expected_retain ||
       publish.topic.size != expected_topic_size ||
       memcmp(publish.topic.data, expected_topic, expected_topic_size) != 0)
     return SALTS_EPROTO;
@@ -415,6 +208,15 @@ flowie_endurance_recv_publish_stage_on_topic(flowie_endurance_client_t *client,
   if (rc != SALTS_OK) return rc;
   if (packet_id) *packet_id = publish.packet_id;
   return SALTS_OK;
+}
+
+static int
+flowie_endurance_recv_publish_stage_on_topic(flowie_endurance_client_t *client,
+                                             const flowie_endurance_message_key_t *expected,
+                                             const char *expected_topic, uint8_t expected_qos,
+                                             uint8_t expected_duplicate, uint16_t *packet_id) {
+  return flowie_endurance_recv_publish_flags(client, expected, expected_topic, expected_qos,
+                                             expected_duplicate, 0u, packet_id);
 }
 
 static int flowie_endurance_recv_publish_stage(flowie_endurance_client_t *client,
@@ -480,150 +282,17 @@ static int flowie_endurance_recv_shared_publish(flowie_endurance_client_t *first
   return SALTS_ETIMEDOUT;
 }
 
-static int flowie_endurance_connect_with_options(flowie_endurance_client_t *client,
-                                                 unsigned short port,
-                                                 uint8_t expected_session_present,
-                                                 const flowie_endurance_will_t *will,
-                                                 uint32_t maximum_packet_size) {
-  flowie_mqtt_connect_packet_t connect = FLOWIE_MQTT_CONNECT_PACKET_INIT;
-  flowie_endurance_control_t connack = {0};
-  uint8_t properties[13];
-  uint8_t will_properties[5];
-  uint8_t wire[FLOWIE_ENDURANCE_PACKET_CAPACITY];
-  size_t properties_size = 0u;
-  size_t wire_size = 0u;
-  int rc;
-  if (!client || !client->profile || port == 0u ||
-      (will && (client->profile->version != FLOWIE_MQTT_VERSION_5 || !will->topic ||
-                will->topic_size == 0u || will->qos > 2u)))
-    return SALTS_EINVAL;
-  rc = flowie_endurance_transition(client, FLOWIE_ENDURANCE_STATE_CONNECTING);
-  if (rc != SALTS_OK) return rc;
-  connect.version = client->profile->version;
-  connect.clean_start = client->profile->clean_start;
-  connect.keep_alive = FLOWIE_ENDURANCE_KEEP_ALIVE_SECONDS;
-  connect.client_id = (flowie_mqtt_span_t){(const uint8_t *)client->profile->client_id,
-                                           strlen(client->profile->client_id)};
-  if (client->profile->version == FLOWIE_MQTT_VERSION_5) {
-    if (client->profile->session_expiry_seconds != 0u) {
-      properties[properties_size++] = FLOWIE_MQTT_PROPERTY_SESSION_EXPIRY_INTERVAL;
-      flowie_endurance_store_u32(properties + properties_size,
-                                 client->profile->session_expiry_seconds);
-      properties_size += 4u;
-    }
-    if (client->profile->receive_maximum != 0u) {
-      properties[properties_size++] = FLOWIE_MQTT_PROPERTY_RECEIVE_MAXIMUM;
-      properties[properties_size++] = (uint8_t)(client->profile->receive_maximum >> 8u);
-      properties[properties_size++] = (uint8_t)client->profile->receive_maximum;
-    }
-    if (maximum_packet_size != 0u) {
-      properties[properties_size++] = FLOWIE_MQTT_PROPERTY_MAXIMUM_PACKET_SIZE;
-      flowie_endurance_store_u32(properties + properties_size, maximum_packet_size);
-      properties_size += 4u;
-    }
-    connect.properties = (flowie_mqtt_span_t){properties, properties_size};
-  }
-  if (will) {
-    connect.has_will = 1u;
-    connect.will_qos = will->qos;
-    connect.will_topic = (flowie_mqtt_span_t){will->topic, will->topic_size};
-    connect.will_payload = (flowie_mqtt_span_t){will->payload, will->payload_size};
-    if (will->delay_seconds != 0u) {
-      will_properties[0] = FLOWIE_MQTT_PROPERTY_WILL_DELAY_INTERVAL;
-      flowie_endurance_store_u32(will_properties + 1u, will->delay_seconds);
-      connect.will_properties = (flowie_mqtt_span_t){will_properties, sizeof(will_properties)};
-    }
-  }
-  if (flowie_mqtt_connect_packet_encode(&connect, wire, sizeof(wire), &wire_size) !=
-      FLOWIE_MQTT_PARSE_OK)
-    return SALTS_EPROTO;
-  client->client = flowie_test_cnet_connect(port);
-  if (client->client == FLOWIE_TEST_INVALID_CNET_CLIENT) return SALTS_EIO;
-  rc = flowie_test_cnet_send(client->client, wire, wire_size);
-  if (rc == SALTS_OK)
-    rc = flowie_endurance_recv_control(client->client, client->profile->version, &connack);
-  if (rc != SALTS_OK) return rc;
-  if (connack.type != FLOWIE_MQTT_PACKET_CONNACK || connack.reason_code != 0u ||
-      connack.session_present != expected_session_present)
-    return SALTS_EPROTO;
-  return flowie_endurance_transition(client, expected_session_present
-                                                 ? FLOWIE_ENDURANCE_STATE_RESUMED
-                                                 : FLOWIE_ENDURANCE_STATE_ONLINE);
-}
-
 static int flowie_endurance_connect_with_will(flowie_endurance_client_t *client,
                                               unsigned short port, uint8_t expected_session_present,
                                               const flowie_endurance_will_t *will) {
   return flowie_endurance_connect_with_options(client, port, expected_session_present, will, 0u);
 }
 
-static int flowie_endurance_connect_at(flowie_endurance_client_t *client, unsigned short port,
-                                       uint8_t expected_session_present) {
-  return flowie_endurance_connect_with_options(client, port, expected_session_present, NULL, 0u);
-}
-
-static int flowie_endurance_publish_raw_v5(flowie_endurance_client_t *client, const char *topic,
-                                           const uint8_t *payload, size_t payload_size, uint8_t qos,
-                                           const uint8_t *properties, size_t properties_size) {
-  flowie_mqtt_publish_packet_t publish = FLOWIE_MQTT_PUBLISH_PACKET_INIT;
-  flowie_endurance_control_t ack = {0};
-  uint8_t wire[FLOWIE_ENDURANCE_PACKET_CAPACITY];
-  size_t wire_size = 0u;
-  uint16_t packet_id;
-  int rc;
-  if (!client || client->client == FLOWIE_TEST_INVALID_CNET_CLIENT || !topic ||
-      (!payload && payload_size != 0u))
-    return SALTS_EINVAL;
-  packet_id = qos != 0u ? (uint16_t)((client->next_sequence++ % 60000u) + 1u) : 0u;
-  publish.version = FLOWIE_MQTT_VERSION_5;
-  publish.qos = qos;
-  publish.packet_id = packet_id;
-  publish.topic = (flowie_mqtt_span_t){(const uint8_t *)topic, strlen(topic)};
-  publish.properties = (flowie_mqtt_span_t){properties, properties_size};
-  publish.payload = (flowie_mqtt_span_t){payload, payload_size};
-  if (flowie_mqtt_publish_packet_encode(&publish, wire, sizeof(wire), &wire_size) !=
-      FLOWIE_MQTT_PARSE_OK)
-    return SALTS_EPROTO;
-  rc = flowie_test_cnet_send(client->client, wire, wire_size);
-  if (rc != SALTS_OK || qos == 0u) return rc;
-  rc = flowie_endurance_recv_control(client->client, FLOWIE_MQTT_VERSION_5, &ack);
-  if (rc != SALTS_OK) return rc;
-  return ack.type == FLOWIE_MQTT_PACKET_PUBACK && ack.packet_id == packet_id &&
-                 ack.reason_code == 0u
-             ? SALTS_OK
-             : SALTS_EPROTO;
-}
-
 static int flowie_endurance_recv_raw_v5(flowie_endurance_client_t *client,
                                         const char *expected_topic, const uint8_t *expected_payload,
                                         size_t expected_payload_size, uint8_t expected_qos) {
-  flowie_mqtt_parse_options_t options = FLOWIE_MQTT_PARSE_OPTIONS_INIT;
-  flowie_mqtt_packet_view_t packet = FLOWIE_MQTT_PACKET_VIEW_INIT;
-  flowie_mqtt_publish_view_t publish = FLOWIE_MQTT_PUBLISH_VIEW_INIT;
-  uint8_t wire[FLOWIE_ENDURANCE_PACKET_CAPACITY];
-  size_t wire_size = 0u;
-  size_t consumed = 0u;
-  int rc;
-  if (!client || client->client == FLOWIE_TEST_INVALID_CNET_CLIENT || !expected_topic)
-    return SALTS_EINVAL;
-  rc = flowie_endurance_recv_packet(client->client, wire, sizeof(wire), &wire_size);
-  if (rc != SALTS_OK) return rc;
-  options.version = FLOWIE_MQTT_VERSION_5;
-  options.max_packet_size = sizeof(wire);
-  if (flowie_mqtt_packet_parse(wire, wire_size, &options, &packet, &consumed, NULL) !=
-          FLOWIE_MQTT_PARSE_OK ||
-      consumed != wire_size ||
-      flowie_mqtt_publish_parse(&packet, &publish) != FLOWIE_MQTT_PARSE_OK ||
-      publish.qos != expected_qos || publish.topic.size != strlen(expected_topic) ||
-      memcmp(publish.topic.data, expected_topic, publish.topic.size) != 0 ||
-      publish.payload.size != expected_payload_size ||
-      (expected_payload_size != 0u &&
-       memcmp(publish.payload.data, expected_payload, expected_payload_size) != 0))
-    return SALTS_EPROTO;
-  return expected_qos == 1u
-             ? flowie_endurance_send_control(client->client, FLOWIE_MQTT_VERSION_5,
-                                             FLOWIE_MQTT_PACKET_PUBACK, publish.packet_id)
-             : SALTS_OK;
+  return flowie_endurance_recv_raw_v5_at(client, expected_topic, expected_payload,
+                                         expected_payload_size, expected_qos, NULL);
 }
 
 static int flowie_endurance_wait_fanout_skips(flowie_endpoint_core_t *endpoint,
@@ -641,37 +310,6 @@ static int flowie_endurance_wait_fanout_skips(flowie_endpoint_core_t *endpoint,
     sleep_ms(1u);
   }
   return SALTS_ETIMEDOUT;
-}
-
-static int flowie_endurance_subscribe_filter_qos(flowie_endurance_client_t *client,
-                                                 const char *filter, uint8_t qos) {
-  flowie_mqtt_subscription_t subscription = {0};
-  flowie_mqtt_subscribe_packet_t subscribe = FLOWIE_MQTT_SUBSCRIBE_PACKET_INIT;
-  flowie_endurance_control_t suback = {0};
-  uint8_t wire[FLOWIE_ENDURANCE_PACKET_CAPACITY];
-  size_t wire_size = 0u;
-  int rc;
-  if (!client || !filter || !filter[0] ||
-      client->profile->role != FLOWIE_ENDURANCE_ROLE_SUBSCRIBER ||
-      client->state != FLOWIE_ENDURANCE_STATE_ONLINE || qos > 2u)
-    return SALTS_EINVAL;
-  subscription.filter = (flowie_mqtt_span_t){(const uint8_t *)filter, strlen(filter)};
-  subscription.qos = qos;
-  subscribe.version = client->profile->version;
-  subscribe.packet_id = 1u;
-  subscribe.subscriptions = &subscription;
-  subscribe.subscription_count = 1u;
-  if (flowie_mqtt_subscribe_packet_encode(&subscribe, wire, sizeof(wire), &wire_size) !=
-      FLOWIE_MQTT_PARSE_OK)
-    return SALTS_EPROTO;
-  rc = flowie_test_cnet_send(client->client, wire, wire_size);
-  if (rc == SALTS_OK)
-    rc = flowie_endurance_recv_control(client->client, client->profile->version, &suback);
-  if (rc != SALTS_OK || suback.type != FLOWIE_MQTT_PACKET_SUBACK ||
-      suback.packet_id != subscribe.packet_id || suback.reason_code_count != 1u ||
-      suback.first_reason_code != qos)
-    return SALTS_EPROTO;
-  return flowie_endurance_transition(client, FLOWIE_ENDURANCE_STATE_SUBSCRIBED);
 }
 
 static int flowie_endurance_subscribe_qos(flowie_endurance_client_t *client, uint8_t qos) {
@@ -715,7 +353,6 @@ static int flowie_endurance_publish_qos_on_topic(flowie_endurance_client_t *publ
                                                  const flowie_endurance_message_key_t *key,
                                                  const char *topic, uint8_t qos) {
   flowie_mqtt_publish_packet_t publish = FLOWIE_MQTT_PUBLISH_PACKET_INIT;
-  flowie_endurance_control_t control = {0};
   uint8_t payload[FLOWIE_ENDURANCE_PAYLOAD_SIZE];
   uint8_t wire[FLOWIE_ENDURANCE_PACKET_CAPACITY];
   size_t wire_size = 0u;
@@ -736,22 +373,8 @@ static int flowie_endurance_publish_qos_on_topic(flowie_endurance_client_t *publ
       FLOWIE_MQTT_PARSE_OK)
     return SALTS_EPROTO;
   rc = flowie_test_cnet_send(publisher->client, wire, wire_size);
-  if (rc == SALTS_OK)
-    rc = flowie_endurance_recv_control(publisher->client, publisher->profile->version, &control);
-  if (rc != SALTS_OK ||
-      control.type != (qos == 1u ? FLOWIE_MQTT_PACKET_PUBACK : FLOWIE_MQTT_PACKET_PUBREC) ||
-      control.packet_id != packet_id || control.reason_code >= UINT8_C(0x80))
-    return SALTS_EPROTO;
-  if (qos == 2u) {
-    rc = flowie_endurance_send_control(publisher->client, publisher->profile->version,
-                                       FLOWIE_MQTT_PACKET_PUBREL, packet_id);
-    if (rc == SALTS_OK)
-      rc = flowie_endurance_recv_control(publisher->client, publisher->profile->version, &control);
-    if (rc != SALTS_OK || control.type != FLOWIE_MQTT_PACKET_PUBCOMP ||
-        control.packet_id != packet_id || control.reason_code >= UINT8_C(0x80))
-      return SALTS_EPROTO;
-  }
-  return SALTS_OK;
+  if (rc != SALTS_OK) return rc;
+  return flowie_endurance_publish_ack(publisher, qos, packet_id);
 }
 
 static int flowie_endurance_publish_qos(flowie_endurance_client_t *publisher,
@@ -803,63 +426,23 @@ static int flowie_endurance_wait_connections(flowie_endpoint_core_t *endpoint, s
   return SALTS_ETIMEDOUT;
 }
 
-static int flowie_endurance_fanout(flowie_endpoint_core_t *endpoint, flowie_message_t *message,
-                                   flowie_publish_result_t *result, void *ctx) {
-  (void)ctx;
-  result->status = flowie_endpoint_core_send_message(endpoint, message);
-  return result->status;
+static int flowie_endurance_wait_publisher_close(flowie_endpoint_core_t *endpoint,
+                                                 flowie_endurance_client_t *subscriber) {
+  /* The connection count drops before the publisher's session is persisted.
+   * On this single-owner endpoint, PINGRESP orders the repository visit after close. */
+  int rc = flowie_endurance_wait_connections(endpoint, 2u);
+  return rc == SALTS_OK ? flowie_endurance_ping(subscriber) : rc;
 }
 
 static flowie_endpoint_core_t *
 flowie_endurance_flow_with_limits(unsigned short port, size_t send_hwm_bytes,
-                                  size_t max_inflight_per_session) {
-  flowie_endpoint_config_t config = FLOWIE_ENDPOINT_CONFIG_INIT;
-  flowie_endpoint_core_options_t options = FLOWIE_ENDPOINT_CORE_OPTIONS_INIT;
-  flowie_endpoint_core_t *endpoint = NULL;
-  if (port == 0u || send_hwm_bytes == 0u || max_inflight_per_session == 0u) return NULL;
-  config.host = "127.0.0.1";
-  config.port = (int)port;
-  config.max_packet_size = FLOWIE_ENDURANCE_PACKET_CAPACITY;
-  config.max_connections = FLOWIE_ENDURANCE_MAX_CONNECTIONS;
-  config.coroutine_stack_size = FLOWIE_MIN_COROUTINE_STACK_SIZE;
-  config.recv_timeout_ms = FLOWIE_ENDURANCE_RECV_TIMEOUT_MS;
-  config.send_hwm_bytes = send_hwm_bytes;
-  config.manage_sessions = 1;
-  config.max_sessions = FLOWIE_ENDURANCE_MAX_SESSIONS;
-  config.max_subscriptions_per_session = FLOWIE_ENDURANCE_MAX_SUBSCRIPTIONS_PER_SESSION;
-  config.max_inflight_per_session = max_inflight_per_session;
-  options.on_message = flowie_endurance_fanout;
-  return flowie_endpoint_core_create("mqtt-endurance", &config, &options, &endpoint) == SALTS_OK
-             ? endpoint
-             : NULL;
+                                   size_t max_inflight_per_session) {
+  return flowie_endurance_flow_create(port, send_hwm_bytes, max_inflight_per_session, NULL);
 }
 
 static flowie_endpoint_core_t *flowie_endurance_flow(unsigned short port) {
   return flowie_endurance_flow_with_limits(port, FLOWIE_ENDURANCE_SEND_HWM_BYTES,
                                            FLOWIE_ENDURANCE_MAX_INFLIGHT_PER_SESSION);
-}
-
-static int flowie_endurance_stop_drained(flowie_endpoint_core_t *endpoint, size_t expected_sessions,
-                                         flowie_endurance_final_snapshot_t *result) {
-  int rc;
-  uint64_t stopped_at;
-  if (!endpoint || !result) return SALTS_EINVAL;
-  memset(result, 0, sizeof(*result));
-  result->endpoint = (flowie_endpoint_core_snapshot_t)FLOWIE_ENDPOINT_CORE_SNAPSHOT_INIT;
-  stopped_at = monotonic_ms();
-  rc = flowie_endpoint_core_stop(endpoint);
-  result->stop_elapsed_ms = monotonic_ms() - stopped_at;
-  if (rc != SALTS_OK) return rc;
-  if (result->stop_elapsed_ms > FLOWIE_ENDURANCE_STOP_MAX_MS) return SALTS_ETIMEDOUT;
-  rc = flowie_endpoint_core_snapshot(endpoint, &result->endpoint);
-  if (rc != SALTS_OK) return rc;
-  if (result->endpoint.connection.state != FLOWIE_CONNECTION_STOPPED ||
-      result->endpoint.connection.connections_current != 0u ||
-      result->endpoint.connection.in_flight_messages != 0u ||
-      result->endpoint.connection.in_flight_bytes != 0u || result->endpoint.queued_replies != 0u ||
-      result->endpoint.sessions != expected_sessions)
-    return SALTS_EPROTO;
-  return SALTS_OK;
 }
 
 static flowie_endurance_message_key_t
@@ -871,6 +454,91 @@ flowie_endurance_next_key(flowie_endurance_client_t *publisher, uint64_t root_se
   key.actor_id = publisher->profile->id;
   key.producer_sequence = publisher->next_sequence++;
   return key;
+}
+
+static int flowie_endurance_verify_no_delivery(void *ctx, const flowie_protocol_session_row_t *row) {
+  if (row->subscription_count == 0u) return SALTS_OK;
+  if (row->delivery_count || row->next_delivery_packet_id) return SALTS_EPROTO;
+  ++*(size_t *)ctx;
+  return SALTS_OK;
+}
+
+typedef struct flowie_endurance_revisions_s {
+  uint64_t session[FLOWIE_ENDURANCE_MAX_SESSIONS];
+  uint64_t revision[FLOWIE_ENDURANCE_MAX_SESSIONS];
+  size_t count;
+} flowie_endurance_revisions_t;
+
+static int flowie_endurance_save_revision(void *ctx, const flowie_protocol_session_row_t *row) {
+  flowie_endurance_revisions_t *before = ctx;
+  if (!row->subscription_count) return SALTS_OK;
+  if (before->count >= FLOWIE_ENDURANCE_MAX_SESSIONS) return SALTS_ENOSPC;
+  before->session[before->count] = row->session_id;
+  before->revision[before->count++] = row->revision;
+  return SALTS_OK;
+}
+
+static int flowie_endurance_check_rollback(void *ctx, const flowie_protocol_session_row_t *row) {
+  flowie_endurance_revisions_t *before = ctx;
+  if (!row->subscription_count) return SALTS_OK;
+  for (size_t i = 0; i < before->count; ++i) {
+    if (row->session_id != before->session[i]) continue;
+    if (row->revision != before->revision[i] || row->delivery_count || row->next_delivery_packet_id)
+      return SALTS_EPROTO;
+    --before->count;
+    before->session[i] = before->session[before->count];
+    before->revision[i] = before->revision[before->count];
+    return SALTS_OK;
+  }
+  return SALTS_ENOENT;
+}
+
+typedef struct flowie_endurance_stop_probe_s {
+  flowie_endpoint_core_t *endpoint;
+  sync_thread_t worker;
+  int started;
+  int status;
+} flowie_endurance_stop_probe_t;
+
+static void flowie_endurance_stop_worker(void *ctx) {
+  flowie_endurance_stop_probe_t *probe = ctx;
+  flowie_endurance_final_snapshot_t final = {0};
+  probe->status = flowie_endurance_stop_drained(probe->endpoint, 1u, &final);
+}
+
+/* Hold the single repository worker until the endpoint has taken the offline
+ * PUBLISH and stop has entered CLOSING. Never join stop on the storage worker. */
+static int flowie_endurance_stop_during_fanout(void *ctx, const flowie_protocol_session_row_t *row) {
+  static const uint8_t wire[] = {0x32u, 11u, 0u, 5u, 'e', 'n', 'd', '/', 'm', 0u, 1u, 0u, 'x'};
+  flowie_endurance_stop_probe_t *probe = ctx;
+  flowie_endpoint_core_snapshot_t snapshot = FLOWIE_ENDPOINT_CORE_SNAPSHOT_INIT;
+  flowie_protocol_origin_t origin = FLOWIE_PROTOCOL_ORIGIN_INIT;
+  flowie_message_t message;
+  int rc;
+  if (probe->started || row->subscription_count != 1u || row->delivery_count) return SALTS_EPROTO;
+  flowie_message_init(&message);
+  message.type = FLOWIE_MQTT_PACKET_PUBLISH;
+  message.payload.data = (char *)wire;
+  message.payload.len = sizeof(wire);
+  origin.protocol = FLOWIE_PROTOCOL_MQTT;
+  origin.protocol_version = FLOWIE_MQTT_VERSION_5;
+  origin.session_id = 123u;
+  rc = flowie_message_set_protocol_origin(&message, &origin);
+  if (rc == SALTS_OK) rc = flowie_endpoint_core_send_message(probe->endpoint, &message);
+  flowie_message_cleanup(&message);
+  if (rc != SALTS_OK) return rc;
+  for (size_t i = 0u; i < FLOWIE_ENDURANCE_WAIT_STEPS; ++i) {
+    rc = flowie_endpoint_core_snapshot(probe->endpoint, &snapshot);
+    if (rc != SALTS_OK) return rc;
+    if (!probe->started && !snapshot.queued_replies) {
+      rc = sync_thread_create(&probe->worker, flowie_endurance_stop_worker, probe);
+      if (rc != SALTS_OK) return rc;
+      probe->started = 1;
+    }
+    if (probe->started && snapshot.connection.state == FLOWIE_CONNECTION_CLOSING) return SALTS_OK;
+    sleep_ms(1u);
+  }
+  return SALTS_ETIMEDOUT;
 }
 
 spec("Flowie MQTT persistent-instance endurance") {
@@ -1100,6 +768,9 @@ spec("Flowie MQTT persistent-instance endurance") {
 
       check_equal(flowie_endurance_publish(&publisher, &before), SALTS_OK);
       check_equal(flowie_endurance_recv_publish(current, &before), SALTS_OK);
+      /* Let the owner process PUBACK before the replacement CONNECT can race it.
+       * ENDURANCE-020 separately checks takeover with an outstanding delivery. */
+      check_equal(flowie_endurance_ping(current), SALTS_OK);
       flowie_endurance_history_append(&history, &operation);
 
       check_equal(flowie_endurance_connect_at(replacement, port, 1u), SALTS_OK);
@@ -1860,6 +1531,744 @@ spec("Flowie MQTT persistent-instance endurance") {
     check_equal(final.endpoint.fanout_skipped_offline, 3u);
     check_equal(final.endpoint.fanout_skipped_offline_full, 2u);
     check_equal(final.endpoint.fanout_skipped_expired, 1u);
+    check_equal(final.endpoint.deliveries_expired, 0u);
     flowie_endpoint_core_destroy(flow);
+  }
+
+  group("MQTT 5 fanout admission with SQLite sessions") {
+    static const char topic[] = "end/m";
+    static const flowie_endurance_client_profile_t plain_profile = {
+        20u, "plain subscriber", "end-plain", FLOWIE_MQTT_VERSION_5, FLOWIE_ENDURANCE_ROLE_SUBSCRIBER,
+        0u, FLOWIE_ENDURANCE_SESSION_EXPIRY_SECONDS, 0u, FLOWIE_ENDURANCE_READ_NORMAL};
+    static const flowie_endurance_client_profile_t offline_profile = {
+        21u, "offline subscriber", "end-offline", FLOWIE_MQTT_VERSION_5, FLOWIE_ENDURANCE_ROLE_SUBSCRIBER,
+        0u, FLOWIE_ENDURANCE_SESSION_EXPIRY_SECONDS, 0u, FLOWIE_ENDURANCE_READ_NORMAL};
+    static flowie_endurance_client_t pub, plain, tagged, offline;
+    static flowie_endpoint_core_t *flow;
+    static flowie_protocol_repository_t *repository;
+    static char *path;
+    static unsigned short port;
+
+    before_each() {
+      flow = NULL;
+      repository = NULL;
+      path = NULL;
+      pub = (flowie_endurance_client_t){.profile = &FLOWIE_ENDURANCE_PROFILES[1]};
+      plain = (flowie_endurance_client_t){.profile = &plain_profile};
+      tagged = (flowie_endurance_client_t){.profile = &FLOWIE_ENDURANCE_PROFILES[3]};
+      offline = (flowie_endurance_client_t){.profile = &offline_profile};
+      port = flowie_test_cnet_port();
+      check_greater(port, 0);
+    }
+
+    after_each() {
+      flowie_test_cnet_close(pub.client);
+      flowie_test_cnet_close(plain.client);
+      flowie_test_cnet_close(tagged.client);
+      flowie_test_cnet_close(offline.client);
+      flowie_endpoint_core_destroy(flow);
+      flowie_protocol_repository_close(repository);
+      if (path) {
+        const int status = tt_remove_file(path);
+        free(path);
+        path = NULL;
+        check_equal(status, 0);
+      }
+    }
+
+    it("ENDURANCE-022 applies No Local per filter before merging an overlapping match") {
+      static const uint8_t self[] = {'s'}, other[] = {'p'};
+      check_equal(flowie_endurance_open_repository(":memory:", &repository), SALTS_OK);
+      flow = flowie_endurance_flow_create(port, FLOWIE_ENDURANCE_SEND_HWM_BYTES, 4u, repository);
+      check_not_null(flow);
+      check_equal(flowie_endpoint_core_start(flow), SALTS_OK);
+      check_equal(flowie_endurance_connect_at(&plain, port, 0u), SALTS_OK);
+      check_equal(flowie_endurance_connect_at(&pub, port, 0u), SALTS_OK);
+      check_equal(flowie_endurance_subscribe_options(
+                      &plain, topic, 1u, 1u, 0u, (flowie_mqtt_span_t){0}), SALTS_OK);
+      check_equal(flowie_endurance_publish_raw_v5(&plain, topic, self, sizeof(self), 0u, NULL, 0u),
+                  SALTS_OK);
+      check_equal(flowie_endurance_ping(&plain), SALTS_OK);
+      check_equal(flowie_endurance_publish_raw_v5(&pub, topic, other, sizeof(other), 1u, NULL, 0u),
+                  SALTS_OK);
+      check_equal(flowie_endurance_recv_raw_v5(&plain, topic, other, sizeof(other), 1u), SALTS_OK);
+
+      check_equal(flowie_endurance_subscribe_filter_qos(&plain, "end/+", 0u), SALTS_OK);
+      check_equal(flowie_endurance_publish_raw_v5(&plain, topic, self, sizeof(self), 0u, NULL, 0u),
+                  SALTS_OK);
+      check_equal(flowie_endurance_recv_raw_v5(&plain, topic, self, sizeof(self), 0u), SALTS_OK);
+      check_equal(flowie_endurance_publish_raw_v5(&pub, topic, other, sizeof(other), 1u, NULL, 0u),
+                  SALTS_OK);
+      check_equal(flowie_endurance_recv_raw_v5(&plain, topic, other, sizeof(other), 1u), SALTS_OK);
+      check_equal(flowie_endurance_ping(&plain), SALTS_OK);
+      check_false(flowie_test_cnet_readable(plain.client, 50u));
+    }
+
+    it("ENDURANCE-021 drains admitted fanout during storage contention and restores one delivery") {
+      static const uint8_t payload[] = {'x'};
+      check_equal(flowie_endurance_open_repository(":memory:", &repository), SALTS_OK);
+      flow = flowie_endurance_flow_create(port, FLOWIE_ENDURANCE_SEND_HWM_BYTES, 1u, repository);
+      check_not_null(flow);
+      check_equal(flowie_endpoint_core_start(flow), SALTS_OK);
+      check_equal(flowie_endurance_connect_at(&plain, port, 0u), SALTS_OK);
+      check_equal(flowie_endurance_subscribe_filter_qos(&plain, topic, 1u), SALTS_OK);
+      check_equal(flowie_endurance_disconnect(&plain), SALTS_OK);
+      check_equal(flowie_endurance_wait_connections(flow, 0u), SALTS_OK);
+
+      /* Connection count reaches zero before the close revision necessarily
+       * reaches storage. Drain the fixture before occupying that same worker. */
+      flowie_endurance_final_snapshot_t fixture_stop = {0};
+      check_equal(flowie_endurance_stop_drained(flow, 1u, &fixture_stop), SALTS_OK);
+      flowie_endpoint_core_destroy(flow);
+      flow = flowie_endurance_flow_create(port, FLOWIE_ENDURANCE_SEND_HWM_BYTES, 1u, repository);
+      check_not_null(flow);
+      check_equal(flowie_endpoint_core_start(flow), SALTS_OK);
+
+      flowie_endurance_stop_probe_t probe = {.endpoint = flow, .status = SALTS_EIO};
+      const int rc = flowie_protocol_repository_session_visit(
+          repository, flowie_endurance_stop_during_fanout, &probe);
+      if (probe.started) {
+        const int joined = sync_thread_join(&probe.worker);
+        sync_thread_destroy(&probe.worker);
+        check_equal(joined, SALTS_OK);
+      }
+      check_equal(rc, SALTS_OK);
+      check_true(probe.started);
+      check_equal(probe.status, SALTS_OK);
+      flowie_endpoint_core_destroy(flow);
+      flow = flowie_endurance_flow_create(port, FLOWIE_ENDURANCE_SEND_HWM_BYTES, 1u, repository);
+      check_not_null(flow);
+      check_equal(flowie_endpoint_core_start(flow), SALTS_OK);
+      check_equal(flowie_endurance_connect_at(&plain, port, 1u), SALTS_OK);
+      check_equal(flowie_endurance_recv_raw_v5(&plain, topic, payload, sizeof(payload), 1u), SALTS_OK);
+      check_equal(flowie_endurance_ping(&plain), SALTS_OK);
+      check_false(flowie_test_cnet_readable(plain.client, 50u));
+    }
+
+    it("ENDURANCE-020 transfers a pending QoS 1 delivery across live Client ID takeover") {
+      flowie_endurance_final_snapshot_t final = {0};
+      flowie_endurance_client_t *replacement = &tagged;
+      replacement->profile = plain.profile;
+      uint16_t pending = 0u, replay = 0u;
+      check_equal(flowie_endurance_open_repository(":memory:", &repository), SALTS_OK);
+      flow = flowie_endurance_flow_create(port, FLOWIE_ENDURANCE_SEND_HWM_BYTES, 1u, repository);
+      check_not_null(flow);
+      check_equal(flowie_endpoint_core_start(flow), SALTS_OK);
+      check_equal(flowie_endurance_connect_at(&pub, port, 0u), SALTS_OK);
+      check_equal(flowie_endurance_connect_at(&plain, port, 0u), SALTS_OK);
+      check_equal(flowie_endurance_subscribe(&plain), SALTS_OK);
+      const flowie_endurance_message_key_t first = flowie_endurance_next_key(&pub, 120u, 1u);
+      check_equal(flowie_endurance_publish(&pub, &first), SALTS_OK);
+      check_equal(flowie_endurance_recv_publish_stage(&plain, &first, 1u, 0u, &pending), SALTS_OK);
+
+      check_equal(flowie_endurance_connect_at(replacement, port, 1u), SALTS_OK);
+      check_equal(flowie_endurance_recv_publish_stage(replacement, &first, 1u, 1u, &replay),
+                  SALTS_OK);
+      check_equal(replay, pending);
+      check_equal(flowie_endurance_expect_takeover(&plain), SALTS_OK);
+      check_equal(flowie_endurance_wait_connections(flow, 2u), SALTS_OK);
+      check_equal(flowie_endurance_send_control(replacement->client, replacement->profile->version,
+                                               FLOWIE_MQTT_PACKET_PUBACK, replay), SALTS_OK);
+      /* The single session slot must be available before another publication. */
+      check_equal(flowie_endurance_ping(replacement), SALTS_OK);
+      const flowie_endurance_message_key_t next = flowie_endurance_next_key(&pub, 120u, 2u);
+      check_equal(flowie_endurance_publish(&pub, &next), SALTS_OK);
+      check_equal(flowie_endurance_recv_publish(replacement, &next), SALTS_OK);
+      check_equal(flowie_endurance_stop_drained(flow, 1u, &final), SALTS_OK);
+    }
+
+    for (int persistent = 0; persistent <= 1; ++persistent) {
+      it("ENDURANCE-018 delivers QoS 0 then a mixed QoS batch, repository=%d", persistent) {
+        const struct {
+          flowie_endurance_client_t *client;
+          uint8_t qos;
+        } targets[] = {{&plain, 1u}, {&tagged, 0u}, {&offline, 2u}};
+        const size_t count = sizeof(targets) / sizeof(targets[0]);
+        const uint8_t value[] = {'a'};
+        if (persistent)
+          check_equal(flowie_endurance_open_repository(":memory:", &repository), SALTS_OK);
+        flow = flowie_endurance_flow_create(port, FLOWIE_ENDURANCE_SEND_HWM_BYTES, 4u, repository);
+        check_not_null(flow);
+        check_equal(flowie_endpoint_core_start(flow), SALTS_OK);
+        check_equal(flowie_endurance_connect_at(&pub, port, 0u), SALTS_OK);
+        for (size_t i = 0u; i < count; ++i) {
+          check_equal(flowie_endurance_connect_at(targets[i].client, port, 0u), SALTS_OK);
+          check_equal(flowie_endurance_subscribe_filter_qos(targets[i].client, topic,
+                                                          targets[i].qos), SALTS_OK);
+        }
+        check_equal(flowie_endurance_publish_raw_v5(&pub, topic, value, sizeof(value), 0u, NULL, 0u),
+                    SALTS_OK);
+        for (size_t i = 0u; i < count; ++i)
+          check_equal(flowie_endurance_recv_raw_v5(targets[i].client, topic, value,
+                                                    sizeof(value), 0u),
+                      SALTS_OK);
+        const flowie_endurance_message_key_t key = flowie_endurance_next_key(&pub, 18u, 1u);
+        check_equal(flowie_endurance_publish_qos_on_topic(&pub, &key, topic, 2u), SALTS_OK);
+        for (size_t i = 0u; i < count; ++i) {
+          uint16_t id = 0u;
+          check_equal(flowie_endurance_recv_publish_stage_on_topic(targets[i].client, &key, topic,
+                                                                   targets[i].qos, 0u, &id), SALTS_OK);
+          check_equal(id, targets[i].qos ? 1u : 0u);
+        }
+        /* Losing just the QoS 1 peer after the handoff must not undo the QoS 2 copy. */
+        flowie_test_cnet_close(plain.client);
+        plain.client = FLOWIE_TEST_INVALID_CNET_CLIENT;
+        check_equal(flowie_endurance_transition(&plain, FLOWIE_ENDURANCE_STATE_OFFLINE_PERSISTENT),
+                    SALTS_OK);
+        check_equal(flowie_endurance_wait_connections(flow, 3u), SALTS_OK);
+        flowie_endurance_control_t release = {0};
+        check_equal(flowie_endurance_send_control(offline.client, offline.profile->version,
+                                                 FLOWIE_MQTT_PACKET_PUBREC, 1u), SALTS_OK);
+        check_equal(flowie_endurance_recv_control(offline.client, offline.profile->version, &release),
+                    SALTS_OK);
+        check_equal(release.type, FLOWIE_MQTT_PACKET_PUBREL);
+        check_equal(release.packet_id, 1u);
+        check_equal(flowie_endurance_send_control(offline.client, offline.profile->version,
+                                                 FLOWIE_MQTT_PACKET_PUBCOMP, 1u), SALTS_OK);
+        check_equal(flowie_endurance_connect_at(&plain, port, 1u), SALTS_OK);
+        uint16_t replay_id = 0u;
+        check_equal(flowie_endurance_recv_publish_stage_on_topic(&plain, &key, topic, 1u, 1u,
+                                                                 &replay_id), SALTS_OK);
+        check_equal(replay_id, 1u);
+        check_equal(flowie_endurance_send_control(plain.client, plain.profile->version,
+                                                 FLOWIE_MQTT_PACKET_PUBACK, replay_id), SALTS_OK);
+      }
+    }
+
+    it("ENDURANCE-023 respects Retain Handling and forwards only the remaining lifetime") {
+      static const uint8_t expiry[] = {FLOWIE_MQTT_PROPERTY_MESSAGE_EXPIRY_INTERVAL, 0, 0, 1, 44};
+      static const uint8_t value[] = {'r'};
+      flowie_protocol_retained_row_t row = FLOWIE_PROTOCOL_RETAINED_ROW_INIT;
+      const time_t now = time(NULL);
+      check_true(now > 0);
+      row.topic = (flowie_mqtt_span_t){(const uint8_t *)topic, sizeof(topic) - 1u};
+      row.revision = 1u;
+      row.publisher_session_id = 123u;
+      row.expiry_at_epoch_seconds = (uint64_t)now + 120u;
+      row.mqtt_version = FLOWIE_MQTT_VERSION_5;
+      row.qos = 1u;
+      row.properties = (flowie_mqtt_span_t){expiry, sizeof(expiry)};
+      row.payload = (flowie_mqtt_span_t){value, sizeof(value)};
+      check_equal(flowie_endurance_open_repository(":memory:", &repository), SALTS_OK);
+      check_equal(flowie_protocol_repository_retained_save(repository, &row), SALTS_OK);
+      flow = flowie_endurance_flow_create(port, FLOWIE_ENDURANCE_SEND_HWM_BYTES, 4u, repository);
+      check_not_null(flow);
+      check_equal(flowie_endpoint_core_start(flow), SALTS_OK);
+      check_equal(flowie_endurance_connect_at(&plain, port, 0u), SALTS_OK);
+      const flowie_mqtt_span_t empty = {0};
+      check_equal(flowie_endurance_subscribe_options(&plain, "end/+", 1u, 0u, 2u, empty), SALTS_OK);
+      check_equal(flowie_endurance_ping(&plain), SALTS_OK);
+      check_equal(flowie_endurance_subscribe_options(&plain, topic, 1u, 0u, 1u, empty), SALTS_OK);
+
+      uint8_t wire[FLOWIE_ENDURANCE_PACKET_CAPACITY];
+      size_t n = 0u, used = 0u;
+      flowie_mqtt_parse_options_t opt = FLOWIE_MQTT_PARSE_OPTIONS_INIT;
+      flowie_mqtt_packet_view_t packet = FLOWIE_MQTT_PACKET_VIEW_INIT;
+      flowie_mqtt_publish_view_t publish = FLOWIE_MQTT_PUBLISH_VIEW_INIT;
+      opt.version = FLOWIE_MQTT_VERSION_5;
+      check_equal(flowie_endurance_recv_packet(plain.client, wire, sizeof(wire), &n), SALTS_OK);
+      check_equal(flowie_mqtt_packet_parse(wire, n, &opt, &packet, &used, NULL), FLOWIE_MQTT_PARSE_OK);
+      check_equal(flowie_mqtt_publish_parse(&packet, &publish), FLOWIE_MQTT_PARSE_OK);
+      check_equal(publish.retain, 1u);
+      check_equal(publish.properties.values.size, sizeof(expiry));
+      check_equal(publish.properties.values.data[0], FLOWIE_MQTT_PROPERTY_MESSAGE_EXPIRY_INTERVAL);
+      const uint32_t remaining = flowie_endurance_load_u32(publish.properties.values.data + 1u);
+      check_true(remaining > 0u && remaining <= 120u);
+      check_equal(flowie_endurance_send_control(plain.client, opt.version,
+                                               FLOWIE_MQTT_PACKET_PUBACK, publish.packet_id), SALTS_OK);
+      check_equal(flowie_endurance_subscribe_options(&plain, topic, 1u, 0u, 1u, empty), SALTS_OK);
+      check_equal(flowie_endurance_ping(&plain), SALTS_OK);
+      check_equal(flowie_endurance_subscribe_filter_qos(&plain, topic, 1u), SALTS_OK);
+      check_equal(flowie_endurance_recv_raw_v5(&plain, topic, value, sizeof(value), 1u), SALTS_OK);
+    }
+
+    it("ENDURANCE-025 preserves the swapped topic and its last committed value on a failed update") {
+      static const uint8_t a[] = {'a'}, b[] = {'b'};
+      uint16_t id;
+      path = tt_make_temp_file("flowie-retained-update", ".sqlite3");
+      check_not_null(path);
+      check_equal(flowie_endurance_open_repository(path, &repository), SALTS_OK);
+      flow = flowie_endurance_flow_create(port, FLOWIE_ENDURANCE_SEND_HWM_BYTES, 4u, repository);
+      check_not_null(flow);
+      check_equal(flowie_endpoint_core_start(flow), SALTS_OK);
+      check_equal(flowie_endurance_connect_at(&pub, port, 0u), SALTS_OK);
+      /* Removing the first topic moves the second into its index slot. */
+      const char *topics[] = {"end/a", topic, "end/a", topic};
+      const uint8_t *values[] = {a, a, NULL, b};
+      for (size_t i = 0; i < sizeof(topics) / sizeof(topics[0]); ++i) {
+        check_equal(flowie_endurance_send_raw_v5(&pub, topics[i], values[i], values[i] ? 1u : 0u,
+                                                 1u, NULL, 0u, 1u, &id), SALTS_OK);
+        check_equal(flowie_endurance_publish_ack(&pub, 1u, id), SALTS_OK);
+      }
+      check_equal(repository_execute_sqlite(path,
+          "CREATE TRIGGER reject_change BEFORE INSERT ON endurance_retained "
+          "BEGIN SELECT RAISE(ABORT, 'retained replacement rejected'); END"), SALTS_OK);
+      check_equal(flowie_endurance_send_raw_v5(&pub, topic, a, sizeof(a), 1u, NULL, 0u, 1u, &id),
+                  SALTS_OK);
+      check_equal(flowie_endurance_wait_connections(flow, 0u), SALTS_OK);
+      check_equal(flowie_endurance_connect_at(&plain, port, 0u), SALTS_OK);
+      check_equal(flowie_endurance_subscribe_filter_qos(&plain, "end/+", 1u), SALTS_OK);
+      check_equal(flowie_endurance_recv_raw_v5(&plain, topic, b, sizeof(b), 1u), SALTS_OK);
+      check_equal(flowie_endurance_ping(&plain), SALTS_OK);
+      check_false(flowie_test_cnet_readable(plain.client, 50u));
+    }
+
+    it("ENDURANCE-024 keeps a committed retained value when live delivery storage fails") {
+      static const uint8_t value[] = {'k'};
+      uint16_t id;
+      path = tt_make_temp_file("flowie-retained", ".sqlite3");
+      check_not_null(path);
+      check_equal(flowie_endurance_open_repository(path, &repository), SALTS_OK);
+      check_equal(repository_execute_sqlite(path,
+          "CREATE TRIGGER reject_live BEFORE INSERT ON endurance_deliveries "
+          "BEGIN SELECT RAISE(ABORT, 'delivery rejected'); END"), SALTS_OK);
+      flow = flowie_endurance_flow_create(port, FLOWIE_ENDURANCE_SEND_HWM_BYTES, 4u, repository);
+      check_not_null(flow);
+      check_equal(flowie_endpoint_core_start(flow), SALTS_OK);
+      check_equal(flowie_endurance_connect_at(&pub, port, 0u), SALTS_OK);
+      check_equal(flowie_endurance_connect_at(&plain, port, 0u), SALTS_OK);
+      check_equal(flowie_endurance_subscribe_filter_qos(&plain, topic, 1u), SALTS_OK);
+      check_equal(flowie_endurance_send_raw_v5(&pub, topic, value, sizeof(value), 1u,
+                                               NULL, 0u, 1u, &id), SALTS_OK);
+      check_equal(flowie_endurance_wait_connections(flow, 1u), SALTS_OK);
+      flowie_endpoint_core_snapshot_t state = FLOWIE_ENDPOINT_CORE_SNAPSHOT_INIT;
+      check_equal(flowie_endpoint_core_snapshot(flow, &state), SALTS_OK);
+      check_equal(state.delivery_store_failures, 1u);
+      check_false(flowie_test_cnet_readable(plain.client, 50u));
+      check_equal(repository_execute_sqlite(path, "DROP TRIGGER reject_live"), SALTS_OK);
+      check_equal(flowie_endurance_disconnect(&plain), SALTS_OK);
+      check_equal(flowie_endurance_wait_connections(flow, 0u), SALTS_OK);
+      flowie_endpoint_core_destroy(flow);
+      flow = flowie_endurance_flow_create(port, FLOWIE_ENDURANCE_SEND_HWM_BYTES, 4u, repository);
+      check_not_null(flow);
+      check_equal(flowie_endpoint_core_start(flow), SALTS_OK);
+      check_equal(flowie_endurance_connect_at(&plain, port, 1u), SALTS_OK);
+      check_equal(flowie_endurance_ping(&plain), SALTS_OK);
+      check_equal(flowie_endurance_connect_at(&tagged, port, 0u), SALTS_OK);
+      check_equal(flowie_endurance_subscribe_filter_qos(&tagged, topic, 1u), SALTS_OK);
+      check_equal(flowie_endurance_recv_raw_v5(&tagged, topic, value, sizeof(value), 1u), SALTS_OK);
+      check_false(flowie_test_cnet_readable(plain.client, 50u));
+    }
+
+    it("ENDURANCE-019 commits a single retained replay before delivering the next publish") {
+      uint16_t id = 0u;
+      uint8_t payload[FLOWIE_ENDURANCE_PAYLOAD_SIZE];
+      check_equal(flowie_endurance_open_repository(":memory:", &repository), SALTS_OK);
+      flow = flowie_endurance_flow_create(port, FLOWIE_ENDURANCE_SEND_HWM_BYTES, 4u, repository);
+      check_not_null(flow);
+      check_equal(flowie_endpoint_core_start(flow), SALTS_OK);
+      check_equal(flowie_endurance_connect_at(&pub, port, 0u), SALTS_OK);
+      const flowie_endurance_message_key_t retained = flowie_endurance_next_key(&pub, 19u, 1u);
+      flowie_endurance_payload_build(&retained, payload);
+      check_equal(flowie_endurance_send_raw_v5(&pub, topic, payload, sizeof(payload), 1u,
+                                               NULL, 0u, 1u, &id), SALTS_OK);
+      check_equal(flowie_endurance_publish_ack(&pub, 1u, id), SALTS_OK);
+      check_equal(flowie_endurance_connect_at(&plain, port, 0u), SALTS_OK);
+      check_equal(flowie_endurance_subscribe_filter_qos(&plain, topic, 1u), SALTS_OK);
+      check_equal(flowie_endurance_recv_publish_flags(&plain, &retained, topic, 1u, 0u, 1u, &id),
+                  SALTS_OK);
+      check_equal(id, 1u);
+      check_equal(flowie_endurance_send_control(plain.client, plain.profile->version,
+                                               FLOWIE_MQTT_PACKET_PUBACK, id), SALTS_OK);
+      const flowie_endurance_message_key_t live = flowie_endurance_next_key(&pub, 19u, 2u);
+      check_equal(flowie_endurance_publish_qos_on_topic(&pub, &live, topic, 1u), SALTS_OK);
+      check_equal(flowie_endurance_recv_publish_stage_on_topic(&plain, &live, topic, 1u, 0u,
+                                                               &id), SALTS_OK);
+      check_equal(id, 2u);
+      check_equal(flowie_endurance_send_control(plain.client, plain.profile->version,
+                                               FLOWIE_MQTT_PACKET_PUBACK, id), SALTS_OK);
+    }
+
+    it("ENDURANCE-026 restores a pending delivery and retained value across repository reopen") {
+      const flowie_endurance_message_key_t retained = flowie_endurance_next_key(&pub, 26u, 1u);
+      const flowie_endurance_message_key_t live = flowie_endurance_next_key(&pub, 26u, 2u);
+      path = tt_make_temp_file("flowie-reopen", ".sqlite3");
+      check_not_null(path);
+
+      /* Close every handle between phases. A new subscriber must get the
+       * retained value, while the original session resumes only its live copy. */
+      for (int phase = 0; phase < 3; ++phase) {
+        uint16_t id = 0u;
+        flowie_endurance_final_snapshot_t stopped = {0};
+        check_equal(flowie_endurance_open_repository(path, &repository), SALTS_OK);
+        flow = flowie_endurance_flow_create(port, FLOWIE_ENDURANCE_SEND_HWM_BYTES, 4u, repository);
+        check_not_null(flow);
+        check_equal(flowie_endpoint_core_start(flow), SALTS_OK);
+        check_equal(flowie_endurance_connect_at(&plain, port, phase != 0), SALTS_OK);
+        if (phase == 0) {
+          uint8_t payload[FLOWIE_ENDURANCE_PAYLOAD_SIZE];
+          flowie_endurance_payload_build(&retained, payload);
+          check_equal(flowie_endurance_connect_at(&pub, port, 0u), SALTS_OK);
+          check_equal(flowie_endurance_subscribe_filter_qos(&plain, topic, 1u), SALTS_OK);
+          check_equal(flowie_endurance_send_raw_v5(&pub, topic, payload, sizeof(payload), 1u,
+                                                   NULL, 0u, 1u, &id), SALTS_OK);
+          check_equal(flowie_endurance_publish_ack(&pub, 1u, id), SALTS_OK);
+          check_equal(flowie_endurance_recv_publish_flags(&plain, &retained, topic, 1u, 0u, 0u, &id),
+                      SALTS_OK);
+          check_equal(id, 1u);
+          check_equal(flowie_endurance_send_control(plain.client, plain.profile->version,
+                                                   FLOWIE_MQTT_PACKET_PUBACK, id), SALTS_OK);
+          check_equal(flowie_endurance_ping(&plain), SALTS_OK);
+          check_equal(flowie_endurance_publish_qos_on_topic(&pub, &live, topic, 1u), SALTS_OK);
+          check_equal(flowie_endurance_recv_publish_stage_on_topic(&plain, &live, topic, 1u, 0u,
+                                                                   &id), SALTS_OK);
+          check_equal(id, 2u);
+          check_equal(flowie_endurance_disconnect(&pub), SALTS_OK);
+          check_equal(flowie_endurance_wait_connections(flow, 1u), SALTS_OK);
+        } else {
+          if (phase == 1) {
+            check_equal(flowie_endurance_recv_publish_stage_on_topic(&plain, &live, topic, 1u, 1u,
+                                                                     &id), SALTS_OK);
+            check_equal(id, 2u);
+            check_equal(flowie_endurance_send_control(plain.client, plain.profile->version,
+                                                     FLOWIE_MQTT_PACKET_PUBACK, id), SALTS_OK);
+          }
+          check_equal(flowie_endurance_connect_at(&tagged, port, phase == 2), SALTS_OK);
+          if (phase == 1) {
+            check_equal(flowie_endurance_subscribe_filter_qos(&tagged, topic, 1u), SALTS_OK);
+            check_equal(flowie_endurance_recv_publish_flags(&tagged, &retained, topic, 1u, 0u, 1u,
+                                                            &id), SALTS_OK);
+            check_equal(id, 1u);
+            check_equal(flowie_endurance_send_control(tagged.client, tagged.profile->version,
+                                                     FLOWIE_MQTT_PACKET_PUBACK, id), SALTS_OK);
+          }
+          check_equal(flowie_endurance_ping(&plain), SALTS_OK);
+          check_equal(flowie_endurance_ping(&tagged), SALTS_OK);
+          check_false(flowie_test_cnet_readable(plain.client, 50u));
+          check_false(flowie_test_cnet_readable(tagged.client, 50u));
+        }
+        check_equal(flowie_endurance_stop_drained(flow, phase == 0 ? 1u : 2u, &stopped), SALTS_OK);
+        check_equal(stopped.endpoint.delivery_store_failures, 0u);
+        flowie_test_cnet_close(plain.client);
+        flowie_test_cnet_close(tagged.client);
+        plain = (flowie_endurance_client_t){.profile = &plain_profile};
+        tagged = (flowie_endurance_client_t){.profile = &FLOWIE_ENDURANCE_PROFILES[3]};
+        flowie_endpoint_core_destroy(flow);
+        flow = NULL;
+        flowie_protocol_repository_close(repository);
+        repository = NULL;
+      }
+    }
+
+    it("ENDURANCE-015 replays unacknowledged QoS 1 messages in send order after a prefix ACK") {
+      flowie_endurance_message_key_t keys[3];
+      uint16_t ids[3];
+      check_equal(flowie_endurance_open_repository(":memory:", &repository), SALTS_OK);
+      flow = flowie_endurance_flow_create(port, FLOWIE_ENDURANCE_SEND_HWM_BYTES,
+                                           FLOWIE_ENDURANCE_MAX_INFLIGHT_PER_SESSION, repository);
+      check_not_null(flow);
+      check_equal(flowie_endpoint_core_start(flow), SALTS_OK);
+      check_equal(flowie_endurance_connect_at(&pub, port, 0u), SALTS_OK);
+      check_equal(flowie_endurance_connect_at(&plain, port, 0u), SALTS_OK);
+      check_equal(flowie_endurance_subscribe(&plain), SALTS_OK);
+      for (size_t i = 0u; i < 3u; ++i) {
+        keys[i] = flowie_endurance_next_key(&pub, 123u, i + 1u);
+        check_equal(flowie_endurance_publish(&pub, &keys[i]), SALTS_OK);
+        check_equal(flowie_endurance_recv_publish_stage(&plain, &keys[i], 1u, 0u, &ids[i]), SALTS_OK);
+      }
+      check_equal(flowie_endurance_send_control(plain.client, plain.profile->version,
+                                               FLOWIE_MQTT_PACKET_PUBACK, ids[0]), SALTS_OK);
+      /* Wait for a subsequent PINGRESP so closing cannot race the first PUBACK. */
+      check_equal(flowie_endurance_ping(&plain), SALTS_OK);
+      flowie_test_cnet_close(plain.client);
+      plain.client = FLOWIE_TEST_INVALID_CNET_CLIENT;
+      check_equal(flowie_endurance_transition(&plain, FLOWIE_ENDURANCE_STATE_OFFLINE_PERSISTENT),
+                  SALTS_OK);
+      check_equal(flowie_endurance_wait_connections(flow, 1u), SALTS_OK);
+      check_equal(flowie_endurance_connect_at(&plain, port, 1u), SALTS_OK);
+      for (size_t i = 1u; i < 3u; ++i) {
+        uint16_t replay_id = 0u;
+        check_equal(flowie_endurance_recv_publish_stage(&plain, &keys[i], 1u, 1u, &replay_id),
+                    SALTS_OK);
+        check_equal(replay_id, ids[i]);
+        check_equal(flowie_endurance_send_control(plain.client, plain.profile->version,
+                                                 FLOWIE_MQTT_PACKET_PUBACK, replay_id), SALTS_OK);
+      }
+    }
+
+    for (int source = 0; source < 3; ++source) {
+      it("ENDURANCE-016 emits one identifier per matching MQTT 5 filter for publisher profile %d", source) {
+        static const uint8_t ids[] = {FLOWIE_MQTT_PROPERTY_SUBSCRIPTION_IDENTIFIER, 42u,
+                                      FLOWIE_MQTT_PROPERTY_SUBSCRIPTION_IDENTIFIER, 42u};
+        const flowie_mqtt_span_t properties = {ids, 2u};
+        static const flowie_endurance_client_profile_t legacy = {
+            22u, "MQTT 3.1 publisher", "endpub31", FLOWIE_MQTT_VERSION_3_1,
+            FLOWIE_ENDURANCE_ROLE_PUBLISHER, 1u, 0u, 0u, FLOWIE_ENDURANCE_READ_NORMAL};
+        pub.profile = source == 2 ? &legacy : &FLOWIE_ENDURANCE_PROFILES[source];
+        check_equal(flowie_endurance_open_repository(":memory:", &repository), SALTS_OK);
+        flow = flowie_endurance_flow_create(port, FLOWIE_ENDURANCE_SEND_HWM_BYTES,
+                                             FLOWIE_ENDURANCE_MAX_INFLIGHT_PER_SESSION, repository);
+        check_not_null(flow);
+        check_equal(flowie_endpoint_core_start(flow), SALTS_OK);
+        check_equal(flowie_endurance_connect_at(&pub, port, 0u), SALTS_OK);
+        check_equal(flowie_endurance_connect_at(&plain, port, 0u), SALTS_OK);
+        for (size_t count = 1u; count <= 2u; ++count) {
+          const char *filter = count == 1u ? FLOWIE_ENDURANCE_FILTER : FLOWIE_ENDURANCE_TOPIC;
+          check_equal(flowie_endurance_subscribe_options(&plain, filter, 1u, 0u, 0u, properties),
+                      SALTS_OK);
+          const flowie_endurance_message_key_t key = flowie_endurance_next_key(&pub, 123u, count);
+          check_equal(flowie_endurance_publish(&pub, &key), SALTS_OK);
+          uint8_t wire[FLOWIE_ENDURANCE_PACKET_CAPACITY];
+          size_t n = 0u, used = 0u;
+          flowie_mqtt_parse_options_t opt = FLOWIE_MQTT_PARSE_OPTIONS_INIT;
+          flowie_mqtt_packet_view_t view = FLOWIE_MQTT_PACKET_VIEW_INIT;
+          flowie_mqtt_publish_view_t p = FLOWIE_MQTT_PUBLISH_VIEW_INIT;
+          opt.version = FLOWIE_MQTT_VERSION_5;
+          check_equal(flowie_endurance_recv_packet(plain.client, wire, sizeof(wire), &n), SALTS_OK);
+          check_equal(flowie_mqtt_packet_parse(wire, n, &opt, &view, &used, NULL), FLOWIE_MQTT_PARSE_OK);
+          check_equal(flowie_mqtt_publish_parse(&view, &p), FLOWIE_MQTT_PARSE_OK);
+          check_equal(p.properties.values.size, count * properties.size);
+          check_equal(p.properties.values.data, ids, count * properties.size);
+          check_equal(flowie_endurance_send_control(plain.client, opt.version,
+                                                   FLOWIE_MQTT_PACKET_PUBACK, p.packet_id), SALTS_OK);
+        }
+      }
+    }
+
+    it("ENDURANCE-017 rejects inbound QoS at the shared session limit until an outbound ACK") {
+      static const uint8_t value[] = {'x'};
+      uint16_t delivery_id = 0u;
+      check_equal(flowie_endurance_open_repository(":memory:", &repository), SALTS_OK);
+      flow = flowie_endurance_flow_create(port, FLOWIE_ENDURANCE_SEND_HWM_BYTES, 1u, repository);
+      check_not_null(flow);
+      check_equal(flowie_endpoint_core_start(flow), SALTS_OK);
+      check_equal(flowie_endurance_connect_at(&pub, port, 0u), SALTS_OK);
+      check_equal(flowie_endurance_connect_at(&plain, port, 0u), SALTS_OK);
+      check_equal(flowie_endurance_subscribe(&plain), SALTS_OK);
+      const flowie_endurance_message_key_t key = flowie_endurance_next_key(&pub, 123u, 1u);
+      check_equal(flowie_endurance_publish(&pub, &key), SALTS_OK);
+      check_equal(flowie_endurance_recv_publish_stage(&plain, &key, 1u, 0u, &delivery_id),
+                  SALTS_OK);
+      for (uint8_t qos = 1u; qos <= 2u; ++qos) {
+        uint16_t inbound_id = 0u;
+        flowie_endurance_control_t reply = {0};
+        check_equal(flowie_endurance_send_raw_v5(&plain, "reply/a", value, sizeof(value), qos,
+                                                NULL, 0u, 0u, &inbound_id), SALTS_OK);
+        check_equal(flowie_endurance_recv_control(plain.client, plain.profile->version, &reply),
+                    SALTS_OK);
+        check_equal(reply.type, qos == 1u ? FLOWIE_MQTT_PACKET_PUBACK : FLOWIE_MQTT_PACKET_PUBREC);
+        check_equal(reply.packet_id, inbound_id);
+        check_equal(reply.reason_code, 0x97u);
+      }
+      check_equal(flowie_endurance_send_control(plain.client, plain.profile->version,
+                                               FLOWIE_MQTT_PACKET_PUBACK, delivery_id), SALTS_OK);
+      check_equal(flowie_endurance_publish_raw_v5(&plain, "reply/a", value, sizeof(value), 1u,
+                                                 NULL, 0u), SALTS_OK);
+    }
+
+    it("ENDURANCE-009 isolates an expanded PUBLISH at the endpoint limit across QoS 0/1/2") {
+      static const uint8_t identifier[] = {FLOWIE_MQTT_PROPERTY_SUBSCRIPTION_IDENTIFIER, 1u};
+      /* Fixed header (3), topic length and name (7), empty property length (1).
+       * A packet ID and the selected Subscription Identifier each cost two bytes. */
+      static const uint8_t payload[FLOWIE_ENDURANCE_PACKET_CAPACITY - 11u] = {1u};
+      check_equal(flowie_endurance_open_repository(":memory:", &repository), SALTS_OK);
+      flow = flowie_endurance_flow_create(port, FLOWIE_ENDURANCE_SEND_HWM_BYTES,
+                                           FLOWIE_ENDURANCE_MAX_INFLIGHT_PER_SESSION, repository);
+      check_not_null(flow);
+      check_equal(flowie_endpoint_core_start(flow), SALTS_OK);
+      check_equal(flowie_endurance_connect_at(&pub, port, 0u), SALTS_OK);
+      check_equal(flowie_endurance_connect_at(&plain, port, 0u), SALTS_OK);
+      check_equal(flowie_endurance_connect_at(&tagged, port, 0u), SALTS_OK);
+      check_equal(flowie_endurance_subscribe_filter_qos(&plain, topic, 2u), SALTS_OK);
+      const flowie_mqtt_span_t properties = {identifier, sizeof(identifier)};
+      check_equal(flowie_endurance_subscribe_options(&tagged, topic, 2u, 0u, 0u, properties),
+                  SALTS_OK);
+      for (uint8_t qos = 0u; qos <= 2u; ++qos) {
+        const size_t full = sizeof(payload) - (qos == 0u ? 0u : 2u);
+        info("qos=%u full_payload_bytes=%zu", (unsigned int)qos, full);
+        check_equal(flowie_endurance_publish_raw_v5(&pub, topic, payload, full, qos, NULL, 0u),
+                    SALTS_OK);
+        check_equal(flowie_endurance_recv_raw_v5(&plain, topic, payload, full, qos), SALTS_OK);
+        check_equal(flowie_endurance_wait_fanout_skips(flow, qos + 1u, 0u, 0u, 0u), SALTS_OK);
+        /* A second publish proves both connections survived and no oversized copy was sent. */
+        check_equal(flowie_endurance_publish_raw_v5(&pub, topic, payload, full - 2u, qos, NULL, 0u),
+                    SALTS_OK);
+        check_equal(flowie_endurance_recv_raw_v5(&plain, topic, payload, full - 2u, qos), SALTS_OK);
+        check_equal(flowie_endurance_recv_raw_v5(&tagged, topic, payload, full - 2u, qos), SALTS_OK);
+      }
+      check_equal(flowie_endurance_wait_connections(flow, 3u), SALTS_OK);
+    }
+
+    it("ENDURANCE-010 rejects the entire send budget before persisting any delivery") {
+      /* The two online copies exceed the 8 x 128 byte endpoint budget together.
+       * The offline copy must also remain uncommitted. */
+      static const uint8_t payload[768] = {1u};
+      uint16_t id;
+      size_t subscribers = 0u;
+      check_equal(flowie_endurance_open_repository(":memory:", &repository), SALTS_OK);
+      flow = flowie_endurance_flow_create(port, 128u, 4u, repository);
+      check_not_null(flow);
+      check_equal(flowie_endpoint_core_start(flow), SALTS_OK);
+      check_equal(flowie_endurance_connect_at(&offline, port, 0u), SALTS_OK);
+      check_equal(flowie_endurance_subscribe_filter_qos(&offline, topic, 1u), SALTS_OK);
+      check_equal(flowie_endurance_disconnect(&offline), SALTS_OK);
+      check_equal(flowie_endurance_wait_connections(flow, 0u), SALTS_OK);
+      check_equal(flowie_endurance_connect_at(&pub, port, 0u), SALTS_OK);
+      check_equal(flowie_endurance_connect_at(&plain, port, 0u), SALTS_OK);
+      check_equal(flowie_endurance_connect_at(&tagged, port, 0u), SALTS_OK);
+      check_equal(flowie_endurance_subscribe_filter_qos(&plain, topic, 1u), SALTS_OK);
+      check_equal(flowie_endurance_subscribe_filter_qos(&tagged, topic, 1u), SALTS_OK);
+      check_equal(flowie_endurance_send_raw_v5(&pub, topic, payload, sizeof(payload), 1u,
+                                               NULL, 0u, 0u, &id), SALTS_OK);
+      check_equal(flowie_endurance_wait_publisher_close(flow, &plain), SALTS_OK);
+      check_equal(flowie_protocol_repository_session_visit(repository,
+                      flowie_endurance_verify_no_delivery, &subscribers), SALTS_OK);
+      check_equal(subscribers, 3u);
+      flowie_endpoint_core_snapshot_t snapshot = FLOWIE_ENDPOINT_CORE_SNAPSHOT_INIT;
+      check_equal(flowie_endpoint_core_snapshot(flow, &snapshot), SALTS_OK);
+      check_equal(snapshot.delivery_store_failures, 0u);
+      check_equal(flowie_endurance_disconnect(&plain), SALTS_OK);
+      check_equal(flowie_endurance_disconnect(&tagged), SALTS_OK);
+      check_equal(flowie_endurance_wait_connections(flow, 0u), SALTS_OK);
+      check_equal(flowie_endurance_connect_at(&plain, port, 1u), SALTS_OK);
+      check_equal(flowie_endurance_connect_at(&tagged, port, 1u), SALTS_OK);
+      check_equal(flowie_endurance_connect_at(&offline, port, 1u), SALTS_OK);
+      check_false(flowie_test_cnet_readable(plain.client, 50u));
+      check_false(flowie_test_cnet_readable(tagged.client, 50u));
+      check_false(flowie_test_cnet_readable(offline.client, 50u));
+    }
+
+    it("ENDURANCE-011 counts size skips on retained and offline replay separately from expiry") {
+      static const uint8_t payload[64] = {1u};
+      static const uint8_t expiry[] = {FLOWIE_MQTT_PROPERTY_MESSAGE_EXPIRY_INTERVAL, 0, 0, 0, 1};
+      flowie_endpoint_core_snapshot_t snapshot = FLOWIE_ENDPOINT_CORE_SNAPSHOT_INIT;
+      uint16_t id;
+      check_equal(flowie_endurance_open_repository(":memory:", &repository), SALTS_OK);
+      flow = flowie_endurance_flow_create(port, FLOWIE_ENDURANCE_SEND_HWM_BYTES, 4u, repository);
+      check_not_null(flow);
+      check_equal(flowie_endpoint_core_start(flow), SALTS_OK);
+      check_equal(flowie_endurance_connect_at(&pub, port, 0u), SALTS_OK);
+      check_equal(flowie_endurance_send_raw_v5(&pub, topic, payload, sizeof(payload), 1u,
+                                               NULL, 0u, 1u, &id), SALTS_OK);
+      check_equal(flowie_endurance_publish_ack(&pub, 1u, id), SALTS_OK);
+      check_equal(flowie_endurance_connect_with_options(&tagged, port, 0u, NULL, 48u), SALTS_OK);
+      check_equal(flowie_endurance_subscribe_filter_qos(&tagged, topic, 1u), SALTS_OK);
+      check_equal(flowie_endurance_wait_fanout_skips(flow, 1u, 0u, 0u, 0u), SALTS_OK);
+      check_equal(flowie_endurance_disconnect(&tagged), SALTS_OK);
+      check_equal(flowie_endurance_wait_connections(flow, 1u), SALTS_OK);
+      check_equal(flowie_endurance_publish_raw_v5(&pub, topic, payload, 1u, 1u, expiry,
+                                                  sizeof(expiry)), SALTS_OK);
+      check_equal(flowie_endurance_publish_raw_v5(&pub, topic, payload, sizeof(payload),
+                                                  1u, NULL, 0u), SALTS_OK);
+      sleep_ms(1200u);
+      check_equal(flowie_endurance_connect_with_options(&tagged, port, 1u, NULL, 48u), SALTS_OK);
+      check_equal(flowie_endurance_wait_fanout_skips(flow, 2u, 0u, 0u, 0u), SALTS_OK);
+      check_equal(flowie_endpoint_core_snapshot(flow, &snapshot), SALTS_OK);
+      check_equal(snapshot.deliveries_expired, 1u);
+      check_equal(flowie_endurance_publish_raw_v5(&pub, topic, payload, 2u, 1u, NULL, 0u), SALTS_OK);
+      check_equal(flowie_endurance_recv_raw_v5(&tagged, topic, payload, 2u, 1u), SALTS_OK);
+    }
+
+    it("ENDURANCE-012 shares one offline slot across ordinary and shared matches per batch") {
+      check_equal(flowie_endurance_open_repository(":memory:", &repository), SALTS_OK);
+      flow = flowie_endurance_flow_create(port, FLOWIE_ENDURANCE_SEND_HWM_BYTES, 1u, repository);
+      check_not_null(flow);
+      check_equal(flowie_endpoint_core_start(flow), SALTS_OK);
+      check_equal(flowie_endurance_connect_at(&pub, port, 0u), SALTS_OK);
+      check_equal(flowie_endurance_connect_at(&plain, port, 0u), SALTS_OK);
+      check_equal(flowie_endurance_subscribe_filter_qos(&plain, topic, 1u), SALTS_OK);
+      check_equal(flowie_endurance_subscribe_filter_qos(&plain, "$share/work/end/m", 1u), SALTS_OK);
+      for (uint8_t round = 1u; round <= 2u; ++round) {
+        check_equal(flowie_endurance_disconnect(&plain), SALTS_OK);
+        check_equal(flowie_endurance_wait_connections(flow, 1u), SALTS_OK);
+        check_equal(flowie_endurance_publish_raw_v5(&pub, topic, &round, 1u, 1u, NULL, 0u),
+                    SALTS_OK);
+        check_equal(flowie_endurance_wait_fanout_skips(flow, 0u, 0u, round, 0u), SALTS_OK);
+        check_equal(flowie_endurance_connect_at(&plain, port, 1u), SALTS_OK);
+        check_equal(flowie_endurance_recv_raw_v5(&plain, topic, &round, 1u, 1u), SALTS_OK);
+        check_false(flowie_test_cnet_readable(plain.client, 50u));
+      }
+    }
+
+    it("ENDURANCE-013 rolls back the entire fanout when the second delivery insert fails") {
+      static const char reject_second[] =
+          "CREATE TRIGGER reject_second BEFORE INSERT ON endurance_deliveries "
+          "WHEN EXISTS (SELECT 1 FROM endurance_deliveries) "
+          "BEGIN SELECT RAISE(ABORT, 'second copy rejected'); END";
+      static const uint8_t payload[] = {1u, 2u};
+      flowie_endurance_revisions_t before = {0};
+      uint16_t id;
+      path = tt_make_temp_file("flowie-fanout", ".sqlite3");
+      check_not_null(path);
+      check_equal(flowie_endurance_open_repository(path, &repository), SALTS_OK);
+      check_equal(repository_execute_sqlite(path, reject_second), SALTS_OK);
+      flow = flowie_endurance_flow_create(port, FLOWIE_ENDURANCE_SEND_HWM_BYTES, 4u, repository);
+      check_not_null(flow);
+      check_equal(flowie_endpoint_core_start(flow), SALTS_OK);
+      check_equal(flowie_endurance_connect_at(&pub, port, 0u), SALTS_OK);
+      check_equal(flowie_endurance_connect_at(&plain, port, 0u), SALTS_OK);
+      check_equal(flowie_endurance_connect_at(&tagged, port, 0u), SALTS_OK);
+      check_equal(flowie_endurance_subscribe_filter_qos(&plain, topic, 1u), SALTS_OK);
+      check_equal(flowie_endurance_subscribe_filter_qos(&tagged, topic, 1u), SALTS_OK);
+      check_equal(flowie_protocol_repository_session_visit(repository,
+                      flowie_endurance_save_revision, &before), SALTS_OK);
+      check_equal(before.count, 2u);
+      check_equal(flowie_endurance_send_raw_v5(&pub, topic, payload, 1u, 1u,
+                                               NULL, 0u, 0u, &id), SALTS_OK);
+      check_equal(flowie_endurance_wait_publisher_close(flow, &plain), SALTS_OK);
+      check_equal(flowie_protocol_repository_session_visit(repository,
+                      flowie_endurance_check_rollback, &before), SALTS_OK);
+      check_equal(before.count, 0u);
+      flowie_endpoint_core_snapshot_t snapshot = FLOWIE_ENDPOINT_CORE_SNAPSHOT_INIT;
+      check_equal(flowie_endpoint_core_snapshot(flow, &snapshot), SALTS_OK);
+      check_equal(snapshot.delivery_store_failures, 1u);
+      check_equal(repository_execute_sqlite(path, "DROP TRIGGER reject_second"), SALTS_OK);
+      check_equal(flowie_endurance_disconnect(&plain), SALTS_OK);
+      check_equal(flowie_endurance_disconnect(&tagged), SALTS_OK);
+      check_equal(flowie_endurance_wait_connections(flow, 0u), SALTS_OK);
+      check_equal(flowie_endurance_connect_at(&plain, port, 1u), SALTS_OK);
+      check_equal(flowie_endurance_connect_at(&tagged, port, 1u), SALTS_OK);
+      check_false(flowie_test_cnet_readable(plain.client, 50u));
+      check_false(flowie_test_cnet_readable(tagged.client, 50u));
+      flowie_test_cnet_close(pub.client);
+      pub = (flowie_endurance_client_t){.profile = &FLOWIE_ENDURANCE_PROFILES[1]};
+      check_equal(flowie_endurance_connect_at(&pub, port, 0u), SALTS_OK);
+      check_equal(flowie_endurance_publish_raw_v5(&pub, topic, payload, 2u, 1u, NULL, 0u), SALTS_OK);
+      check_equal(flowie_endurance_recv_raw_v5(&plain, topic, payload, 2u, 1u), SALTS_OK);
+      check_equal(flowie_endurance_recv_raw_v5(&tagged, topic, payload, 2u, 1u), SALTS_OK);
+    }
+
+    it("ENDURANCE-014 undoes repeated offline matches on a revision conflict and keeps prior QoS") {
+      /* The first append of the double match changes the revision behind the
+       * second CAS. Only the pre-existing delivery should survive the rollback. */
+      static const char conflict[] =
+          "CREATE TRIGGER conflict AFTER INSERT ON endurance_deliveries "
+          "WHEN NEW.packet_id = 2 BEGIN UPDATE endurance_sessions SET revision = revision + 1 "
+          "WHERE client_id = NEW.client_id; END";
+      static const uint8_t payload[] = {1u, 2u, 3u};
+      uint16_t id;
+      path = tt_make_temp_file("flowie-fanout-cas", ".sqlite3");
+      check_not_null(path);
+      check_equal(flowie_endurance_open_repository(path, &repository), SALTS_OK);
+      check_equal(repository_execute_sqlite(path, conflict), SALTS_OK);
+      flow = flowie_endurance_flow_create(port, FLOWIE_ENDURANCE_SEND_HWM_BYTES, 4u, repository);
+      check_not_null(flow);
+      check_equal(flowie_endpoint_core_start(flow), SALTS_OK);
+      check_equal(flowie_endurance_connect_at(&pub, port, 0u), SALTS_OK);
+      check_equal(flowie_endurance_connect_at(&plain, port, 0u), SALTS_OK);
+      check_equal(flowie_endurance_subscribe_filter_qos(&plain, "end/prior", 1u), SALTS_OK);
+      check_equal(flowie_endurance_subscribe_filter_qos(&plain, topic, 1u), SALTS_OK);
+      check_equal(flowie_endurance_subscribe_filter_qos(&plain, "$share/work/end/m", 1u), SALTS_OK);
+      check_equal(flowie_endurance_disconnect(&plain), SALTS_OK);
+      check_equal(flowie_endurance_wait_connections(flow, 1u), SALTS_OK);
+      check_equal(flowie_endurance_publish_raw_v5(&pub, "end/prior", payload, 1u, 1u, NULL, 0u),
+                  SALTS_OK);
+      check_equal(flowie_endurance_send_raw_v5(&pub, topic, payload, 2u, 1u, NULL, 0u, 0u, &id),
+                  SALTS_OK);
+      check_equal(flowie_endurance_wait_connections(flow, 0u), SALTS_OK);
+      flowie_endpoint_core_snapshot_t snapshot = FLOWIE_ENDPOINT_CORE_SNAPSHOT_INIT;
+      check_equal(flowie_endpoint_core_snapshot(flow, &snapshot), SALTS_OK);
+      check_equal(snapshot.delivery_store_failures, 1u);
+      check_equal(repository_execute_sqlite(path, "DROP TRIGGER conflict"), SALTS_OK);
+      flowie_test_cnet_close(pub.client);
+      pub = (flowie_endurance_client_t){.profile = &FLOWIE_ENDURANCE_PROFILES[1]};
+      check_equal(flowie_endurance_connect_at(&pub, port, 0u), SALTS_OK);
+      check_equal(flowie_endurance_publish_raw_v5(&pub, topic, payload, 3u, 1u, NULL, 0u), SALTS_OK);
+      check_equal(flowie_endurance_connect_at(&plain, port, 1u), SALTS_OK);
+      check_equal(flowie_endurance_recv_raw_v5(&plain, "end/prior", payload, 1u, 1u), SALTS_OK);
+      check_equal(flowie_endurance_recv_raw_v5(&plain, topic, payload, 3u, 1u), SALTS_OK);
+      check_equal(flowie_endurance_recv_raw_v5(&plain, topic, payload, 3u, 1u), SALTS_OK);
+      check_false(flowie_test_cnet_readable(plain.client, 50u));
+    }
   }
 }

@@ -374,8 +374,11 @@ If the window stalls the front of the send queue, control packets, including rep
 can advance using the same queue and byte budget. Pending PUBLISH packets keep their relative order.
 Online and offline deliveries remain queued until their first send attempt. A persistent endpoint
 commits that transition before handing the packet to the network owner, so a restart during the
-handoff conservatively sets DUP on replay. The broker skips PUBLISH packets
-that exceed a recipient's Maximum Packet Size, including retained and offline replay.
+handoff conservatively sets DUP on replay. The outgoing PUBLISH must fit the endpoint packet
+limit and, when connected, the peer's Maximum Packet Size. This check includes the recipient's
+Subscription Identifiers and runs before allocating a packet ID. An oversized copy is skipped
+for that recipient alone. Retained delivery uses the same encoder. Reconnect checks queued
+PUBLISH packets against the new limits and commits removal before counting the skip.
 
 The TCP/TLS owner admits a terminal MQTT response after previously admitted writes. CNet retains
 the bytes until the write settles. TLS uses the CNet final-write close. TCP requests send-side FIN
@@ -408,9 +411,10 @@ code never authorizes an empty or stale topic.
 A resume of the same MQTT 5 session within its Will Delay suppresses the old Will. A fresh MQTT 5
 session ends the old session, and an MQTT 3.x takeover closes the old connection with its Will.
 
-Subscription Identifier is owned by each subscription and deduplicated across overlapping matches
-for one delivery. It is appended to the outbound MQTT 5 PUBLISH while inbound Subscription
-Identifier properties are not forwarded. Canonical session records now write FSES 1.3. FSES 1.2
+Each matching subscription contributes its own Subscription Identifier to an MQTT 5 delivery,
+including equal values on overlapping filters. The subscriber version determines the property
+encoding, so MQTT 3.x publishers work too. The broker strips publisher-supplied identifiers.
+Canonical session records now write FSES 1.3. FSES 1.2
 added the bounded identifier to the subscription options record; FSES 1.3 extends each outbound
 delivery metadata record with its absolute Message Expiry epoch deadline. Restore accepts FSES
 1.0-1.3: FSES 1.0/1.1 restore Subscription Identifier as zero, and FSES 1.0-1.2 restore without a
@@ -760,13 +764,14 @@ resources because they are flowie/protocol state, not flowie/transport connectio
 The same bidirectional endpoint adapter can be named as an explicit graph sink. For a complete
 PUBLISH it submits one bounded fan-out command; the graph lane never reads mutable session state.
 After a session-owner commit, the endpoint owner lane incrementally updates a derived subscription
-selector, matches each unique filter, merges overlapping ordinary subscriptions to one delivery per
-session, and selects one active member per exact shared filter with an independent round-robin
-cursor. Startup, clean-start replacement, and an explicitly invalid selector use an atomic full
-repair from session owners. Session owners remain the only subscription fact source; any incremental
-update failure invalidates the derived state, and the next fan-out must complete that repair before
-using membership. A failed repair fails fan-out instead of reading a partial selector. No match is a
-successful MQTT publish, not `TURBO_ENOTCONN`.
+index. The C++17 [subscription matcher](../flowie/core/src/subscription_match.cpp) looks up candidate
+filters in the existing topic trie. It applies No Local per filter before merging ordinary matches by
+session, preserving repeated identifiers. Each shared filter has an independent round-robin cursor.
+The endpoint checks live routes and offline capacity during that scan. Startup, clean-start
+replacement and index invalidation trigger an atomic rebuild from session owners. Session owners
+remain the source of subscription records. An incremental update failure invalidates the derived
+index. The next fan-out must rebuild it before reading membership and must propagate any rebuild
+error. A publish with no matching filters succeeds.
 
 Candidate iteration and live-route comparison use the flowie/protocol-neutral pattern core in
 `turbo_flow_protocol`; Flowie does not include an FMQ frame, peer type, or wire enum. The MQTT topic
@@ -797,15 +802,71 @@ PUBLISH is normalized to a concrete-topic packet before graph publication. Unkno
 out-of-range aliases close MQTT 5 with Topic Alias invalid (`0x94`). QoS 1/2 deliveries use
 broker-owned packet IDs and owner-held outbound inflight records. PUBACK removes QoS 1 state;
 PUBREC emits PUBREL; PUBCOMP completes QoS 2. A persistent reconnect replays pending PUBLISH with
-DUP set or the pending PUBREL after CONNACK.
+DUP set or the pending PUBREL after CONNACK. The private C++17
+[delivery queue](../flowie/core/src/delivery_queue.cpp) owns the ordered vector, its derived
+packet-ID index and the allocation cursor. The vector determines replay order.
+ACK, cancellation and expiry preserve the relative order of survivors. Removing a middle
+entry costs O(D) for D deliveries including index repair. Bulk expiry compacts once in O(D).
+Undoing a staged tail append remains O(1). This keeps the existing snapshot layout.
 
-Fan-out prebuilds all target packets and atomically reserves their endpoint aggregate budget before
-peer admission. Each accepted packet then enters the matching connection's own bounded queue and
-same-connection FIFO drain. A subscriber that exhausts its pending-send HWM or MQTT outbound
+Inbound QoS 1/2 records and outbound deliveries share the session's `max_inflight` storage
+limit. [Inbound QoS](../flowie/core/src/session_qos.cpp) checks for retransmissions before
+reserving a slot. Inbound and outbound packet identifiers are independent. The FSES reader checks
+uniqueness within each direction and enforces the combined limit. When outbound records consume
+the remaining space, MQTT 5 returns Quota Exceeded (0x97) in PUBACK or PUBREC without
+admitting the publication. MQTT 3.x propagates the capacity error. Exceeding the inbound
+Receive Maximum still triggers MQTT 5 DISCONNECT (0x93).
+
+The aggregate send budget is the product of `send_hwm_bytes` and `max_connections` after
+applying defaults. An unrepresentable product fails registration with `SALTS_ERANGE`.
+The owner lane encodes each eligible copy and counts planned QoS slots per session across
+ordinary and shared matches. It releases the input reservation and acquires send budget for
+all online copies before allocating any subscriber packet ID or persisting any delivery,
+including offline copies. Each request owns its reservation. If the batch cannot fit, cleanup
+releases all reservations and no new delivery will appear on reconnect. The retained publication
+has its own earlier commit. A batch rejection does not undo that commit or a slow-peer disconnect.
+
+After admission, all new QoS 1/2 deliveries for one fan-out share one serializable transaction.
+Per-session commits could leave a replayable first copy if the second insert failed before
+either socket was admitted. Cloning every recipient would also duplicate unrelated queued
+payloads. Instead, the endpoint owner appends private, reversible entries in delivery order.
+Each uses one existing inflight slot and owns its packet. The temporary batch keeps one fixed
+record per selected QoS copy with the previous revision and packet ID. Its size is bounded by
+the sum of available session slots. Allocation failure rejects the batch.
+
+The private C++17 [FanoutBatch](../flowie/core/src/fanout_batch.cpp) coordinates both ordinary
+fan-out and single retained replay. It uses one inline record for a lone QoS copy. C adapters
+retain ownership of the request and session. They return status codes through a non-throwing
+[internal interface](../flowie/core/src/fanout_batch.h). Rollback reports the first undo error
+while preserving the original failure for diagnostics. Destruction only frees temporary storage.
+
+The owner cannot yield or hand packets to connections during staging. The repository worker
+borrows the batch, client IDs and packet bytes only until its synchronous call completes.
+For each copy it advances the matching session revision and packet ID by compare-and-swap and
+inserts the queued delivery. Repeated matches for one session chain their revisions in order.
+A failed update or insert rolls back the transaction. On error the owner removes staged entries
+in reverse order, restoring cursors and revisions before releasing reservations and reporting
+failure. A lost commit response from a remote store leaves the durable outcome unknown. Check
+the repository before recovery. There is no automatic retry. A successful commit publishes
+the entries together. Only then can
+the owner hand packets to connection FIFOs. Later peer failure preserves durable replay.
+Shutdown drains the admitted owner task, including the joined repository call.
+
+TurboDB budgets all TEXT and BLOB parameters
+in a statement together, so the repository allows a client key plus the larger of the principal
+fields and the Will topic, properties and payload. Individual field and wire limits still apply.
+The ordering and binding budget use the existing schema. Stop admission, drain accepted work
+and close the repository before switching binaries. For the [C++17 migration](ADR_BROKER_CPP17.md),
+the preceding subscription matcher build already includes batch admission. The
+[restart test](../flowie/core/tests/test_flowie_mqtt_endurance.c) checks that a pending live
+copy reuses its packet ID with DUP set on replay, a new subscriber receives the committed
+retained value and neither acknowledged copy returns on the next restart. An older build
+predating batch admission would restore per-session admission and the full-packet limitation.
+
+A subscriber that exhausts its pending-send HWM or MQTT outbound
 inflight quota is disconnected and its unsent queue is released; other matching subscribers keep
 their deliveries and the publisher is not failed for that peer-local condition. Aggregate/resource
-admission failure still fails the fan-out command so QoS 1/2 can redeliver; committed subscriber
-inflight state remains eligible for reconnect replay within the store lifetime. Endpoint config ABI v8 and strict YAML expose
+admission failure still fails the fan-out command. Endpoint config ABI v8 and strict YAML expose
 this fixed behavior as `slow_subscriber_policy: disconnect`; zero in the C API selects the same
 default and any other value fails registration. Queue Status schema v2 keeps the aggregate
 `load/capacity` view and additionally reports `connection_hwm_bytes`, the stable policy enum, and a
@@ -853,6 +914,18 @@ runner records peak and settled memory for every tier instead of treating the th
 capacity as committed memory. Capacity changes must be validated by repeated runs on a stable host;
 a single Debug high-water measurement is not a connection- or subscription-rate benchmark.
 
+The private C++17 [endpoint directory](../flowie/core/src/endpoint_directory.cpp) indexes borrowed
+connections and sessions on the endpoint owner lane. A network handle identifies the socket
+through its close callback. A session route also checks the owner instance and generation.
+A successful takeover revokes the previous connection's session reference before the old socket
+finishes closing. Its late close can only remove a mapping that still points to that socket.
+
+The [reply request](../flowie/core/src/reply_request.cpp) records each reservation as it succeeds.
+The endpoint reservation for an incoming publication is returned before reserving its online copies.
+A connection takes ownership after a successful FIFO push and only then counts a terminal reply.
+On failure or completion the request releases its own counters, budget reservations and packet
+reference. A transport retaining a span keeps a separate reference until I/O completion.
+
 One owner-lane dispatcher preserves command order up to route admission; it never waits for socket
 I/O. Each connection coroutine owns both receive/framing and its bounded FIFO send drain. Enqueue
 interrupts a pending receive wait, after which that same owner drains queued packets before arming
@@ -868,18 +941,19 @@ stalled-subscriber injection, reconnect/replay workload, and shutdown-under-load
 runner extensions; until those cases are implemented and executed, the configured HWM/disconnect
 policy remains a code contract rather than current load-test evidence.
 
-The endpoint owner lane also owns a bounded exact-topic retained table. A retained PUBLISH replaces
-the previous packet only after the complete graph command reaches the configured Flowie fan-out
-sink; a zero-length payload removes it, and an expired MQTT 5 Message Expiry Interval removes it
-before subscription replay. SUBSCRIBE captures whether each filter existed before the atomic
-session mutation, sends SUBACK first, then applies Retain Handling 0/1/2. Shared subscriptions never
-receive retained replay. Replayed QoS 1/2 packets use the same broker packet-id allocator, session
-delivery state, flowie/protocol-store session CAS, and bounded reply Queue as live fan-out. Retained capacity is
-independently bounded by `max_retained_messages` (zero in the C API selects `max_sessions`). When a
-`protocol_store` is bound, retained PUT/replace/delete crosses the atomic ORM repository CAS boundary
-before the owner changes its in-memory fact. A reserved binary key prefix separates canonical
-versioned `FRET` records from the existing client-id keyed session records. Startup restores valid
-non-expired retained records and CAS-deletes expired records before opening the listener.
+The endpoint owner lane owns a bounded [retained store](../flowie/core/src/retained_store.cpp)
+keyed by exact topic. The endpoint computes one absolute expiry for retained state and live fan-out.
+A zero-length payload deletes the record. A new value becomes visible after its own repository
+transaction succeeds. A later live delivery failure leaves that committed value available for replay.
+The existing table and topic index are bounded by `max_retained_messages` (zero selects `max_sessions`).
+Startup rebuilds the table from typed repository rows and removes expired rows by revision after
+the visitor releases the storage worker.
+
+SUBSCRIBE records whether each filter existed before the session mutation, sends SUBACK and
+applies Retain Handling 0/1/2. Shared subscriptions skip retained replay. The store removes expired
+records during traversal and applies No Local before returning a borrowed packet. The endpoint
+forwards the remaining lifetime. Replayed QoS 1/2 messages use the live packet ID allocator,
+session delivery state, repository transaction and bounded send queue.
 
 Finite MQTT 5 session expiry is scheduled on the same endpoint owner lane with a reusable wait.
 Disconnect records a monotonic deadline fenced by session generation; reconnect clears the old
@@ -892,7 +966,11 @@ be changed to a non-zero value. The live timer remains process-local, while its 
 absolute wall-clock expiry. TurboRaft's committed log and snapshot preserve that bound in server/cluster
 mode; standalone SQLite `:memory:` discards the record at process exit. The typed standalone
 repository provides bounded namespace scan, per-record revision CAS, and serializable atomic commit
-through `Orm::C`. The internal session codec emits canonical versioned LTV and deliberately excludes
+through `Orm::C`. The [session lifecycle](../flowie/core/src/session_lifecycle.cpp) validates
+CONNECT properties and copies the Client ID and Will fields before committing a takeover.
+Snapshot spans borrow the session until its next mutation or destruction. The C and C++17
+implementations share a single [private session state](../flowie/core/src/session_state.h).
+The [C session codec](../flowie/core/src/session.c) emits canonical versioned LTV and excludes
 live routes, credentials, reserved outbound identifiers, and unsettled graph attempts. Decode
 always creates an inactive owner under the new endpoint instance. The additive
 `flowie_endpoint_bindings_t` injects a borrowed store without extending endpoint config ABI;
@@ -900,8 +978,9 @@ resolved YAML must name the same channel with `protocol_store` (or legacy `sessi
 Registration scans and validates the
 namespace, deletes expired records with revision CAS, rebuilds the trie/bitmap selector, and
 advances the local session-id allocator before the listener starts. CONNECT, SUBSCRIBE,
-UNSUBSCRIBE, inbound QoS transitions, outbound delivery transitions, disconnect and close use
-clone -> atomic CAS commit -> owner swap. CONNACK, SUBACK, UNSUBACK and QoS ACK/socket sends occur
+UNSUBSCRIBE, inbound QoS transitions, changes to existing outbound deliveries, disconnect and
+close use clone -> atomic CAS commit -> owner swap. New fan-out deliveries use the reversible
+append protocol above. CONNACK, SUBACK, UNSUBACK and QoS ACK/socket sends occur
 only after the relevant commit. Principal identity, roles and groups are encoded field-by-field;
 credentials, live routes and unsettled graph attempts are never stored. Provider-neutral fault
 tests cover commit/recovery semantics; live backends verify their own restart behavior.

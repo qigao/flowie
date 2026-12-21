@@ -42,8 +42,8 @@ static uint32_t flowie_test_xorshift32(uint32_t *state) {
 }
 
 static size_t flowie_test_legacy_delivery_record(uint8_t minor, const uint8_t *packet,
-                                                 size_t packet_size, uint8_t *out,
-                                                 size_t capacity) {
+                                                 size_t packet_size, size_t copies,
+                                                 uint8_t *out, size_t capacity) {
   enum { FLOWIE_TEST_DELIVERY_WAIT_ACK = 2 };
   uint8_t header[8] = {'F', 'S', 'E', 'S', 0u, 1u, 0u, minor};
   uint8_t metadata[25] = {0};
@@ -65,12 +65,17 @@ static size_t flowie_test_legacy_delivery_record(uint8_t minor, const uint8_t *p
   written = ltv_build(2u, metadata, sizeof(metadata), out + offset, capacity - offset);
   if (written == 0u) return 0u;
   offset += written;
-  written = ltv_build(6u, delivery, sizeof(delivery), out + offset, capacity - offset);
-  if (written == 0u) return 0u;
-  offset += written;
-  written = ltv_build(7u, packet, packet_size, out + offset, capacity - offset);
-  if (written == 0u) return 0u;
-  return offset + written;
+  for (size_t i = 0u; i < copies; ++i) {
+    written = ltv_build(6u, delivery, sizeof(delivery), out + offset, capacity - offset);
+    if (written == 0u) return 0u;
+    offset += written;
+  }
+  for (size_t i = 0u; i < copies; ++i) {
+    written = ltv_build(7u, packet, packet_size, out + offset, capacity - offset);
+    if (written == 0u) return 0u;
+    offset += written;
+  }
+  return offset;
 }
 
 static int flowie_test_owner_round_trip(flowie_session_owner_t *owner,
@@ -662,6 +667,58 @@ spec("flowie internal session owner") {
     flowie_session_owner_destroy(owner);
   }
 
+  it("MQTT-OWNER-008 keeps the live session on rejected takeover and commits one new Will") {
+    static const uint8_t invalid_delay[] = {
+        FLOWIE_MQTT_PROPERTY_WILL_DELAY_INTERVAL, 0u, 0u, 0u, 1u,
+        FLOWIE_MQTT_PROPERTY_WILL_DELAY_INTERVAL, 0u, 0u, 0u, 2u};
+    uint8_t replacement[] = {'n', 0u, 'w'};
+    flowie_session_config_t config = FLOWIE_SESSION_CONFIG_INIT;
+    flowie_mqtt_connect_view_t connect =
+        flowie_test_connect(FLOWIE_MQTT_VERSION_5, "handover", 0, 60u);
+    flowie_session_connect_result_t result = FLOWIE_SESSION_CONNECT_RESULT_INIT;
+    flowie_session_snapshot_t before = FLOWIE_SESSION_SNAPSHOT_INIT;
+    flowie_session_snapshot_t after = FLOWIE_SESSION_SNAPSHOT_INIT;
+    config.owner_instance_id = 8u;
+    config.session_id = 12u;
+    config.max_subscriptions = 1u;
+    config.max_inflight = 1u;
+    flowie_session_owner_t *owner = flowie_session_owner_create(&config);
+    check_not_null(owner);
+    connect.will_topic = (flowie_mqtt_span_t){(const uint8_t *)"status", 6u};
+    connect.will_payload = (flowie_mqtt_span_t){(const uint8_t *)"old", 3u};
+    check_equal(flowie_session_owner_connect(owner, &connect, &result), SALTS_OK);
+    check_true(result.accepted);
+    check_equal(flowie_session_owner_snapshot(owner, &before), SALTS_OK);
+    connect.will_payload = (flowie_mqtt_span_t){replacement, sizeof(replacement)};
+    connect.will_properties =
+        (flowie_mqtt_property_block_view_t)FLOWIE_MQTT_PROPERTY_BLOCK_VIEW_INIT;
+    connect.will_properties.values = (flowie_mqtt_span_t){invalid_delay, sizeof(invalid_delay)};
+    check_equal(flowie_session_owner_connect_takeover(owner, &connect, &result), SALTS_EPROTO);
+    check_equal(flowie_session_owner_snapshot(owner, &after), SALTS_OK);
+    check_true(after.active);
+    check_equal(after.resource_generation, before.resource_generation);
+    check_equal(after.session_generation, before.session_generation);
+    check_equal(after.will_payload.size, 3u);
+    check_equal(after.will_payload.data, "old", 3u);
+
+    connect.will_properties.values.size = sizeof(invalid_delay) / 2u;
+    check_equal(flowie_session_owner_connect_takeover(owner, &connect, &result), SALTS_OK);
+    check_true(result.accepted);
+    check_true(result.session_present);
+    check_equal(result.route.session_generation, before.session_generation + 1u);
+    replacement[0] = 'X';
+    check_equal(flowie_session_owner_snapshot(owner, &after), SALTS_OK);
+    check_equal(after.resource_generation, before.resource_generation + 1u);
+    check_false(after.will_pending);
+    check_equal(after.will_delay_interval, 1u);
+    check_equal(after.will_payload.size, 3u);
+    check_equal(after.will_payload.data, "n\0w", 3u);
+    check_equal(flowie_session_owner_close(owner), SALTS_OK);
+    check_equal(flowie_session_owner_will_complete(owner), SALTS_OK);
+    check_equal(flowie_session_owner_will_complete(owner), SALTS_ENOENT);
+    flowie_session_owner_destroy(owner);
+  }
+
   it("restores MQTT 3.1 state without emitting the later Session Present flag") {
     flowie_session_config_t config = FLOWIE_SESSION_CONFIG_INIT;
     flowie_mqtt_connect_view_t connect =
@@ -948,6 +1005,89 @@ spec("flowie internal session owner") {
     flowie_session_owner_destroy(owner);
   }
 
+  it("MQTT-OWNER-005 preserves MQTT 3.x admission errors at the shared quota") {
+    static const flowie_mqtt_version_t versions[] = {
+        FLOWIE_MQTT_VERSION_3_1, FLOWIE_MQTT_VERSION_3_1_1};
+    flowie_session_config_t config = FLOWIE_SESSION_CONFIG_INIT;
+    config.owner_instance_id = 31u;
+    config.session_id = 37u;
+    config.max_subscriptions = 1u;
+    config.max_inflight = 1u;
+    for (size_t i = 0u; i < sizeof(versions) / sizeof(versions[0]); ++i) {
+      flowie_mqtt_connect_view_t connect = flowie_test_connect(versions[i], "legacy-quota", 0, 0u);
+      flowie_mqtt_publish_view_t publish = FLOWIE_MQTT_PUBLISH_VIEW_INIT;
+      flowie_session_publish_begin_result_t begin = FLOWIE_SESSION_PUBLISH_BEGIN_RESULT_INIT;
+      flowie_session_owner_t *owner = flowie_session_owner_create(&config);
+      uint16_t id = 0u;
+      check_not_null(owner);
+      check_equal(flowie_session_owner_open(owner, &connect), SALTS_OK);
+      check_equal(flowie_session_owner_delivery_reserve(owner, 1u, &id), SALTS_OK);
+      publish.topic = (flowie_mqtt_span_t){(const uint8_t *)"b", 1u};
+      publish.packet_id = 42u;
+      for (uint8_t qos = 1u; qos <= 2u; ++qos) {
+        publish.qos = qos;
+        check_equal(flowie_session_owner_publish_begin(owner, &publish, &begin), SALTS_ENOSPC);
+      }
+      check_equal(flowie_session_owner_delivery_cancel(owner, id), SALTS_OK);
+      check_equal(flowie_session_owner_publish_begin(owner, &publish, &begin), SALTS_OK);
+      check_true(begin.admit_application);
+      check_false(begin.has_ack);
+      flowie_session_owner_destroy(owner);
+    }
+  }
+
+  it("MQTT-OWNER-013 restores independent inbound and outbound packet IDs at the shared quota") {
+    static const uint8_t wire[] = {0x32u, 7u, 0u, 1u, 'a', 0u, 1u, 0u, 'x'};
+    flowie_session_config_t config = FLOWIE_SESSION_CONFIG_INIT;
+    flowie_mqtt_connect_view_t connect =
+        flowie_test_connect(FLOWIE_MQTT_VERSION_5, "bidirectional", 0, 60u);
+    flowie_mqtt_publish_view_t publish = FLOWIE_MQTT_PUBLISH_VIEW_INIT;
+    flowie_session_publish_begin_result_t begin = FLOWIE_SESSION_PUBLISH_BEGIN_RESULT_INIT;
+    flowie_protocol_settlement_request_t settle = FLOWIE_PROTOCOL_SETTLEMENT_REQUEST_INIT;
+    flowie_session_ack_intent_t ack = FLOWIE_SESSION_ACK_INTENT_INIT;
+    flowie_protocol_route_t route = FLOWIE_PROTOCOL_ROUTE_INIT;
+    flowie_session_owner_t *restored = NULL;
+    uint16_t id = 0u;
+    config.owner_instance_id = 31u;
+    config.session_id = 37u;
+    config.max_subscriptions = 2u;
+    config.max_inflight = 2u;
+    flowie_session_owner_t *owner = flowie_session_owner_create(&config);
+    check_not_null(owner);
+    check_equal(flowie_session_owner_open(owner, &connect), SALTS_OK);
+    check_equal(flowie_session_owner_route(owner, &route), SALTS_OK);
+    check_equal(flowie_session_owner_delivery_reserve(owner, 1u, &id), SALTS_OK);
+    check_equal(id, 1u);
+    check_equal(flowie_session_owner_delivery_commit(
+                    owner, id, (flowie_mqtt_span_t){wire, sizeof(wire)}, 0u), SALTS_OK);
+    publish.packet_id = id;
+    publish.qos = 2u;
+    publish.topic = (flowie_mqtt_span_t){(const uint8_t *)"b", 1u};
+    check_equal(flowie_session_owner_publish_begin(owner, &publish, &begin), SALTS_OK);
+    check_true(begin.admit_application);
+    settle.message = begin.message.metadata;
+    settle.status = SALTS_OK;
+    settle.point = FLOWIE_PROTOCOL_SETTLE_DURABLE;
+    check_equal(flowie_session_owner_publish_settle(owner, &route, &settle, &ack), SALTS_OK);
+    check_equal(ack.kind, FLOWIE_SESSION_ACK_PUBREC);
+    const int restore_status =
+        flowie_test_owner_round_trip(owner, &config, connect.client_id, 38u, &restored);
+    flowie_session_owner_destroy(owner);
+    check_equal(restore_status, SALTS_OK);
+    check_not_null(restored);
+    check_equal(flowie_session_owner_open(restored, &connect), SALTS_OK);
+    publish.duplicate = 1u;
+    check_equal(flowie_session_owner_publish_begin(restored, &publish, &begin), SALTS_OK);
+    check_false(begin.admit_application);
+    check_true(begin.has_ack);
+    check_equal(begin.ack.kind, FLOWIE_SESSION_ACK_PUBREC);
+    check_equal(flowie_session_owner_route(restored, &route), SALTS_OK);
+    check_equal(flowie_session_owner_qos2_release(restored, &route, id, &ack), SALTS_OK);
+    check_equal(ack.kind, FLOWIE_SESSION_ACK_PUBCOMP);
+    check_equal(flowie_session_owner_delivery_cancel(restored, id), SALTS_OK);
+    flowie_session_owner_destroy(restored);
+  }
+
   it("MQTT-OWNER-002/004 MQTT-STORE-004 owns QoS retransmission stages across restore") {
     static const uint8_t publish_qos1[] = {0x32u, 0x07u, 0x00u, 0x01u, 'a',
                                            0x00u, 0x01u, 0x00u, 'x'};
@@ -1227,6 +1367,50 @@ spec("flowie internal session owner") {
     flowie_session_owner_destroy(owner);
   }
 
+  it("MQTT-OWNER-013 reads and reproduces the pre-migration FSES 1.3 record") {
+    /* B04 encoder output, in LTV order. The record includes a subscription,
+     * inbound QoS 2 waiting for PUBREL, outbound QoS 1 and a delayed binary Will. */
+    static const uint8_t record[] = {
+        0x09, 0x01, 0x46, 0x53, 0x45, 0x53, 0, 0x01, 0, 0x03,
+        0x1a, 0x02, 0x05, 0, 0, 0, 0, 0, 0, 0, 0x47,
+        0, 0, 0, 0, 0, 0, 0, 0x01, 0, 0x1e, 0, 0, 0, 0x3c, 0, 0x01,
+        0x04, 0x03, 0x61, 0x2f, 0x23,
+        0x09, 0x04, 0x01, 0, 0, 0, 0, 0, 0, 0x02,
+        0x04, 0x05, 0, 0x02, 0x02,
+        0x0d, 0x06, 0, 0x01, 0x01, 0x02, 0, 0, 0, 0, 0, 0, 0, 0,
+        0x0a, 0x07, 0x3a, 0x07, 0, 0x01, 0x61, 0, 0x01, 0, 0x78,
+        0x08, 0x08, 0x01, 0x02, 0x01, 0, 0, 0, 0x02,
+        0x07, 0x09, 0x73, 0x74, 0x61, 0x74, 0x75, 0x73,
+        0x06, 0x0a, 0x18, 0, 0, 0, 0x02,
+        0x04, 0x0b, 0, 0xff, 0x78,
+    };
+    const flowie_mqtt_span_t client = {(const uint8_t *)"cross", 5u};
+    flowie_session_config_t config = FLOWIE_SESSION_CONFIG_INIT;
+    flowie_session_snapshot_t snapshot = FLOWIE_SESSION_SNAPSHOT_INIT;
+    flowie_session_owner_t *owner = NULL;
+    uint8_t encoded[sizeof(record)];
+    size_t size = 0u;
+    config.owner_instance_id = 41u;
+    config.session_id = 71u;
+    config.max_subscriptions = 4u;
+    config.max_inflight = 4u;
+    check_equal(flowie_session_owner_record_restore(&config, client, 9u, record, sizeof(record),
+                                                    &owner), SALTS_OK);
+    check_equal(flowie_session_owner_snapshot(owner, &snapshot), SALTS_OK);
+    check_false(snapshot.active);
+    check_true(snapshot.will_pending);
+    check_equal(snapshot.will_delay_interval, 2u);
+    check_equal(snapshot.will_payload.size, 3u);
+    check_equal(snapshot.will_payload.data, "\0\xffx", 3u);
+    check_equal(snapshot.subscription_count, 1u);
+    check_equal(snapshot.inflight_count, 2u);
+    check_equal(flowie_session_owner_record_encode(owner, encoded, sizeof(encoded), &size),
+                SALTS_OK);
+    check_equal(size, sizeof(record));
+    check_equal(encoded, record, sizeof(record));
+    flowie_session_owner_destroy(owner);
+  }
+
   it("round trips canonical durable session records without restoring live routes") {
     static const uint8_t publish_qos1[] = {0x32u, 0x07u, 0x00u, 0x01u, 'a',
                                            0x00u, 0x01u, 0x00u, 'x'};
@@ -1430,7 +1614,7 @@ spec("flowie internal session owner") {
     restored = NULL;
 
     legacy_size = flowie_test_legacy_delivery_record(2u, expiring_publish, sizeof(expiring_publish),
-                                                     legacy_record, sizeof(legacy_record));
+                                                     1u, legacy_record, sizeof(legacy_record));
     check_true(legacy_size != 0u);
     check_equal(
         flowie_session_owner_record_restore(
@@ -1444,8 +1628,20 @@ spec("flowie internal session owner") {
     flowie_session_owner_destroy(restored);
     restored = NULL;
 
+    /* Match both wire packets to the duplicate ID to isolate the index check. */
+    legacy_size = flowie_test_legacy_delivery_record(2u, expiring_publish, sizeof(expiring_publish),
+                                                     2u, legacy_record, sizeof(legacy_record));
+    check_true(legacy_size != 0u);
+    check_equal(
+        flowie_session_owner_record_restore(
+            &restored_config,
+            (flowie_mqtt_span_t){(const uint8_t *)"legacy-expiry", sizeof("legacy-expiry") - 1u},
+            2u, legacy_record, legacy_size, &restored),
+        SALTS_EPROTO);
+    check_null(restored);
+
     legacy_size = flowie_test_legacy_delivery_record(3u, expiring_publish, sizeof(expiring_publish),
-                                                     legacy_record, sizeof(legacy_record));
+                                                     1u, legacy_record, sizeof(legacy_record));
     check_true(legacy_size != 0u);
     check_equal(
         flowie_session_owner_record_restore(

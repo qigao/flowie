@@ -16,11 +16,15 @@ typedef struct flowie_endpoint_core_snapshot_s {
   uint64_t fanout_skipped_size_limited;
   uint64_t fanout_skipped_offline;
   uint64_t fanout_skipped_offline_full;
+  /* Publications expired before matching, then individual expired deliveries. */
   uint64_t fanout_skipped_expired;
+  uint64_t deliveries_expired;
+  /* Failed repository transactions, counted once per delivery batch. */
+  uint64_t delivery_store_failures;
 } flowie_endpoint_core_snapshot_t;
 
 #define FLOWIE_ENDPOINT_CORE_SNAPSHOT_INIT                                                         \
-  {sizeof(flowie_endpoint_core_snapshot_t), {0}, 0u, 0u, 0u, 0u, 0u, 0u}
+  {sizeof(flowie_endpoint_core_snapshot_t), {0}, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u}
 
 /** Borrowed, point-in-time diagnostic view used by in-tree lifecycle tests. */
 FLOWIE_C_API int flowie_endpoint_core_snapshot(flowie_endpoint_core_t *core,

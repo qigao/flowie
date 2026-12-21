@@ -3,7 +3,9 @@
 
 #include "flowie.h"
 #include "flowie/protocol_contract.h"
-#include "flowie/protocol_repository.h"
+#include "protocol_repository.h"
+
+#define FLOWIE_MQTT_REASON_QUOTA_EXCEEDED UINT8_C(0x97)
 
 #ifdef __cplusplus
 extern "C" {
@@ -13,11 +15,10 @@ extern "C" {
 #define FLOWIE_SESSION_INTERNAL_MAX_SUBSCRIPTIONS 65535u
 
 /**
- * @internal @incomplete
- * Single-owner-lane session configuration. The owner is deliberately not
- * thread-safe: the endpoint coroutine serializes every mutation. This private
- * slice owns CONNECT state, subscriptions, and inbound QoS state; will state
- * stays unexposed until its state machine is complete.
+ * @internal
+ * The endpoint owner lane serializes mutations of CONNECT state, subscriptions,
+ * Will and QoS exchanges. Both directions share max_inflight slots. Packet
+ * identifiers are unique within each direction.
  */
 typedef struct flowie_session_config_s {
   size_t size;
@@ -211,6 +212,7 @@ FLOWIE_C_API int flowie_session_owner_connect_takeover(flowie_session_owner_t *o
                                                      const flowie_mqtt_connect_view_t *connect,
                                                      flowie_session_connect_result_t *out);
 FLOWIE_C_API int flowie_session_owner_close(flowie_session_owner_t *owner);
+/** Spans borrow the owner until its next mutation or destruction. */
 FLOWIE_C_API int flowie_session_owner_snapshot(const flowie_session_owner_t *owner,
                                             flowie_session_snapshot_t *out);
 FLOWIE_C_API int flowie_session_owner_route(const flowie_session_owner_t *owner,
@@ -246,6 +248,14 @@ FLOWIE_C_API int flowie_session_owner_delivery_commit_queued(flowie_session_owne
                                                           uint16_t packet_id,
                                                           flowie_mqtt_span_t packet,
                                                           uint64_t expiry_at_epoch_seconds);
+/* Owner lane only. Stage appends one owned packet and fills an undo record.
+ * No other session work or handoff may intervene until commit or reverse undo. */
+int flowie_session_owner_delivery_stage(flowie_session_owner_t *owner, uint8_t qos,
+                                        uint8_t *packet, size_t size, size_t packet_id_offset,
+                                        uint64_t expiry_at_epoch_seconds,
+                                        flowie_protocol_delivery_append_t *out);
+int flowie_session_owner_delivery_undo(flowie_session_owner_t *owner,
+                                       const flowie_protocol_delivery_append_t *entry);
 /** Roll back a reservation or a committed delivery that was not admitted to the send Queue. */
 FLOWIE_C_API int flowie_session_owner_delivery_cancel(flowie_session_owner_t *owner,
                                                    uint16_t packet_id);

@@ -211,6 +211,20 @@ static size_t repo_max_result_rows(const flowie_protocol_repository_limits_t *li
   return maximum + 1u;
 }
 
+/* TurboDB counts all TEXT/BLOB bindings in a statement. A delivery needs its
+ * client ID in addition to the full packet. The widest child (Will) can bind
+ * the topic, properties and payload together. Keep the per-field limits below. */
+static int repo_parameter_budget(const flowie_protocol_repository_limits_t &limits,
+                                 uint64_t *out) {
+  constexpr size_t principal_bytes = 2u * FLOWIE_SECURITY_ID_MAX + 2u * FLOWIE_SECURITY_TYPE_MAX;
+  if (limits.max_packet_size > (SIZE_MAX - limits.max_topic_size) / 2u) return SALTS_ERANGE;
+  const size_t will_bytes = limits.max_topic_size + 2u * limits.max_packet_size;
+  const size_t fields = will_bytes > principal_bytes ? will_bytes : principal_bytes;
+  if (limits.max_client_id_size > SIZE_MAX - fields) return SALTS_ERANGE;
+  *out = limits.max_client_id_size + fields;
+  return SALTS_OK;
+}
+
 static bool repo_cstr_valid(const char *value, size_t capacity, bool required) {
   if (!value || capacity == 0u) return false;
   const void *end = std::memchr(value, '\0', capacity);
@@ -228,7 +242,7 @@ static int repo_open_on_owner(const flowie_protocol_repository_config_t *config,
   if (out) *out = nullptr;
   if (!config || config->size < sizeof(*config) || !out || !config->database ||
       config->database->struct_size != sizeof(*config->database) ||
-      config->database->abi_version != ORM_C_ABI_VERSION || !repo_limits_valid(&config->limits))
+      config->database->abi_version != TURBODB_ABI_VERSION || !repo_limits_valid(&config->limits))
     return SALTS_EINVAL;
   repository = (repo_state *)std::calloc(1u, sizeof(*repository));
   if (!repository) return SALTS_ENOMEM;
@@ -247,7 +261,8 @@ static int repo_open_on_owner(const flowie_protocol_repository_config_t *config,
   repository->prefix[prefix_size] = '_';
   orm_settings = *config->database;
   orm_settings.max_result_rows = repo_max_result_rows(&config->limits);
-  orm_settings.max_parameter_bytes = config->limits.max_packet_size;
+  rc = repo_parameter_budget(config->limits, &orm_settings.max_parameter_bytes);
+  if (rc != SALTS_OK) goto done;
   orm_error_init(&error);
   status = flowie_orm_connect(&orm_settings, &repository->connection, &error);
   if (status != ORM_STATUS_OK) {
@@ -441,6 +456,15 @@ static int repo_insert_child(repo_state *repository, orm_transaction_t *transact
   return repo_query_finish(query, transaction);
 }
 
+static int repo_insert_delivery(repo_state *repository, orm_transaction_t *transaction,
+                                flowie_mqtt_span_t client_id,
+                                const flowie_protocol_delivery_row_t &entry) {
+  const char *columns[] = {"packet_id", "qos", "state", "expires_at", "packet"};
+  orm_value_t values[] = {repo_i64(entry.packet_id), repo_i64(entry.qos), repo_i64(entry.state),
+                          repo_u64(entry.expiry_at_epoch_seconds), repo_span(entry.packet, true)};
+  return repo_insert_child(repository, transaction, "deliveries", client_id, columns, values, 5u);
+}
+
 static int repo_replace_session_children(repo_state *repository, orm_transaction_t *transaction,
                                          const flowie_protocol_session_row_t *row) {
   static const char *const child_tables[] = {"principal_roles", "principal_groups", "subscriptions",
@@ -491,12 +515,7 @@ static int repo_replace_session_children(repo_state *repository, orm_transaction
     if (rc != SALTS_OK) return rc;
   }
   for (size_t i = 0u; i < row->delivery_count; ++i) {
-    const auto &entry = row->deliveries[i];
-    const char *columns[] = {"packet_id", "qos", "state", "expires_at", "packet"};
-    orm_value_t values[] = {repo_i64(entry.packet_id), repo_i64(entry.qos), repo_i64(entry.state),
-                            repo_u64(entry.expiry_at_epoch_seconds), repo_span(entry.packet, true)};
-    rc = repo_insert_child(repository, transaction, "deliveries", row->client_id, columns, values,
-                           5u);
+    rc = repo_insert_delivery(repository, transaction, row->client_id, row->deliveries[i]);
     if (rc != SALTS_OK) return rc;
   }
   if (row->will.present) {
@@ -512,6 +531,58 @@ static int repo_replace_session_children(repo_state *repository, orm_transaction
   return rc;
 }
 
+static bool repo_delivery_valid(const repo_state *repository,
+                                const flowie_protocol_delivery_row_t &entry) {
+  return entry.packet_id != 0u && entry.qos <= 2u && entry.state != 0u &&
+         entry.packet.data && entry.packet.size && entry.packet.size <= repository->limits.max_packet_size;
+}
+
+/* Only the cursor, revision and new delivery change during fan-out. Updating
+ * these together leaves pre-existing inflight, Will and subscription rows intact. */
+static int repo_append_delivery(repo_state *repository, orm_transaction_t *transaction,
+                                const flowie_protocol_delivery_append_t &entry) {
+  orm_query_t *query = nullptr;
+  uint64_t affected = 0u;
+  int rc = repo_query_new(repository, "sessions", 2, &query);
+  if (rc == SALTS_OK) rc = repo_query_set(query, "revision", repo_u64(entry.expected_revision + 1u));
+  if (rc == SALTS_OK) rc = repo_query_set(query, "next_packet_id", repo_i64(entry.delivery.packet_id));
+  if (rc == SALTS_OK) rc = repo_query_where(query, "client_id", repo_span(entry.client_id, false));
+  if (rc == SALTS_OK) rc = repo_query_where(query, "revision", repo_u64(entry.expected_revision));
+  if (rc == SALTS_OK) rc = repo_query_where(query, "next_packet_id", repo_i64(entry.previous_packet_id));
+  if (rc == SALTS_OK) rc = flowie_orm_command_execute(query, transaction, &affected);
+  orm_query_destroy(query);
+  if (rc != SALTS_OK) return rc;
+  if (affected != 1u) return affected == 0u ? SALTS_EBUSY : SALTS_EPROTO;
+  return repo_insert_delivery(repository, transaction, entry.client_id, entry.delivery);
+}
+
+static int repo_append_deliveries_on_owner(repo_state *repository,
+                                            const flowie_protocol_delivery_append_t *entries,
+                                            size_t count) {
+  for (size_t i = 0u; i < count; ++i) {
+    const auto &entry = entries[i];
+    if (!entry.client_id.data || !entry.client_id.size ||
+        entry.client_id.size > repository->limits.max_client_id_size ||
+        entry.expected_revision == 0u || !entry.inflight_count ||
+        entry.inflight_count > repository->limits.max_inflight_per_session ||
+        entry.delivery.qos == 0u || !repo_delivery_valid(repository, entry.delivery))
+      return SALTS_EINVAL;
+    if (entry.expected_revision == UINT64_MAX) return SALTS_ERANGE;
+  }
+  orm_error_t error;
+  orm_transaction_t *transaction = nullptr;
+  orm_error_init(&error);
+  int rc = repo_status(orm_transaction_begin(repository->connection, ORM_ISOLATION_SERIALIZABLE,
+                                             &transaction, &error));
+  if (rc != SALTS_OK) return rc;
+  for (size_t i = 0u; rc == SALTS_OK && i < count; ++i)
+    rc = repo_append_delivery(repository, transaction, entries[i]);
+  if (rc == SALTS_OK) rc = repo_status(orm_transaction_commit(transaction, &error));
+  else (void)orm_transaction_rollback(transaction, &error);
+  orm_transaction_destroy(transaction);
+  return rc;
+}
+
 static int repo_session_save_on_owner(repo_state *repository,
                                       const flowie_protocol_session_row_t *row,
                                       const flowie_replaced_will_row_t *replaced_will) {
@@ -524,7 +595,8 @@ static int repo_session_save_on_owner(repo_state *repository,
   if (!repository || !row || row->size < sizeof(*row) || !row->client_id.data ||
       row->client_id.size == 0u || row->client_id.size > repository->limits.max_client_id_size ||
       row->subscription_count > repository->limits.max_subscriptions_per_session ||
-      row->inflight_count + row->delivery_count > repository->limits.max_inflight_per_session ||
+      row->inflight_count > repository->limits.max_inflight_per_session ||
+      row->delivery_count > repository->limits.max_inflight_per_session - row->inflight_count ||
       (!row->subscriptions && row->subscription_count) || (!row->inflight && row->inflight_count) ||
       (!row->deliveries && row->delivery_count))
     return SALTS_EINVAL;
@@ -563,11 +635,7 @@ static int repo_session_save_on_owner(repo_state *repository,
                                         (row->inflight[i].exchange[6] & 0xf0u) != 0x40u)))
       return SALTS_EINVAL;
   for (size_t i = 0u; i < row->delivery_count; ++i)
-    if (row->deliveries[i].packet_id == 0u || row->deliveries[i].qos > 2u ||
-        row->deliveries[i].state == 0u || !row->deliveries[i].packet.data ||
-        row->deliveries[i].packet.size == 0u ||
-        row->deliveries[i].packet.size > repository->limits.max_packet_size)
-      return SALTS_EINVAL;
+    if (!repo_delivery_valid(repository, row->deliveries[i])) return SALTS_EINVAL;
   if (row->will.present &&
       (row->will.pending < 0 || row->will.pending > 1 || row->will.qos > 2u ||
        row->will.retain > 1u || !row->will.topic.data || row->will.topic.size == 0u ||
@@ -1336,6 +1404,15 @@ void flowie_protocol_repository_close(flowie_protocol_repository_t *repository) 
   if (rc != SALTS_OK) std::abort();
   threadpool_destroy(repository->owner);
   std::free(repository);
+}
+
+int flowie_protocol_repository_append_deliveries(flowie_protocol_repository_t *repository,
+                                                 const flowie_protocol_delivery_append_t *entries,
+                                                 size_t count) {
+  if (!repository || !entries || !count) return SALTS_EINVAL;
+  return repo_invoke(repository->owner, [=] {
+    return repo_append_deliveries_on_owner(repository->state, entries, count);
+  });
 }
 
 int flowie_protocol_repository_session_save(flowie_protocol_repository_t *repository,

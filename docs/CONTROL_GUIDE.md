@@ -73,17 +73,28 @@ RulesForge provider 文件名使用部署 SDK 提供的 DLL。
 
 在 `domain_release` 下分别配置 `queue` 和 `rulesforge`。运行时和日志文件使用绝对路径，
 `staging_root` 由部署方创建并设为 Flowie 服务账户私有。worker 和 provider
-使用同一套 RulesForge SDK。Flowie 以支持只读路由校验命令 `V` 的 v0.1.2 为基线。
+使用同一套 [RulesForge 0.2.0 SDK](https://github.com/qigao/RulesForge/releases/tag/v0.2.0)。
+Flowie 通过独立进程调用 worker，使用只读命令 `V` 校验路由。
 按部署平台下载 SDK，核对 `SHA256SUMS` 和 `rulesforge-sdk-manifest.json`。
-保留归档中的运行库和目录布局。 [RulesForge v0.1.2](https://github.com/qigao/RulesForge/releases/tag/v0.1.2)
+保留归档中的运行库和目录布局。0.2.0 变更了 C ABI，升级与回滚时一起替换
+worker、运行库和 provider。直接链接 C API 的外部程序需要按[迁移指南](https://github.com/qigao/RulesForge/blob/v0.2.0/docs/DEPLOYMENT.md#upgrade-to-020)重新编译。
 后端的 CA 和 Flowie 专用 mTLS 凭据留在部署配置。
+
+**Linux x64 加载 Toad 插件**　Flowie 将部署方提供的插件复制到 `staging_root` 的私有子目录。
+RulesForge 0.2.0 的插件按自身位置查找 `../lib`。复制后，即使在原目录执行 `ldd`
+没有缺项，worker 仍可能找不到 `libtoad_script.so`，导致有效签名包校验返回 HTTP 422。
+确保暂存目录所在文件系统允许加载共享库。Linux 镜像内的
+[启动脚本](../deploy/server/flowie-rulesforge-worker.sh) 只为 worker 设置
+`LD_LIBRARY_PATH=/opt/rulesforge/lib`，保留 Broker 自己的运行库。
+已有配置若直接指向 SDK 的二进制文件，升级镜像后需同步更新 `executable` 并重启。
+宿主机部署参照[网关说明](../deploy/server/README.md#iot-网关部署)安装脚本。
 
 ```yaml
 queue:
   backend: db
   journal_file: /var/lib/flowie/rules-journal.sqlite3
 rulesforge:
-  executable: /opt/rulesforge/bin/rulesforge_stream_worker
+  executable: /usr/local/bin/flowie-rulesforge-worker
   provider: /opt/rulesforge/plugins/librulesforge_toad.so
   staging_root: /var/lib/flowie/rules
   timeout_ms: 2000
@@ -103,8 +114,9 @@ Flowie 在校验、激活和恢复时向 worker 检查所有入口与事实类�
 迁移旧包时，从 `rules/program.json` 删除 `mode`，将窗口时长写成带单位的值
 （例如 `window:time(100ms)`），并使 `provider` 与部署 SDK 的文件名一致。
 新 Slate Windows SDK 的 provider 位于 `plugins/rulesforge_toad.dll`。
-RulesForge v0.1.2 使用 Toad 0.1.6。将旧脚本中的 `func` 改为 `function`，其余语法按升级说明更新。
-[Toad 0.1.6 升级说明](https://github.com/qigao/ToadScript/releases/tag/v0.1.6#upgrading)
+RulesForge 0.2.0 使用 Toad 0.1.7。旧脚本中的 `func` 应改为 `function`，
+并按[脚本指南](https://github.com/qigao/RulesForge/blob/v0.2.0/docs/SCRIPT_PROGRAM.md#toadscript)
+核对 `CALL` 的数值返回类型。
 重新计算文件清单并签名。若线上仍激活旧格式的处理代，先暂停规则主题发布并排空日志队列。
 用旧部署激活一份只包含 ACL 的过渡发布，随后升级 Flowie 和 RulesForge SDK。
 以过渡发布为基线验证并激活新版签名包，确认 `processing_ready` 为 `true` 后恢复发布。
@@ -163,9 +175,24 @@ queue:
 并一起备份原队列、发布库和 MQTT 会话库。先在目标存储上确认已激活的发布就绪，
 再恢复发布。历史和未完成任务由原存储保留。回滚前也需要排空当前队列并完成 QoS 2 交换。
 
-联调时在父环境设置 `FLOWIE_TEST_REDIS_PORT`、`FLOWIE_TEST_RULESFORGE_EXECUTABLE`
-和 `FLOWIE_TEST_RULESFORGE_PROVIDER`，连接独立测试 Redis 实例后运行
-`slate test --preset rulesforge-redis --targets test_flowie_control_release_redis test_flowie_server_runtime`。
+在 Linux x64 上联调时，以下命令假定启动脚本已安装到
+`/usr/local/bin/flowie-rulesforge-worker`。第一个预设使用 SQLite。第二个预设需要
+单独的测试 Redis，示例使用回环端口 `16381`，开启 AOF 并设置 `noeviction`。
+
+```sh
+set -eu
+export FLOWIE_TEST_RULESFORGE_EXECUTABLE=/usr/local/bin/flowie-rulesforge-worker
+export FLOWIE_TEST_RULESFORGE_PROVIDER=/opt/rulesforge/plugins/librulesforge_toad.so
+slate test --preset rulesforge-live --compiler clang --build-dir build/rf/live \
+  --targets test_flowie_server_runtime
+export FLOWIE_TEST_REDIS_PORT=16381
+slate test --preset rulesforge-redis --compiler clang --build-dir build/rf/redis \
+  --targets test_flowie_control_release_redis test_flowie_server_runtime
+```
+
+两套预设都会执行[多日订单回放](MQTT_TEST_MATRIX.md#多日订单与退款回放)，默认模拟 7 个业务日。
+设置 `FLOWIE_TEST_RULESFORGE_DAYS=1096` 可覆盖闰日、跨年、持久会话重连及 SQLite 历史轮转。
+回放按消息中的事件时间推进，实际耗时取决于执行环境。
 
 ### 下游处理器接入
 
@@ -200,7 +227,9 @@ SQLite 使用 `flowie_rule_event`、`flowie_rule_output` 和 `flowie_rule_genera
 
 Redis 启动校验会拒绝残留 Stream 但缺少元数据、游标越界或待处理记录不连续的状态。
 整个 namespace 为空时无法判断是否首次启用，恢复前仍须核对备份点。
-SQLite 回滚失败或 Redis 写入无法确认时，`processing_ready` 变为 `false`，
+SQLite 触发器执行 `RAISE(ROLLBACK)` 时，TurboDB 0.1.18 会识别已完成的回滚。
+本次入队仍报错，事件、回执和序号均不提交，日志可继续接收后续事件。
+若回滚本身失败或 Redis 写入无法确认，`processing_ready` 变为 `false`，
 修复存储后需重启以恢复处理。
 
 ### 网关状态与 Monitor 订阅

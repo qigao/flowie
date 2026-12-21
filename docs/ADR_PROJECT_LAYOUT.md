@@ -33,6 +33,9 @@ schema、parser、assets、templates 保留独立资源目录。
 根 `slate.json` 组装产品模块和上游 SDK 包。工具链归 `slates/Platforms.json`，
 原生端口和需要手工描述的 SDK 入口归 `slates/Dependencies.json`，安装内容随各模块声明。
 
+[Broker C++17 迁移设计](ADR_BROKER_CPP17.md)沿用现有 `flowie` 共享库和 C ABI，
+从普通扇出与保留消息共用的投递批次入手。[迁移 TODO](BROKER_CPP17_TODO.md)记录实际进度。
+
 ## 状态、接口与兼容性
 
 本次不改变业务算法、线程模型、状态所有者、资源生命周期或错误码。
@@ -65,11 +68,32 @@ Flowie 使用 Slate 0.1.26 和 Ninja 构建本地及 CI 配置。模块清单描
 主机 IDL 编译器和资源生成器的输入输出。Broker 从根清单生成版本头。
 安装后的库由 `share/slate/<name>/pkg.json` 导出，其平台、ABI 和版本可在发布前核对。
 
-CHttp 0.2.7 的组件包声明了对配套 Salts SDK 的依赖，Flowie 直接导入这些 `pkg.json`，
+CHttp 0.2.9 的组件包声明了对配套 Salts SDK 的依赖，Flowie 直接导入这些 `pkg.json`，
 以及 SaltsBase、CMeta、CNet 和 Utils 的上游包。模块使用上游 target 名称。
-TurboDB 0.1.15 的 `turbo_orm` 与 `tedis` 包声明共享的 Salts 依赖。Flowie 直接导入
-这两份上游 `pkg.json`。TurboRaft 0.3.4 只为 `turboraft_headers` 发布 `pkg.json`，
+TurboDB 0.1.18 的 `tedis` 以及 Windows、macOS 的 `turbo_orm` 直接导入上游
+`pkg.json`。Linux 的 `turbo_orm` 同时把 `data_bind` 列入 `public.deps`，又把随包的
+`libdata_bind.so` 列入 `public.libs`，与 SaltsUtils 的安装目标冲突。
+Slate 0.1.26 禁止同一目标混用 SDK 导入和手写依赖。因此在
+[依赖清单](../slates/Dependencies.json)保留 `turbo_orm` 作为公共依赖入口，仅 Linux
+单独声明 ORM 的头文件、链接库和运行时依赖。由 SaltsUtils 的 `data_bind` 统一提供该库。
+这要求升级时对照上游检查 Linux 声明。上游移除重复库路径后，恢复直接导入，
+删除两个内部目标，复验原生与容器的 `runtime,dev` 安装及仓库测试。
+
+TurboRaft 0.3.4 只为 `turboraft_headers` 发布 `pkg.json`，
 Flowie 使用的五个 Raft 静态库仍由 `cluster` 的依赖清单声明。
+
+[TurboDB 0.1.18 重发版](https://github.com/qigao/turbodb/releases/tag/v0.1.18)
+对应提交 `e4b34079d732`。它与 [CHttp 0.2.9](https://github.com/qigao/chttp/releases/tag/v0.2.9)
+都使用 CMeta 0.1.18、SaltsUtils 0.1.19、SaltsBase 0.1.17 和 CNet 0.1.31。
+选择同一组依赖能让 ORM、控制服务与 HTTP 运行时共用配套的动态库。
+发布资产重发时，恢复脚本以摘要前缀区分本地归档和安装目录，仍校验完整 SHA-256、
+文件大小和安装回执。CHttp 和 TurboDB 的平台清单中记录的四个共享 SDK 归档摘要
+必须与实际恢复的文件一致，防止同版本重发后混入不同构建。校验失败直接报错，旧安装保留供原构建使用。
+
+根据[上游迁移指南](https://github.com/qigao/turbodb/blob/v0.1.18/orm/readme.md#unified-orm-abi)，
+Core、Control 和驱动加载参数统一使用 `TURBODB_ABI_VERSION`。
+连接前核对运行库报告的 ABI 与头文件、配置大小及版本。升级和回滚均在独立目录构建，
+将应用、ORM 运行库与驱动作为一套替换，数据库格式保持不变。
 
 Android 只交付 MQTT 客户端和协议库。仅筛选构建目标仍会让 Slate 在生成时解析服务端的
 TurboDB、数据库驱动和宿主 IDL 工具，安装时还会引入未使用的共享库。因此在模块和

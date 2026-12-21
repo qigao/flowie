@@ -39,6 +39,47 @@ or reused by server/cluster mode.
    standalone storage.
 6. Cluster and standalone persistence bindings are mutually exclusive at the endpoint boundary.
 
+## PUBLISH and subscriber delivery
+
+The endpoint's local subscription index belongs to standalone managed sessions. Cluster
+bindings require session management but delegate session authority to the external owner.
+For a valid PUBLISH, `flowie_endpoint_core_send_message` returns `SALTS_ENOTSUP` synchronously
+when a cluster binding is active or session management is disabled. This happens before send
+budget reservation, local retained updates and target selection. Callers must propagate the
+failure. A successful Raft publish commit alone gives no subscriber delivery guarantee.
+
+An edge action carries an already encoded response to a specific connection.
+`flowie_connection_cluster_action_apply` submits it as a wire reply. This path does not
+select subscribers or charge the managed subscriber Receive Maximum window. An edge sequence
+acknowledgement cannot stand in for PUBACK, PUBREC or PUBCOMP. Broadcasting raw edge actions
+would bypass recipient-specific encoding and session accounting.
+
+Cross-node fan-out remains out of scope for this binding. Enabling it would require all of
+the following guarantees before changing the rejection above.
+
+- Derive ordinary matches, shared group selection and retained state from committed facts.
+  Fence stale session and socket generations on takeover, detach and owner changes.
+- Keep packet IDs, expiry, offline queues and acknowledgement transitions with the session
+  owner. Coordinate bounded admission with the live edge for negotiated packet size, Receive
+  Maximum and send capacity. Report failures without routing through standalone storage.
+- Verify selection, failover during each QoS handshake, reconnection and overload with real
+  peers. Any rollout must preserve committed deliveries through drain and rollback.
+
+This decision introduces no new wire action, storage format or deployment option.
+
+### Broker implementation boundary
+
+Keep the cluster adapter in [endpoint.c](../flowie/core/src/endpoint.c) for the
+[C++17 broker migration](ADR_BROKER_CPP17.md). The adapter already submits typed commands to
+the external owner and routes encoded replies by generation. Moving those calls into a C++
+coordinator would add another callback and lifetime boundary while leaving all durable state
+with TurboRaft. The standalone selector and retained store require local session authority.
+
+Reconsider extraction only if coordination itself acquires state that needs a separate owner.
+Any proposal must preserve command completion, detach ordering and generation checks, and run
+the owner projection, state machine and Raft store tests in the cluster preset. This decision
+leaves the cluster wire format, deployment and rollback procedure unchanged.
+
 ## Lifecycle
 
 ### TurboRaft 0.3.2 peer ownership
