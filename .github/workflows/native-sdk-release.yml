@@ -52,9 +52,13 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: flowie-native-sdk-${{ needs.validate.outputs.version }}
-          path: dist
-      - name: Verify and publish original SDK archives
+          name: flowie-client-sdk-${{ needs.validate.outputs.version }}
+          path: dist/client
+      - uses: actions/download-artifact@v4
+        with:
+          name: flowie-server-sdk-${{ needs.validate.outputs.version }}
+          path: dist/server
+      - name: Verify and publish the client and server SDKs together
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -63,7 +67,14 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
-          sha256sum --check SHA256SUMS
-          gh release create "$TAG" ./*.tar "flowie-$VERSION-manifest.json" SHA256SUMS \
+          for product in client server; do
+            (cd "$product" && sha256sum --strict --check SHA256SUMS)
+          done
+          cat client/SHA256SUMS server/SHA256SUMS > SHA256SUMS
+          notes="Choose \`flowie-client-$VERSION-<profile>.tar\` for MQTT applications or \`flowie-server-$VERSION-<profile>.tar\` for the broker and control tools. Android supports the client only."
+          notes+=" [SDK installation and package contents](https://github.com/$GITHUB_REPOSITORY/blob/$TAG/README.md#consume-the-installed-sdk)"
+          gh release create "$TAG" client/*.tar server/*.tar \
+            "client/flowie-client-$VERSION-manifest.json" \
+            "server/flowie-server-$VERSION-manifest.json" SHA256SUMS \
             --repo "$GITHUB_REPOSITORY" --verify-tag --fail-on-no-commits \
-            --title "Flowie $VERSION" --generate-notes
+            --title "Flowie $VERSION" --notes "$notes" --generate-notes

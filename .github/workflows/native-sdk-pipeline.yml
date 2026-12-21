@@ -137,82 +137,15 @@ jobs:
           $env:FLOWIE_TEST_RULESFORGE_PROVIDER = (Resolve-Path "$sdk/plugins/rulesforge_toad.dll").Path
           slate test --preset rulesforge-live --compiler llvm-mingw --build-dir build/rulesforge-live --target test_flowie_server_runtime
           exit $LASTEXITCODE
-      - name: Install the SDK
+      - name: Install and package each product from the qualified graph
         shell: pwsh
-        run: slate install --preset ${{ matrix.preset }} --build-dir build/${{ matrix.preset }} --components runtime,dev --prefix build/${{ matrix.preset }}/stage
-      - name: Package the original installation
-        shell: python
         env:
-          VERSION: ${{ needs.metadata.outputs.version }}
-          PROFILE: ${{ matrix.profile }}
-          PRESET: ${{ matrix.preset }}
-          NATIVE_TESTS: ${{ matrix.native }}
           SOURCE_SHA: ${{ inputs.source_sha }}
-        run: |
-          import json, os, struct, subprocess, sys
-          from pathlib import Path
-          sys.path.insert(0, "slates/ci")
-          import setup_native_ci as setup
-          preset = os.environ["PRESET"]
-          version = os.environ["VERSION"]
-          build = Path("build") / preset
-          stage = build / "stage"
-          profile = os.environ["PROFILE"]
-          rid, _ = setup.settings.SDK_PROFILES[profile]
-          setup.check_installed_packages(stage, rid, version)
-          arm64 = profile.endswith("-arm64")
-          if profile.startswith("windows-"):
-              library = "libflowie_client.dll" if "-llvm-mingw-" in profile else "flowie_client.dll"
-              expected_machine = 0xAA64 if arm64 else 0x8664
-              for name in (library, "flowie_mqtt_workbench.exe"):
-                  with (stage / "bin" / name).open("rb") as binary:
-                      header = binary.read(64)
-                      if len(header) != 64 or header[:2] != b"MZ":
-                          raise ValueError("Invalid Windows PE header: " + name)
-                      binary.seek(struct.unpack_from("<I", header, 60)[0])
-                      if binary.read(6) != b"PE\0\0" + struct.pack("<H", expected_machine):
-                          raise ValueError("Windows PE machine differs from " + profile + ": " + name)
-          elif profile.startswith("macos-"):
-              with (stage / "lib/libflowie_client.dylib").open("rb") as binary:
-                  if binary.read(8) != struct.pack("<II", 0xFEEDFACF, 0x0100000C):
-                      raise ValueError("Expected a macOS arm64 Mach-O client")
-          else:
-              with (stage / "lib/libflowie_client.so").open("rb") as binary:
-                  header = binary.read(20)
-                  expected_machine = 183 if arm64 else 62
-                  if (len(header) != 20 or header[:6] != b"\x7fELF\x02\x01"
-                          or struct.unpack_from("<H", header, 18)[0] != expected_machine):
-                      raise ValueError("ELF machine differs from " + profile)
-          dist = Path("dist")
-          dist.mkdir()
-          name = "flowie-" + version + "-" + os.environ["PROFILE"] + ".tar"
-          archive = dist / name
-          # Keep the SDK directories at the archive root.
-          subprocess.run(
-              ["slate", "fs", "pack", "-C", str(stage), str(archive),
-               *(entry.name for entry in sorted(stage.iterdir()))], check=True)
-          values = json.loads(Path("build/native-sdk-environment.json").read_text(encoding="utf-8"))
-          source = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
-          if source != os.environ["SOURCE_SHA"]:
-              raise ValueError("Archive source differs from the requested revision")
-          if os.environ["NATIVE_TESTS"] != "true":
-              readelf = Path(values["ANDROID_NDK_TOOLCHAIN_DIR"]) / "bin/llvm-readelf"
-              for library in stage.rglob("*.so"):
-                  headers = subprocess.check_output([str(readelf), "--program-headers", "--wide", str(library)], text=True)
-                  loads = [line.split() for line in headers.splitlines() if line.lstrip().startswith("LOAD ")]
-                  if not loads or any(int(fields[-1], 16) < 16384 for fields in loads):
-                      raise ValueError("Android ELF requires 16 KiB LOAD alignment: " + str(library))
-          digest = subprocess.check_output(["slate", "fs", "sha256", str(archive)],
-                                           text=True).split(maxsplit=1)[0]
-          metadata = {
-              "profile": os.environ["PROFILE"], "file": name,
-              "sizeBytes": archive.stat().st_size,
-              "sha256": digest,
-              "source": os.environ["SOURCE_SHA"],
-              "native_tests": os.environ["NATIVE_TESTS"] == "true",
-              "dependencies": setup.release_versions(rid, values)}
-          (dist / (os.environ["PROFILE"] + ".json")).write_text(
-              json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
+        run: >-
+          python -B slates/ci/package_native_sdk.py
+          --profile ${{ matrix.profile }}
+          --version ${{ needs.metadata.outputs.version }}
+          --source "$env:SOURCE_SHA"
       - uses: actions/upload-artifact@v4
         with:
           name: flowie-sdk-${{ matrix.profile }}
@@ -231,45 +164,33 @@ jobs:
     needs: [metadata, sdk]
     runs-on: ubuntu-24.04
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
       - uses: actions/download-artifact@v4
         with:
           pattern: flowie-sdk-*
           merge-multiple: true
           path: dist
-      - name: Record release identities and checksums
-        shell: python
+      - name: Check all product archives and write separate manifests and checksums
         env:
-          VERSION: ${{ needs.metadata.outputs.version }}
           SOURCE_SHA: ${{ inputs.source_sha }}
-          MATRIX: ${{ needs.metadata.outputs.matrix }}
-        run: |
-          import hashlib, json, os
-          from pathlib import Path
-          dist = Path("dist")
-          sdks = [json.loads(path.read_text(encoding="utf-8"))
-                  for path in sorted(dist.glob("*.json"))]
-          expected = {row["profile"]: (row["native"], row["dependencies"])
-                      for row in json.loads(os.environ["MATRIX"])["include"]}
-          received = {sdk["profile"]: (sdk["native_tests"], sdk["dependencies"]) for sdk in sdks}
-          if (len(sdks) != len(expected) or received != expected or
-                  any(item["source"] != os.environ["SOURCE_SHA"] for item in sdks)):
-              raise ValueError("Incomplete or inconsistent platform archives")
-          manifest = dist / ("flowie-" + os.environ["VERSION"] + "-manifest.json")
-          manifest.write_text(json.dumps({
-              "schema": 1, "name": "Flowie", "version": os.environ["VERSION"],
-              "commit": os.environ["SOURCE_SHA"], "producer_run": os.environ["GITHUB_RUN_ID"],
-              "sdks": sdks}, indent=2) + "\n", encoding="utf-8")
-          files = sorted(dist.glob("*.tar")) + [manifest]
-          checksums = []
-          for path in files:
-              with path.open("rb") as stream:
-                  checksums.append(hashlib.file_digest(stream, "sha256").hexdigest() + "  " + path.name + "\n")
-          (dist / "SHA256SUMS").write_text("".join(checksums), encoding="utf-8")
+        run: >-
+          python -B slates/ci/package_native_sdk.py
+          --collect ${{ github.run_id }}
+          --version ${{ needs.metadata.outputs.version }}
+          --source "$SOURCE_SHA"
       - uses: actions/upload-artifact@v4
         with:
-          name: flowie-native-sdk-${{ needs.metadata.outputs.version }}
-          path: |
-            dist/*.tar
-            dist/*-manifest.json
-            dist/SHA256SUMS
+          name: flowie-client-sdk-${{ needs.metadata.outputs.version }}
+          path: dist/client/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flowie-server-sdk-${{ needs.metadata.outputs.version }}
+          path: dist/server/
           if-no-files-found: error

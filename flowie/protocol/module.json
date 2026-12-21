@@ -55,7 +55,10 @@
       }
     ],
     "assets": [
-      {"from": "${envPath:SALTS_BASE_ROOT}/share/licenses", "to": "share/licenses/salts-base"}
+      {"from": "${envPath:SALTS_BASE_ROOT}/share/licenses", "to": "share/licenses/salts-base"},
+      {"from": "$root/LICENSE", "to": "share/licenses/Flowie"},
+      {"from": "$root/NOTICE", "to": "share/licenses/Flowie"},
+      {"from": "$root/THIRD_PARTY_NOTICES.md", "to": "share/licenses/Flowie"}
     ]
   },
   "variants": [

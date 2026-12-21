@@ -311,7 +311,16 @@ validation and rollback boundaries. No performance gain is claimed.
 
 ## Consume the installed SDK
 
-Set `FLOWIE_ROOT` to the installation prefix. Import the package used by the application in the consuming project's `slate.json`.
+Each `v<version>` release has separate client and server downloads. Pick the archive for your profile and verify it against the release's `SHA256SUMS` or the corresponding `flowie-<product>-<version>-manifest.json`.
+
+| Archive | Slate exports | Programs |
+| --- | --- | --- |
+| `flowie-client-<version>-<profile>.tar` | `flowie_client`, `flowie_protocol` | MQTT publisher on native platforms and Workbench on Windows |
+| `flowie-server-<version>-<profile>.tar` | `flowie`, `flowie_protocol` | `flowie_server`, `flowie-control`, `flowie-control-data` |
+
+Android provides only the client SDK. The server includes the client shared library for the broker's internal adapter. Keep it with the server runtime.
+
+Extract each archive into a separate, empty prefix. A full native `slate install` without a target filter still installs both SDKs. Set `FLOWIE_ROOT` to the chosen prefix and import the package used by the application in the consuming project's `slate.json`.
 
 ```json
 {
@@ -320,7 +329,7 @@ Set `FLOWIE_ROOT` to the installation prefix. Import the package used by the app
 }
 ```
 
-Declare `flowie_client` in the application module's `private.deps` and include `mqtt_client.h`. All profiles export `flowie_protocol` and install `mqtt_protocol.h` under `include/`. Native profiles also export the broker package `flowie` and install `flowie.h` under `include/`. Other public Flowie headers use `include/flowie/`.
+Declare `flowie_client` in the application module's `private.deps` and include `mqtt_client.h`. For a broker application, use the server prefix, replace `flowie_client` with `flowie` in both declarations and include `flowie.h`. Both SDKs install `mqtt_protocol.h` under `include/`. Other public Flowie headers use `include/flowie/`.
 
 ## Design principles
 

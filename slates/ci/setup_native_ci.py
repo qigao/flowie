@@ -36,9 +36,15 @@ def release_versions(rid, values):
     return {key: settings.version(key, values) for key in settings.required_versions(rid).values()}
 
 
-def check_installed_packages(stage, rid, version):
+def check_installed_packages(stage, rid, version, *, product=None):
     packages = stage / "share/slate"
     required = {"flowie_client", "flowie_protocol"}
+    if product == "server":
+        if rid in settings.ANDROID_ABIS:
+            raise ValueError("Android has no server SDK")
+        required = {"flowie", "flowie_protocol"}
+    elif product not in (None, "client"):
+        raise ValueError("Unknown Flowie product")
     if rid in settings.ANDROID_ABIS:
         if {path.parent.name for path in packages.glob("*/pkg.json")} != required:
             raise ValueError("Android requires exactly the client and protocol packages")
@@ -47,8 +53,10 @@ def check_installed_packages(stage, rid, version):
                      "bin/flowie-control-data", "bin/flowie_mqtt_publish"):
             if (stage / name).exists():
                 raise ValueError("Unexpected Android SDK artifact: " + name)
-    else:
+    elif product is None:
         required.add("flowie")
+    elif {path.parent.name for path in packages.glob("*/pkg.json")} != required:
+        raise ValueError(f"Unexpected Slate exports for {product}")
     for name in sorted(required):
         package = json.loads((packages / name / "pkg.json").read_text(encoding="utf-8"))
         if (package["name"], package["version"]) != (name, version):

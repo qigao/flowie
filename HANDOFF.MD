@@ -1,5 +1,15 @@
 # 构建与依赖排障
 
+## 2026-12-21 · 用 CI 固定版 Slate 复验分包
+
+- 使用 Slate 0.1.26 在 0.1.27 生成的目录运行 `slate install` 时出现
+  `host toolchain identity changed`。更换安装前缀仍会复用原构建图。
+  用 `python slates/ci/install_slate.py build/tools` 安装固定版本，将输出的目录放到
+  当前进程的 PATH 首位，从新构建目录重新执行生成、构建、测试和分包。
+- Windows LLVM-MinGW x64 解包后，客户端 249 个文件和服务端 772 个文件分别与安装目录逐项匹配。
+  服务端的 `libflowie_client.dll` 由 `flowie` 的私有依赖引入。判断是否误装客户端 SDK
+  应检查 `share/slate/flowie_client/pkg.json`、`mqtt_client.h` 及客户端程序，保留该运行库。
+
 ## 2026-12-21 · MQTT Soak 全套与单独运行的资源基线不同
 
 - **复现**　Windows x64 全套运行时，MQTT-SOAK-003 在子进程回收检查后又取一次快照，

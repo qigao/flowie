@@ -9,8 +9,16 @@ macOS ARM64 使用 Clang。上述原生配置通过 Slate 执行注册用例。A
 仅交叉构建 MQTT 客户端及其依赖。Android 安装包只导出 `flowie_client` 和
 `flowie_protocol`，核对客户端架构、运行库清单和所有共享库的 16 KiB ELF 对齐。
 Android 不要求 Broker、Control、TurboDB 或宿主 IDL 编译器，设备运行需另行验证。
-各平台的依赖版本按源码中的 `.env.example` 分别核对。版本 tag 通过
-[SDK 发布 workflow](../.github/workflows/native-sdk-release.yml)发布归档、manifest 和校验和。
+每个原生配置从同一份通过测试的构建结果分别安装客户端和服务端，检查导出包、头文件、
+程序架构、许可证及产品专属资源。各平台的依赖版本按源码中的 `.env.example` 分别核对。
+[打包脚本](../slates/ci/package_native_sdk.py)汇总时要求 11 个客户端包和 9 个服务端包齐全，
+逐项核对产品、配置、源码提交、测试标记、依赖、大小和 SHA-256。缺包、多包或信息不符均阻止发布。
+
+CI 可分别下载 `flowie-client-sdk-<version>` 和 `flowie-server-sdk-<version>`，
+各自包含 tar 包、产品清单和 `SHA256SUMS`。推送与 `slate.json` 一致的 `v<version>` 标签时，
+[发布工作流](../.github/workflows/native-sdk-release.yml)再次校验两组文件，在同一 Release
+发布 20 个 tar 包、两份产品清单和一份合并的 `SHA256SUMS`。文件名见
+[SDK 使用说明](../README.md#consume-the-installed-sdk)。
 
 本地复验使用 [根 README](../README.md#build-and-test) 中的 SDK 恢复、完整构建和 Slate 命令。
 已有场景和待补覆盖见 [MQTT 测试矩阵](MQTT_TEST_MATRIX.md)，固定 broker 的准备见

@@ -134,19 +134,7 @@
         ],
         "assets": [
           {"from": "${envPath:TURBODB_ROOT}/LICENSE", "to": "share/licenses/TurboDB"},
-          {"from": "${envPath:TURBODB_ROOT}/THIRD_PARTY_NOTICES.md", "to": "share/licenses/TurboDB"},
-          {
-            "from": "$root/LICENSE",
-            "to": "share/licenses/Flowie"
-          },
-          {
-            "from": "$root/NOTICE",
-            "to": "share/licenses/Flowie"
-          },
-          {
-            "from": "$root/THIRD_PARTY_NOTICES.md",
-            "to": "share/licenses/Flowie"
-          }
+          {"from": "${envPath:TURBODB_ROOT}/THIRD_PARTY_NOTICES.md", "to": "share/licenses/TurboDB"}
         ]
       },
       "variants": [

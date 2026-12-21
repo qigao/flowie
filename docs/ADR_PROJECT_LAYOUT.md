@@ -42,7 +42,7 @@ schema、parser、assets、templates 保留独立资源目录。
 standalone 协议事实仍由 repository 拥有，可选集群事实仍由 TurboRaft 提交状态拥有。
 目录迁移没有运行时状态迁移步骤，也没有数据转换或外部副作用。
 
-原生平台安装后的 Slate 包名为 `flowie_protocol`、`flowie_client` 和 `flowie`。消费者需要更新包导入声明。
+原生平台完整安装后的 Slate 包名为 `flowie_protocol`、`flowie_client` 和 `flowie`。消费者需要更新包导入声明。
 MQTT 头文件和 Broker 的 `flowie.h` 安装到 `include/`，例如 `#include "mqtt_client.h"`。
 其余公开头文件使用 `include/flowie/`，例如 `#include "flowie/security.h"`。
 `flowie/execution.h` 由 transport 提供，由 core 导出。将头文件放入 `flowie/` 可避免 `security.h`
@@ -103,6 +103,15 @@ Re2c、Lemon 和 `lempar.c` 由同一版 vcpkg-cache 提供。Android 的 `libc+
 更换上游版本后核对两个 ABI 的安装清单、运行库依赖和 ELF 对齐。使用独立安装前缀，
 需要回滚时切回原 SDK，避免旧版服务端文件残留。
 
-旧版 SDK 使用者可保留原安装前缀。原生平台升级后的三个导入名为 `flowie_protocol`、
-`flowie_client` 和 `flowie`。源码构建回滚时，从迁移前的修订使用原构建入口和独立构建目录。
-应用回滚时切回对应版本的 SDK 安装前缀。
+## 客户端与服务端分包
+
+旧的原生 SDK 将客户端工具、Broker 和数据库依赖一起交付。按产品重复构建会重复执行原生测试，
+从完整安装目录手工删文件则可能漏掉私有运行库。CI 复用每个配置的完整构建和测试，
+用 `slate install --targets` 分别安装到独立前缀。两包共享协议库和许可证，增加少量重复文件。
+服务端的 `client_adapter.c` 需要客户端动态库，因此服务端保留该库，客户端头文件、导出包和工具只随客户端交付。
+Android 仍只构建客户端。两个产品沿用同一版本和发布门槛，任一产品失败都阻止该版本发布。
+
+下载脚本需把 `flowie-<version>-<profile>.tar` 和 `flowie-<version>-manifest.json` 的
+`flowie-` 前缀换成 `flowie-client-` 或 `flowie-server-`。Slate 导入名和头文件路径保持不变。
+使用新的安装前缀，避免与旧版文件混合。应用回滚时切回旧版完整 SDK 所在前缀。
+源码构建回滚时，在独立构建目录使用对应修订的清单和工作流。
