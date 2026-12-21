@@ -1,6 +1,6 @@
 {
   "name": "flowie",
-  "version-semver": "1.0.10",
+  "version-semver": "1.0.11",
   "dependencies": [
     {
       "name": "xxhash"
